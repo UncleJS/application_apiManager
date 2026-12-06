@@ -249,8 +249,8 @@ scripts/backup.sh --list        # list the backups in the volume
 
 Restores one backup file from the backups volume. It asks you to type `YES` unless `--yes` is given (required when not on a terminal).
 
-- `db_*.sql.gz`: stops the backend, pipes the dump into `mariadb` as root in the MariaDB container, then starts the backend again. The dump drops and re-creates every table it contains.
-- `caddy-data_*.tar`: stops the edge, runs `podman volume import` into `api-manager-caddy-data`, then starts the edge again.
+- `db_*.sql.gz`: checks the dump is of `DB_DATABASE`, stops the app (backend, frontend, edge, phpMyAdmin; whichever were running), drops the database, pipes the dump into `mariadb` as root in the MariaDB container (it re-creates the database and its tables), then starts the stopped services again. Dropping first means tables from newer migrations do not survive next to an older dump; account rights on the database are kept.
+- `caddy-data_*.tar`: stops the edge, empties `api-manager-caddy-data`, runs `podman volume import` into it, then starts again whatever was running.
 
 **Usage:**
 ```bash

@@ -187,6 +187,7 @@ step "Creating Podman secrets"
 # MARIADB_ROOT_PASSWORD changes and MariaDB is running, set the new one first,
 # authenticating with the old one (still mounted in the running container).
 new_root_pw="$(env_get MARIADB_ROOT_PASSWORD)"
+root_rotated=false
 if podman secret exists "$SECRET_DB_ROOT" \
    && [ "$(podman secret inspect --showsecret --format '{{.SecretData}}' "$SECRET_DB_ROOT")" != "$new_root_pw" ] \
    && systemctl --user is-active --quiet "$(svc mariadb)"; then
@@ -194,16 +195,21 @@ if podman secret exists "$SECRET_DB_ROOT" \
   root_sql_pw="${new_root_pw//\\/\\\\}"; root_sql_pw="${root_sql_pw//\'/\'\'}"
   printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$root_sql_pw" | db_root_sql
   unset root_sql_pw
+  root_rotated=true
 fi
 if secret_put "$SECRET_DB_ROOT" "$new_root_pw"; then
   green "  $SECRET_DB_ROOT (created/updated)"
-  mark "$(svc mariadb)"
 else
   green "  $SECRET_DB_ROOT (unchanged)"
 fi
+if [ "$root_rotated" = "true" ]; then
+  # Re-mount the new secret at once: later steps (and later runs, should this
+  # one fail) authenticate as root with the mounted file.
+  step "Restarting MariaDB with the new root password secret"
+  systemctl --user restart "$(svc mariadb)"
+fi
 if secret_put "$SECRET_DB_APP" "$(env_get DB_PASSWORD)"; then
   green "  $SECRET_DB_APP (created/updated)"
-  mark "$(svc backend)"
 else
   green "  $SECRET_DB_APP (unchanged)"
 fi
@@ -215,18 +221,28 @@ fi
 if [ "$BOOTSTRAP_ON" = "true" ]; then
   if secret_put "$SECRET_BOOTSTRAP" "$(env_get BOOTSTRAP_ADMIN_PASSWORD)"; then
     green "  $SECRET_BOOTSTRAP (created/updated)"
-    mark "$(svc backend)"
   else
     green "  $SECRET_BOOTSTRAP (unchanged)"
   fi
 fi
 # A disabled bootstrap secret is dropped once the backend no longer uses it (end).
 
+# Restarts follow what each running container actually has mounted, not what
+# this run changed: a secret replaced by an earlier run that failed before its
+# restart is still caught here.
+for c in mariadb backend; do
+  if container_secrets_stale "api-manager-$c$SFX"; then
+    green "  api-manager-$c$SFX holds an outdated secret: will restart"
+    mark "$(svc "$c")"
+  fi
+done
+
 # ── Quadlet units ─────────────────────────────────────────────────────────────
 # Render each unit to a temp file and install it only when it differs, so a
 # re-run knows exactly which services need a restart.
 step "Installing runtime Quadlet units → $SYSTEMD_DIR"
-render_tmp="$(mktemp -d)"
+# Scratch space inside the repo (git- and build-ignored), not the host /tmp.
+render_tmp="$(mktemp -d "$ROOT_DIR/.render.XXXXXX")"
 trap 'rm -rf "$render_tmp"' EXIT
 
 # $1 = unit in quadlet/, $2 = service it generates (or "" for volumes).
@@ -304,7 +320,7 @@ caddy_input="$render_tmp/Caddyfile"
 cp "$CADDYFILE" "$caddy_input"
 max_body="$(env_get PROXY_MAX_REQUEST_BYTES)"
 if ! [[ "$max_body" =~ ^[0-9]+$ ]]; then max_body=10485760; fi
-sed -i "s/__PROXY_MAX_REQUEST_BYTES__/$max_body/" "$caddy_input"
+sed -i -e "s/__PROXY_MAX_REQUEST_BYTES__/$max_body/" -e "s/__GATEWAY_PORT__/$API_PORT/" "$caddy_input"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
   pma_user="$(env_get PMA_AUTH_USER)"
   pma_pw="$(env_get PMA_AUTH_PASSWORD)"
@@ -339,8 +355,13 @@ podman run --rm -v "$CADDY_CONFIG_VOLUME":/etc/caddy:ro,Z "$BUSYBOX_IMAGE" \
 CADDY_CHANGED=false
 if ! cmp -s "$caddy_input" "$current_caddy"; then CADDY_CHANGED=true; mark "$(svc edge)"; fi
 # Validate before it goes live, so a bad edit never takes the edge down.
-podman run --rm -i "$CADDY_IMAGE" sh -c 'cat > /tmp/Caddyfile && caddy validate --adapter caddyfile --config /tmp/Caddyfile >/dev/null 2>&1' \
-  < "$caddy_input" || { red "ERROR: the rendered Caddyfile does not validate."; exit 1; }
+if ! validate_out="$(podman run --rm -i "$CADDY_IMAGE" \
+       sh -c 'cat > /tmp/Caddyfile && caddy validate --adapter caddyfile --config /tmp/Caddyfile 2>&1' \
+       < "$caddy_input")"; then
+  red "ERROR: the rendered Caddyfile does not validate:"
+  printf '%s\n' "$validate_out" | grep -vE '"level":"info"' | tail -n 20 >&2
+  exit 1
+fi
 
 # ── stop what must restart ────────────────────────────────────────────────────
 # A changed pod unit (published ports) needs the whole pod re-created; other
@@ -401,12 +422,26 @@ sql_str() { local s="${1//\\/\\\\}"; printf "'%s'" "${s//\'/\'\'}"; }
   done
   printf "GRANT SELECT, INSERT, UPDATE, DELETE ON \`%s\`.* TO '%s'@'%%';\n" "$DB_NAME" "$DB_APP_USER"
   printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" "$DB_NAME" "$DB_MIGRATE_USER"
+  # Root is localhost-only (MARIADB_ROOT_HOST). Volumes made by older images
+  # (11.4, before this was set) still have root@'%' with the first password.
+  printf "DROP USER IF EXISTS 'root'@'%%';\n"
   printf 'FLUSH PRIVILEGES;\n'
 } | db_root_sql || {
   red "ERROR: could not apply grants as root. If MARIADB_ROOT_PASSWORD in .env was changed after"
   red "the first install, set it back (MariaDB keeps the password it was initialised with)."
   exit 1
 }
+# Any other account with rights on the app database is left over from an
+# earlier DB_USER/DB_MIGRATE_USER: take those rights away (the account stays).
+stale_grants="$(printf "SELECT User, Host, Db FROM mysql.db WHERE REPLACE(Db, '\\\\_', '_') = %s AND User NOT IN (%s, %s, 'root');\n" \
+  "$(sql_str "$DB_NAME")" "$(sql_str "$DB_APP_USER")" "$(sql_str "$DB_MIGRATE_USER")" | db_root_sql)"
+if [ -n "$stale_grants" ]; then
+  while IFS=$'\t' read -r s_user s_host s_db; do
+    yellow "  revoking rights on $s_db from old account '$s_user'@'$s_host' (no longer DB_USER/DB_MIGRATE_USER)"
+    printf 'REVOKE ALL PRIVILEGES ON `%s`.* FROM %s@%s;\n' "${s_db//\`/\`\`}" "$(sql_str "$s_user")" "$(sql_str "$s_host")" | db_root_sql
+  done <<< "$stale_grants"
+  yellow "  The old accounts still exist; drop them in MariaDB when nothing uses them."
+fi
 green "  $DB_APP_USER: SELECT, INSERT, UPDATE, DELETE on $DB_NAME"
 green "  $DB_MIGRATE_USER: all privileges on $DB_NAME (migrations only)"
 

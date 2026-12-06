@@ -247,6 +247,8 @@ if [ "$REMOVE_QUADLETS" = "true" ]; then
   report "systemd units" "$(list_units | awk '{print $1}' | only "${services[@]}" | words)"
 elif [ -n "$present_units" ]; then
   yellow "  kept Quadlet units (use --remove-quadlets to delete): $present_units"
+  yellow "  They will fail to start (images, secrets and .env.runtime are gone) until"
+  yellow "  scripts/install.sh is run again${JOB:+ with JOB=$JOB}."
 fi
 # Working containers of an interrupted build carry no repo label; list them so
 # they can be checked by hand (they may belong to another repo's build).

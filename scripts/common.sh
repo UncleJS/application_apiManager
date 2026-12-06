@@ -355,6 +355,21 @@ secret_drop() {
   if podman secret exists "$1"; then podman secret rm "$1" >/dev/null; fi
 }
 
+# True when container $1 exists and mounts a secret whose current ID differs
+# from the one it was created with (replaced or removed since). Podman copies a
+# secret into the container at creation, so such a container still has the old
+# value until it is re-created.
+container_secrets_stale() {
+  local name id current
+  podman container exists "$1" || return 1
+  while read -r name id; do
+    [ -n "$name" ] || continue
+    current="$(podman secret inspect --format '{{.ID}}' "$name" 2>/dev/null || true)"
+    if [ "$current" != "$id" ]; then return 0; fi
+  done < <(podman container inspect --format '{{range .Config.Secrets}}{{.Name}} {{.ID}}{{"\n"}}{{end}}' "$1")
+  return 1
+}
+
 # Run the mariadb client as root inside the MariaDB container, SQL on stdin.
 # The root password is read from the mounted secret inside the container, so
 # it never appears in a host process's argv or environment.
