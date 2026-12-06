@@ -222,11 +222,14 @@ export function Dialog({
   onClose,
   title,
   children,
+  dismissible = true,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   children: React.ReactNode;
+  /** False while a save is in flight: Esc, backdrop and ✕ are ignored. */
+  dismissible?: boolean;
 }) {
   const dialogRef = React.useRef<HTMLDialogElement>(null);
   const titleId = React.useId();
@@ -235,10 +238,15 @@ export function Dialog({
   // changes (parents pass an inline arrow, which changes on every keystroke).
   const onCloseRef = React.useRef(onClose);
   const openRef = React.useRef(open);
+  const dismissibleRef = React.useRef(dismissible);
   React.useEffect(() => {
     onCloseRef.current = onClose;
     openRef.current = open;
+    dismissibleRef.current = dismissible;
   });
+  const requestClose = () => {
+    if (dismissibleRef.current) onCloseRef.current();
+  };
 
   React.useEffect(() => {
     const dialog = dialogRef.current;
@@ -254,6 +262,8 @@ export function Dialog({
   React.useEffect(() => {
     const dialog = dialogRef.current;
     return () => {
+      // The queued "close" event must not call back into an unmounted parent.
+      openRef.current = false;
       if (dialog?.open) dialog.close();
     };
   }, []);
@@ -262,10 +272,18 @@ export function Dialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
+      // Esc fires "cancel" first; keep the dialog open while not dismissible.
+      onCancel={(event) => {
+        if (!dismissibleRef.current) event.preventDefault();
+      }}
       // Fires for Esc and for dialog.close(); only tell the parent when it
-      // still thinks the dialog is open.
+      // still thinks the dialog is open and it was not reopened since.
       onClose={() => {
-        if (openRef.current) onCloseRef.current();
+        const dialog = dialogRef.current;
+        if (!openRef.current || !dialog || dialog.open) return;
+        // Chrome may skip "cancel" on repeated Esc; reopen while a save runs.
+        if (!dismissibleRef.current) dialog.showModal();
+        else onCloseRef.current();
       }}
       // A press on the ::backdrop targets the <dialog> itself. Check the
       // position too, so a press on the dialog's own border doesn't close it.
@@ -275,7 +293,7 @@ export function Dialog({
         const inside =
           event.clientX >= box.left && event.clientX <= box.right &&
           event.clientY >= box.top && event.clientY <= box.bottom;
-        if (!inside) onCloseRef.current();
+        if (!inside) requestClose();
       }}
       className="mx-auto mb-auto mt-10 w-[calc(100%-2rem)] max-w-2xl rounded-lg border border-border bg-card p-0 text-foreground shadow-xl backdrop:bg-black/70"
     >
@@ -287,7 +305,8 @@ export function Dialog({
             </h2>
             <button
               type="button"
-              onClick={() => onCloseRef.current()}
+              onClick={requestClose}
+              disabled={!dismissible}
               className="inline-flex h-8 w-8 items-center justify-center rounded-md text-foreground/70 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-label="Close"
             >

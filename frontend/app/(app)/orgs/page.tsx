@@ -229,6 +229,7 @@ export default function OrgsPage() {
       <Dialog
         open={!!editTarget}
         onClose={() => setEditTarget(null)}
+        dismissible={!editing}
         title="Edit Organisation"
       >
         <form className="space-y-4" onSubmit={handleEditSave} noValidate>
@@ -249,7 +250,7 @@ export default function OrgsPage() {
           </div>
           <FormError id={editErrors.errorId} message={editErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setEditTarget(null)}>
+            <Button type="button" variant="outline" onClick={() => setEditTarget(null)} disabled={editing}>
               Cancel
             </Button>
             <Button type="submit" disabled={editing}>

@@ -292,7 +292,7 @@ export default function UsersPage() {
       </Card>
 
       {/* Create Dialog */}
-      <Dialog open={showCreate} onClose={() => setShowCreate(false)} title="Add User">
+      <Dialog open={showCreate} onClose={() => setShowCreate(false)} dismissible={!saving} title="Add User">
         <form className="space-y-4" onSubmit={handleCreate} noValidate>
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-1.5">
@@ -346,14 +346,14 @@ export default function UsersPage() {
           </div>
           <FormError id={createErrors.errorId} message={createErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setShowCreate(false)}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => setShowCreate(false)} disabled={saving}>Cancel</Button>
             <Button type="submit" disabled={saving}>Create</Button>
           </div>
         </form>
       </Dialog>
 
       {/* Edit Dialog */}
-      <Dialog open={!!editTarget} onClose={() => setEditTarget(null)} title="Edit User">
+      <Dialog open={!!editTarget} onClose={() => setEditTarget(null)} dismissible={!saving} title="Edit User">
         <form className="space-y-4" onSubmit={handleEditSave} noValidate>
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-1.5">
@@ -416,7 +416,7 @@ export default function UsersPage() {
           </div>
           <FormError id={editErrors.errorId} message={editErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setEditTarget(null)}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => setEditTarget(null)} disabled={saving}>Cancel</Button>
             <Button type="submit" disabled={saving}>Save</Button>
           </div>
         </form>

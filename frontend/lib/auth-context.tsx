@@ -52,16 +52,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // Pages load several requests at once; handle only the first failure of
+    // a burst. /login is outside this provider, so it unmounts after redirecting.
+    let signingOut = false;
     const handler = () => {
+      if (signingOut) return;
+      signingOut = true;
       // Clear the session cookie too: a 403 USER_ARCHIVED leaves it in place.
       logout().catch(() => undefined);
       setUser(null);
       const path = `${window.location.pathname}${window.location.search}`;
       if (path.startsWith("/login")) {
-        router.push("/login");
+        router.replace("/login");
         return;
       }
-      router.push(`/login?returnTo=${encodeURIComponent(path)}`);
+      router.replace(`/login?returnTo=${encodeURIComponent(path)}`);
     };
     window.addEventListener("auth:required", handler);
     return () => window.removeEventListener("auth:required", handler);

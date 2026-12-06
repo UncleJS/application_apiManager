@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import {
   getOrgMonthlyReport, getOrgWeeklyReport,
   getUserMonthlyReport, getUserWeeklyReport,
@@ -105,10 +105,13 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<ReportResult>(EMPTY);
   const [error, setError] = useState("");
+  // Only the latest request may write; a tab switch invalidates older ones.
+  const requestSeq = useRef(0);
 
   const nameKey = activeTab.startsWith("orgs") ? "organization_name" : "username";
 
   const load = async (tab = activeTab) => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     setReport(EMPTY);
     setError("");
@@ -119,16 +122,19 @@ export default function ReportsPage() {
       else if (tab === "orgs-monthly") data = await getOrgMonthlyReport(range);
       else if (tab === "users-weekly") data = await getUserWeeklyReport(range);
       else data = await getUserMonthlyReport(range);
-      setReport(data ?? EMPTY);
+      if (seq === requestSeq.current) setReport(data ?? EMPTY);
     } catch (err) {
+      if (seq !== requestSeq.current) return;
       setReport(EMPTY);
       setError(getErrorMessage(err, "Failed to load report"));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   };
 
   const handleTabChange = (id: string) => {
+    requestSeq.current++;
+    setLoading(false);
     setActiveTab(id);
     setReport(EMPTY);
   };

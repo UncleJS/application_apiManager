@@ -398,7 +398,7 @@ export default function ApisPage() {
       </Card>
 
       {/* Create Dialog */}
-      <Dialog open={showCreate} onClose={() => setShowCreate(false)} title="Add API">
+      <Dialog open={showCreate} onClose={() => setShowCreate(false)} dismissible={!saving} title="Add API">
         <form className="space-y-4" onSubmit={handleCreate} noValidate>
           <ApiFormFields
             form={{ ...createForm, organizationId: createForm.organizationId || defaultOrgId }}
@@ -410,14 +410,14 @@ export default function ApisPage() {
           />
           <FormError id={createErrors.errorId} message={createErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setShowCreate(false)}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => setShowCreate(false)} disabled={saving}>Cancel</Button>
             <Button type="submit" disabled={saving}>Create</Button>
           </div>
         </form>
       </Dialog>
 
       {/* Edit Dialog */}
-      <Dialog open={!!editTarget} onClose={() => setEditTarget(null)} title="Edit API">
+      <Dialog open={!!editTarget} onClose={() => setEditTarget(null)} dismissible={!saving} title="Edit API">
         <form className="space-y-4" onSubmit={handleEditSave} noValidate>
           <ApiFormFields
             form={editForm}
@@ -428,7 +428,7 @@ export default function ApisPage() {
           />
           <FormError id={editErrors.errorId} message={editErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setEditTarget(null)}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => setEditTarget(null)} disabled={saving}>Cancel</Button>
             <Button type="submit" disabled={saving}>Save</Button>
           </div>
         </form>
