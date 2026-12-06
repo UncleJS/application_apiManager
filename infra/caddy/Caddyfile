@@ -11,8 +11,20 @@
     timeouts {
       read_header 10s
       read_body 60s
-      # Longer than PROXY_TIMEOUT_MS (30 s default) so the backend times out first.
+      # Admin UI/API (and phpMyAdmin) answers are short.
       write 90s
+      idle 2m
+    }
+  }
+  # The gateway listener (install.sh fills in its port) has no write timeout:
+  # PROXY_TIMEOUT_MS is an idle timeout on the upstream socket, so a slow but
+  # live upstream may legitimately take longer than any fixed limit here, and
+  # the backend already ends a stalled upstream.
+  servers :__GATEWAY_PORT__ {
+    protocols h1 h2
+    timeouts {
+      read_header 10s
+      read_body 60s
       idle 2m
     }
   }
