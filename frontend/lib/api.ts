@@ -39,7 +39,8 @@ export type ApiRecord = {
   id: number;
   name: string;
   base_path: string;
-  target_url: string;
+  /** Only sent to admins; plain users never see where an API points. */
+  target_url?: string;
   is_public: boolean;
   is_enabled: boolean;
   always_on: boolean;
@@ -100,6 +101,9 @@ export type ReportResult = {
   totals: ReportRow;
 };
 
+/** Requests whose 401/403 must not trigger the global sign-out redirect. */
+const AUTH_FLOW_PATHS = new Set(["/auth/login", "/auth/logout"]);
+
 async function request<T = unknown>(
   path: string,
   options: RequestInit = {}
@@ -116,31 +120,23 @@ async function request<T = unknown>(
     },
   });
 
-  if (res.status === 401) {
-    let message = "Unauthorized";
-    let code: string | undefined;
-    try {
-      const body = await res.json();
-      message = body?.message ?? message;
-      code = body?.code;
-    } catch {}
-
-    if (typeof window !== "undefined") {
-      if (code === "AUTH_REQUIRED" || code === "INVALID_TOKEN" || code === "SESSION_EXPIRED") {
-        window.dispatchEvent(new Event("auth:required"));
-      }
-    }
-    throw new RequestError(message, 401, code ?? "AUTH_REQUIRED");
-  }
-
   if (!res.ok) {
-    let msg = res.statusText;
+    let msg = res.status === 401 ? "Unauthorized" : res.statusText;
     let code: string | undefined;
     try {
       const body = await res.json();
       msg = body?.message ?? msg;
       code = body?.code;
     } catch {}
+    if (res.status === 401) code ??= "AUTH_REQUIRED";
+
+    // The session is gone (401) or the user was archived while signed in
+    // (403 USER_ARCHIVED): sign out and send them to /login. A failed sign-in
+    // or sign-out is reported to the caller instead.
+    const sessionLost = res.status === 401 || (res.status === 403 && code === "USER_ARCHIVED");
+    if (sessionLost && !AUTH_FLOW_PATHS.has(path) && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("auth:required"));
+    }
     throw new RequestError(msg, res.status, code);
   }
 

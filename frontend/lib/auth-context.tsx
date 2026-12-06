@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { getMe, type User } from "@/lib/api";
+import { getMe, logout, type User } from "@/lib/api";
 import { normalizeUser } from "@/lib/normalizeUser";
 import { useRouter } from "next/navigation";
 
@@ -17,28 +17,44 @@ const AuthContext = createContext<AuthContextValue>({
   refresh: async () => {},
 });
 
+async function fetchUser(): Promise<User | null> {
+  try {
+    const data = await getMe();
+    return normalizeUser(data.user);
+  } catch {
+    return null;
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const router = useRouter();
 
-  const refresh = useCallback(async () => {
-    try {
-      const data = await getMe();
-      setUser(normalizeUser(data.user));
-    } catch {
-      setUser(null);
-    } finally {
+  // Initial load: state is set only in the promise callback
+  // (react-hooks/set-state-in-effect).
+  useEffect(() => {
+    let active = true;
+    fetchUser().then((current) => {
+      if (!active) return;
+      setUser(current);
       setLoading(false);
-    }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // For event handlers that need the user re-read (e.g. after a role change).
+  const refresh = useCallback(async () => {
+    setUser(await fetchUser());
+    setLoading(false);
   }, []);
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  useEffect(() => {
     const handler = () => {
+      // Clear the session cookie too: a 403 USER_ARCHIVED leaves it in place.
+      logout().catch(() => undefined);
       setUser(null);
       const path = `${window.location.pathname}${window.location.search}`;
       if (path.startsWith("/login")) {
