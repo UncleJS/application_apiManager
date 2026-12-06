@@ -136,6 +136,46 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     await expect(dialog).toBeHidden();
   });
 
+  test("API tokens: create dialog, the created token, its Copy button", async () => {
+    // A token needs an API to put in it.
+    const stamp = Date.now();
+    const me = await (await page.request.get("/api/auth/me")).json();
+    const api = await page.request.post("/api/apis", {
+      headers: { "X-Requested-With": "XMLHttpRequest", "Content-Type": "application/json" },
+      data: {
+        organizationId: me.user.organizationId,
+        name: `e2e-tour-${stamp}`,
+        basePath: `/e2e-tour-${stamp}`,
+        targetUrl: "https://example.com",
+        isPublic: false,
+        alwaysOn: true,
+      },
+    });
+    expect(api.status(), await api.text()).toBe(201);
+
+    await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "API tokens" }).click();
+    await expect(page).toHaveURL(/\/tokens$/);
+    await page.getByRole("button", { name: "New token" }).click();
+    let dialog = page.getByRole("dialog", { name: "New API token" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+
+    await page.getByRole("button", { name: "New token" }).click();
+    dialog = page.getByRole("dialog", { name: "New API token" });
+    await dialog.getByLabel("Name").fill(`e2e tour ${stamp}`);
+    await dialog.getByRole("checkbox", { name: new RegExp(`e2e-tour-${stamp}`) }).check();
+    await dialog.getByRole("button", { name: "Create token" }).click();
+    const created = page.getByRole("dialog", { name: "Token created" });
+    await expect(created).toBeVisible();
+    // Copied or not (no clipboard permission in this context), the button must
+    // not trip Trusted Types or throw.
+    await created.getByRole("button", { name: "Copy token" }).click();
+    await expect(created.getByRole("status")).toHaveText(/Token copied|Copy failed/);
+    await created.getByRole("button", { name: "Done" }).click();
+    await expect(created).toBeHidden();
+  });
+
   test("reports: date calendar, load and tabs", async () => {
     await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Reports" }).click();
     await expect(page).toHaveURL(/\/reports$/);
