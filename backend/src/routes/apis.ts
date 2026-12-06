@@ -6,6 +6,7 @@ import type { PoolConnection, ResultSetHeader } from "mysql2/promise";
 import { sql } from "drizzle-orm";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
+import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
@@ -153,9 +154,6 @@ const API_PUBLIC_COLUMNS =
   "a.id, a.organization_id, a.name, a.base_path, a.is_public, a.is_enabled, a.always_on, a.created_UTC AS created_at_utc, a.updated_UTC AS updated_at_utc, o.name as organization_name";
 const API_ADMIN_COLUMNS = `${API_PUBLIC_COLUMNS}, a.target_url`;
 
-function isDuplicateEntryError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
-}
 
 function validateBasePath(basePath: string): string | null {
   if (!basePath.startsWith("/") || basePath.startsWith("//")) {

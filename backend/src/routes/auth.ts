@@ -31,6 +31,7 @@ import {
 } from "../sessions";
 import { authenticatePlugin } from "../middleware/authenticate";
 import { logSecurityEvent } from "../logging";
+import { dbErrorMessage } from "../db/errors";
 import { OkResponse, MeResponse, ErrorResponse } from "../schemas/responses";
 
 type LoginRow = {
@@ -199,7 +200,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
             sql`UPDATE users SET password_hash = ${upgraded}, updated_UTC = ${nowUtc()} WHERE id = ${user.id} AND password_hash = ${user.password_hash}`
           );
         } catch (error) {
-          console.warn("password rehash failed:", error instanceof Error ? error.message : error);
+          console.warn("password rehash failed:", dbErrorMessage(error));
         }
       }
 

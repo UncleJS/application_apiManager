@@ -4,6 +4,7 @@ import { assertValidConfig, config } from "./config";
 import { runBootstrap } from "./bootstrap";
 import { adminServeOptions, createAdminApp, createGatewayApp, gatewayServeOptions } from "./app";
 import { pool } from "./db/client";
+import { dbErrorMessage, loggableError } from "./db/errors";
 import { purgeSessions } from "./sessions";
 import { loginLimiter } from "./utils/loginLimit";
 
@@ -19,7 +20,7 @@ function startHousekeeping(): ReturnType<typeof setInterval> {
         console.log(`Purged ${removed} expired or revoked session(s)`);
       }
     } catch (error) {
-      console.error("session purge failed:", error instanceof Error ? error.message : error);
+      console.error("session purge failed:", dbErrorMessage(error));
     }
     loginLimiter.sweep();
   };
@@ -74,7 +75,7 @@ async function start() {
       await Promise.all([admin.stop(), gateway.stop()]);
       await pool.end();
     } catch (error) {
-      console.error("Error during shutdown:", error);
+      console.error("Error during shutdown:", dbErrorMessage(error));
     } finally {
       process.exit(0);
     }
@@ -84,6 +85,6 @@ async function start() {
 }
 
 start().catch((error) => {
-  console.error(error);
+  console.error(loggableError(error));
   process.exit(1);
 });

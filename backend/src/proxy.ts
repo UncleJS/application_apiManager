@@ -11,6 +11,7 @@ import { nowUtc } from "./utils/datetime";
 import { getSessionUser, isSessionExpired, revokeSession, sessionAccountBlock, touchSessionThrottled } from "./sessions";
 import { normalizeRole } from "./middleware/authenticate";
 import { db } from "./db/client";
+import { dbErrorMessage } from "./db/errors";
 import { sql } from "drizzle-orm";
 import { assertSafeTargetUrl } from "./utils/network";
 import { clientIpFrom, ipLimitKey } from "./utils/clientIp";
@@ -633,7 +634,7 @@ async function recordAccess(deps: ProxyDeps, entry: AccessLogEntry): Promise<voi
   try {
     await deps.logAccess(entry);
   } catch (error) {
-    console.error("access log write failed:", error instanceof Error ? error.message : error);
+    console.error("access log write failed:", dbErrorMessage(error));
   }
 }
 

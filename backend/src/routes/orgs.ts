@@ -5,6 +5,7 @@ import { db } from "../db/client";
 import { sql } from "drizzle-orm";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
+import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
@@ -23,9 +24,6 @@ type OrgParams = {
   id: string;
 };
 
-function isDuplicateEntryError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
-}
 
 async function getStatusId(name: string): Promise<number> {
   const rows = await db.execute(sql`SELECT id FROM organization_statuses WHERE name = ${name}`);

@@ -9,6 +9,7 @@ import { revokeSessionsForUser } from "../sessions";
 import { resolveListLimit } from "../utils/listLimit";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
+import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
@@ -40,9 +41,6 @@ const Id = t.Integer({ minimum: 1 });
 // users.username is VARCHAR(120).
 const USERNAME_MAX = 120;
 
-function isDuplicateEntryError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
-}
 
 export const usersPlugin = new Elysia({ prefix: "/users" })
   .get("/", async (context) => {

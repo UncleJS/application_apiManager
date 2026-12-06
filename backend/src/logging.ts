@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { db } from "./db/client";
+import { dbErrorMessage } from "./db/errors";
 import { sql } from "drizzle-orm";
 import { sanitizeAuditMetadata } from "./utils/audit";
 import { nowUtc } from "./utils/datetime";
@@ -75,7 +76,7 @@ export async function logSecurityEvent(params: Omit<AuditEntry, "createdAtUtc"> 
   try {
     await logAudit({ ...params, createdAtUtc: params.createdAtUtc ?? nowUtc() });
   } catch (error) {
-    console.error("audit log write failed", params.actionCode, error instanceof Error ? error.message : error);
+    console.error("audit log write failed", params.actionCode, dbErrorMessage(error));
   }
 }
 

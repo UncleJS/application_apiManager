@@ -3,6 +3,7 @@
 import { bootstrapPasswordProblem, config } from "./config";
 import { hashPassword } from "./auth";
 import { query, type QueryValue } from "./db/index";
+import { dbErrorMessage } from "./db/errors";
 import { reportBasePathOverlaps } from "./access";
 import { nowUtc } from "./utils/datetime";
 import { assertSeedPassword } from "./utils/seedGuard";
@@ -166,6 +167,6 @@ export async function runBootstrap(): Promise<void> {
       console.warn(`WARN ${overlaps.length} cross-org base-path overlap(s) found; see docs/operations.md`);
     }
   } catch (error) {
-    console.warn("WARN base-path overlap check failed:", error instanceof Error ? error.message : error);
+    console.warn("WARN base-path overlap check failed:", dbErrorMessage(error));
   }
 }

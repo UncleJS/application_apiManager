@@ -12,7 +12,7 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { Elysia } from "elysia";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
-import type { SQL } from "drizzle-orm";
+import { DrizzleQueryError, type SQL } from "drizzle-orm";
 import type { AuthUser } from "../middleware/authenticate";
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
@@ -315,6 +315,9 @@ function run(rawSql: string, params: unknown[]): unknown {
 }
 
 const dialect = new MySqlDialect();
+// When set, INSERTs into users/organizations fail the way drizzle-orm 0.44+ reports a
+// duplicate key: a DrizzleQueryError whose `cause` is the mysql2 error.
+let wrapDuplicateInserts = false;
 const execute = async (sqlText: string, params: unknown[] = []) => [run(sqlText, params), []];
 const fakePool = {
   execute,
@@ -328,12 +331,19 @@ const fakePool = {
 const fakeDb = {
   execute: async (q: SQL) => {
     const { sql: text, params } = dialect.sqlToQuery(q);
+    if (wrapDuplicateInserts) {
+      if (text.startsWith("INSERT INTO users ") || text.startsWith("INSERT INTO organizations ")) {
+        throw new DrizzleQueryError(text, params, Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" }));
+      }
+      if (text.startsWith("select `id` from `organization_statuses`") || /FROM organization_statuses/i.test(text)) return [[{ id: 1 }], []];
+    }
     return [run(text, params), []];
   }
 };
 mock.module("../db/client", () => ({ db: fakeDb, pool: fakePool }));
 
 const { usersPlugin } = await import("./users");
+const { orgsPlugin } = await import("./orgs");
 const { sessionsPlugin } = await import("./sessions");
 const { apisPlugin } = await import("./apis");
 const { reportsPlugin } = await import("./reports");
@@ -350,6 +360,7 @@ const app = new Elysia()
     _authError: { code: "AUTH_REQUIRED", message: "Authorization required", details: {} }
   }))
   .use(usersPlugin)
+  .use(orgsPlugin)
   .use(sessionsPlugin)
   .use(apisPlugin)
   .use(reportsPlugin)
@@ -378,6 +389,7 @@ async function call(method: string, path: string, body?: unknown) {
 beforeEach(() => {
   resetState();
   caller = null;
+  wrapDuplicateInserts = false;
 });
 
 // ── base-path ownership ───────────────────────────────────────────────────────
@@ -779,5 +791,24 @@ describe("sessions list for org_admins", () => {
     as(U.globalAdmin);
     const res = await call("GET", "/sessions");
     expect(res.body.items.map((i: { id: number }) => i.id).sort()).toEqual([10, 11, 12, 13, 14]);
+  });
+});
+
+// ── duplicate keys reported through drizzle-orm's DrizzleQueryError ───────────
+describe("duplicate entries wrapped in DrizzleQueryError answer 409", () => {
+  test("POST /users with a taken username", async () => {
+    wrapDuplicateInserts = true;
+    as(U.globalAdmin);
+    const res = await call("POST", "/users", { username: "taken", password: "a-long-enough-password", organizationId: ACME, roleId: 3 });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("CONFLICT");
+  });
+
+  test("POST /orgs with a taken name", async () => {
+    wrapDuplicateInserts = true;
+    as(U.globalAdmin);
+    const res = await call("POST", "/orgs", { name: "Acme" });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("CONFLICT");
   });
 });

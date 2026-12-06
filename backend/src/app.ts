@@ -20,6 +20,7 @@ import { applyForcedProxyHeaders, handleProxy, type ProxyContext } from "./proxy
 import { buildError } from "./utils/errors";
 import type { ProtectedContext } from "./types/http";
 import { pool } from "./db/client";
+import { loggableError } from "./db/errors";
 import { RootResponse, StatusResponse } from "./schemas/responses";
 
 // Two listeners, two apps:
@@ -81,7 +82,7 @@ export function adminErrorHandler({
   }
   console.error(
     `admin error requestId=${requestId} code=${String(code)} method=${request.method} path=${path}`,
-    error
+    loggableError(error)
   );
   set.status = 500;
   set.headers["x-request-id"] = requestId;
@@ -217,7 +218,7 @@ export function createGatewayApp(proxy: (context: ProxyContext) => unknown = han
         applyForcedProxyHeaders(set.headers as Record<string, string | number>);
         const status = code === "NOT_FOUND" ? 404 : code === "VALIDATION" || code === "PARSE" ? 400 : 500;
         set.status = status;
-        console.error("gateway error", code, error);
+        console.error("gateway error", code, loggableError(error));
         return status === 404
           ? buildError("NOT_FOUND", "Not found")
           : status === 400
