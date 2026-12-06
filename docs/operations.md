@@ -2,7 +2,7 @@
 
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0-lightgrey.svg)](../LICENSE.md)
 [![Bun](https://img.shields.io/badge/Bun-runtime-000000?logo=bun&logoColor=white)](../backend/package.json)
-[![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=nextdotjs&logoColor=white)](../frontend/package.json)
+[![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)](../frontend/package.json)
 [![Podman Quadlet](https://img.shields.io/badge/Podman-Quadlet-892CA0?logo=podman&logoColor=white)](../quadlet/)
 [![MariaDB 11.8](https://img.shields.io/badge/MariaDB-11.8_LTS-003545?logo=mariadb&logoColor=white)](../quadlet/api-manager-mariadb.container)
 
@@ -122,7 +122,7 @@ Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the
 | `DB_MIGRATE_USER` (`api_manager_migrate`) | `%` (pod only) | all privileges on the app database | the one-shot migrate container |
 | `healthcheck` | loopback | `USAGE` | the image's `healthcheck.sh` |
 
-Each run revokes everything from the app and migrator users before granting, so stale rights do not survive. MariaDB 11.8 runs with `--default-time-zone=+00:00`, `utf8mb4` and `utf8mb4_uca1400_ai_ci`, and `MARIADB_AUTO_UPGRADE=1` upgrades the system tables when an older data volume (11.4) is started with 11.8.
+Each run revokes everything from the app and migrator users before granting, so stale rights do not survive; any other account that still has rights on the app database (an old `DB_USER` after a rename) loses them, with a warning. `root@'%'`, which volumes created by older images still have, is dropped. MariaDB 11.8 runs with `--default-time-zone=+00:00`, `utf8mb4` and `utf8mb4_uca1400_ai_ci`, and `MARIADB_AUTO_UPGRADE=1` upgrades the system tables when an older data volume (11.4) is started with 11.8.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -167,7 +167,7 @@ To bump one:
 - `db_<yyyy-MM-dd_HHmmss>.sql.gz`: `mariadb-dump --single-transaction` run with `podman exec` in the MariaDB container, gzipped in a `busybox` container.
 - `caddy-data_<yyyy-MM-dd_HHmmss>.tar`: `podman volume export` of the Caddy data volume (internal CA and certificates).
 
-`scripts/backup.sh --list` lists them. `scripts/restore.sh <file>` restores one: a database dump with the backend stopped meanwhile, a Caddy archive with the edge stopped meanwhile. It asks for `YES` unless `--yes` is given.
+`scripts/backup.sh --list` lists them. `scripts/restore.sh <file>` restores one: a database dump drops and re-creates the database with the app stopped meanwhile; a Caddy archive replaces the whole data volume with the edge stopped meanwhile. Every service that was running is started again. It asks for `YES` unless `--yes` is given.
 
 To keep a copy outside Podman: `podman volume export systemd-api-manager-backups > api-manager-backups.tar`.
 
@@ -378,7 +378,7 @@ MariaDB cannot enforce a single FK across multiple tables, so validation is hand
 - Public HTTPS is terminated by Caddy with `tls internal` (a local CA) for `admin.localhost`, `gw.localhost`, `pma.localhost` and `localhost`. `skip_install_trust` keeps the CA out of any trust store, and `admin off` disables the Caddy admin API. The backend listens on plain HTTP inside the pod (admin API 3001, gateway 3002).
 - Caddy's CA and certificates live in the `api-manager-caddy-data` volume (backed up by `scripts/backup.sh`). The old `api-manager-tls` and `api-manager-jwt` volumes are gone; `uninstall.sh --purge` still removes them from older installs.
 - The Caddyfile in `infra/caddy/` is rendered by `install.sh` (ports, request size, phpMyAdmin site), checked with `caddy validate`, and written into the `api-manager-caddy-config` volume only when it changed; the edge restarts then.
-- Server settings: HTTP/1.1 and HTTP/2 only (the pod publishes TCP only, so no HTTP/3 and no `Alt-Svc` header), timeouts `read_header 10s`, `read_body 60s`, `write 90s`, `idle 2m`.
+- Server settings: HTTP/1.1 and HTTP/2 only (the pod publishes TCP only, so no HTTP/3 and no `Alt-Svc` header), timeouts `read_header 10s`, `read_body 60s`, `write 90s` (admin and phpMyAdmin only), `idle 2m`. The gateway listener has no write timeout: `PROXY_TIMEOUT_MS` is an idle timeout on the upstream socket, so a slow but live upstream can take longer than any fixed limit, and the backend already ends a stalled one.
 - Admin host: `encode zstd gzip`, request bodies up to 2 MB. Gateway host: request bodies up to `PROXY_MAX_REQUEST_BYTES`, no compression (proxied bodies pass through as they are). phpMyAdmin: up to 64 MB for imports.
 - Every site drops the `Server` header and writes a JSON access log to stdout, which ends up in the journal (`scripts/logs.sh edge`).
 
