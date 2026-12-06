@@ -1,6 +1,6 @@
 {
-  "id": "d6f6c325-ffe9-459f-9e8d-e850af7889d3",
-  "prevId": "2a3c2b1f-94f1-4b55-83f5-e46f1ccb46dd",
+  "id": "f5b6c88e-cb3c-44a6-b5bb-0ee4698133b4",
+  "prevId": "1f9aa5ba-da6f-4cc1-b377-0e58fb93ff8e",
   "version": "5",
   "dialect": "mysql",
   "tables": {
@@ -193,19 +193,6 @@
             "deny_reason_id"
           ],
           "tableTo": "deny_reasons",
-          "columnsTo": [
-            "id"
-          ],
-          "onUpdate": "restrict",
-          "onDelete": "restrict"
-        },
-        "fk_access_gateway_token": {
-          "name": "fk_access_gateway_token",
-          "tableFrom": "access_logs",
-          "columnsFrom": [
-            "gateway_token_id"
-          ],
-          "tableTo": "gateway_tokens",
           "columnsTo": [
             "id"
           ],

@@ -2,7 +2,9 @@
 -- gateway_tokens keeps only the SHA-256 of each token (token_hash) and its
 -- public prefix (token_prefix: unique, used for the lookup, shown in the UI).
 -- gateway_token_apis lists the APIs a token may call. access_logs gets
--- gateway_token_id: the token a gateway request used, NULL otherwise.
+-- gateway_token_id: the token a gateway request used, NULL otherwise. It is
+-- indexed but has no foreign key, so adding it needs no ALGORITHM=COPY rebuild
+-- of access_logs and old revoked or expired tokens can be purged.
 CREATE TABLE `gateway_token_apis` (
 	`id` bigint AUTO_INCREMENT NOT NULL,
 	`token_id` bigint NOT NULL,
@@ -36,5 +38,4 @@ ALTER TABLE `gateway_tokens` ADD CONSTRAINT `fk_gateway_token_revoked_by` FOREIG
 CREATE INDEX `idx_gateway_token_api_api` ON `gateway_token_apis` (`api_id`);--> statement-breakpoint
 CREATE INDEX `idx_gateway_token_user` ON `gateway_tokens` (`user_id`);--> statement-breakpoint
 CREATE INDEX `idx_gateway_token_org` ON `gateway_tokens` (`organization_id`);--> statement-breakpoint
-ALTER TABLE `access_logs` ADD CONSTRAINT `fk_access_gateway_token` FOREIGN KEY (`gateway_token_id`) REFERENCES `gateway_tokens`(`id`) ON DELETE restrict ON UPDATE restrict;--> statement-breakpoint
 CREATE INDEX `idx_access_gateway_token` ON `access_logs` (`gateway_token_id`);

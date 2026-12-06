@@ -329,7 +329,8 @@ export const accessLogs = mysqlTable(
     clientIp: varchar("client_ip", { length: 64 }).notNull(),
     denyReasonId: int("deny_reason_id"),
     createdUtc: datetime("created_UTC").notNull(),
-    // The gateway API token the request was made with (migration 0006), else NULL.
+    // The gateway API token the request was made with (migration 0006), else
+    // NULL. Indexed, no foreign key (see below).
     gatewayTokenId: bigint("gateway_token_id", { mode: "number" })
   },
   (t) => ({
@@ -364,14 +365,10 @@ export const accessLogs = mysqlTable(
       foreignColumns: [denyReasons.id]
     })
       .onDelete("restrict")
-      .onUpdate("restrict"),
-    fkAccessGatewayToken: foreignKey({
-      name: "fk_access_gateway_token",
-      columns: [t.gatewayTokenId],
-      foreignColumns: [gatewayTokens.id]
-    })
-      .onDelete("restrict")
       .onUpdate("restrict")
+    // gateway_token_id has an index but deliberately no foreign key: adding
+    // one to a large access_logs forces an ALGORITHM=COPY rebuild, and old
+    // revoked/expired tokens must stay purgeable while their log rows remain.
   })
 );
 
