@@ -21,6 +21,13 @@ export function isDuplicateEntryError(error: unknown): boolean {
   return errorCode(unwrapDbError(error)) === "ER_DUP_ENTRY";
 }
 
+/** True for an InnoDB deadlock (ER_LOCK_DEADLOCK, 1213), wrapped or not. */
+export function isDeadlockError(error: unknown): boolean {
+  const inner = unwrapDbError(error);
+  if (errorCode(inner) === "ER_LOCK_DEADLOCK") return true;
+  return typeof inner === "object" && inner !== null && "errno" in inner && inner.errno === 1213;
+}
+
 /**
  * Log-safe text for an error: for a database error the driver's message and
  * code, never the SQL parameters; other errors keep their message.

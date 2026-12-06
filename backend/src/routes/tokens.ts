@@ -12,7 +12,7 @@
 import { Elysia, t } from "elysia";
 import { checkUserManagement, type TargetUser } from "../authz";
 import { config } from "../config";
-import { lockUserRow, query as dbQuery, withTransaction, type QueryValue } from "../db/index";
+import { lockUserRow, query as dbQuery, TransactionRefused, withTransaction, type QueryValue } from "../db/index";
 import {
   generateGatewayToken,
   intersectScopes,
@@ -24,6 +24,7 @@ import {
   tokenState
 } from "../gatewayTokens";
 import { logSecurityEvent } from "../logging";
+import { sessionIsLive } from "../sessions";
 import { requireRole } from "../middleware/requireRole";
 import { MyTokenList, TokenCreated, TokenList, TokenScopeList, OkResponse, ErrorResponse, authErrors } from "../schemas/responses";
 import type { ProtectedContext } from "../types/http";
@@ -115,10 +116,12 @@ async function reachableApis(user: AuthUser) {
 }
 
 /** Why a token could not be created inside the locked transaction. */
-export class TokenCreateRefused extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
-    super(message);
-  }
+export class TokenCreateRefused extends TransactionRefused {}
+
+/** The id of the 'active' row of a status lookup table (read outside any transaction). */
+async function activeStatusId(table: "user_statuses" | "organization_statuses"): Promise<number | undefined> {
+  const rows = await dbQuery<{ id: number | string }[]>(`SELECT id FROM ${table} WHERE name = 'active'`);
+  return rows[0] === undefined ? undefined : Number(rows[0].id);
 }
 
 /**
@@ -142,13 +145,17 @@ async function insertToken(
   expiresUtc: string
 ): Promise<{ id: number; token: string; prefix: string }> {
   const generated = generateGatewayToken();
+  // Lookup ids, read before the transaction: inside it, a plain read before
+  // the locking reads would fix the snapshot early (see lockUserRow).
+  const activeUserStatus = await activeStatusId("user_statuses");
+  const activeOrgStatus = await activeStatusId("organization_statuses");
   return withTransaction(async (q) => {
+    // Locking reads first, plain reads (the count) after them.
     // Lock the users row only. Joining user_statuses here would also lock
     // its shared 'active' row and serialise every create (and user create or
     // unarchive) across all users.
     const owner = await lockUserRow(q, user.id);
-    const activeUser = await q<{ id: number | string }[]>("SELECT id FROM user_statuses WHERE name = 'active'");
-    if (!owner || Number(owner.status_id) !== Number(activeUser[0]?.id)) {
+    if (!owner || Number(owner.status_id) !== activeUserStatus) {
       throw new TokenCreateRefused(403, "USER_ARCHIVED", "User is archived");
     }
     if (Number(owner.organization_id) !== Number(user.organizationId)) {
@@ -159,13 +166,7 @@ async function insertToken(
     // password reset (or a self-service change that revokes tokens) takes the
     // same lock and revokes sessions and tokens in one transaction. If it
     // committed while this request was in flight, refuse.
-    const session = user.sessionId === undefined
-      ? []
-      : await q<{ id: number | string }[]>(
-          "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
-          [user.sessionId, user.id, nowUtc()]
-        );
-    if (session.length === 0) {
+    if (user.sessionId === undefined || !(await sessionIsLive(q, user.sessionId, user.id))) {
       throw new TokenCreateRefused(401, "SESSION_EXPIRED", "Session expired");
     }
     // The org row alone, with a shared lock: an org archive that commits
@@ -174,8 +175,7 @@ async function insertToken(
       "SELECT status_id FROM organizations WHERE id = ? LOCK IN SHARE MODE",
       [user.organizationId]
     );
-    const activeOrg = await q<{ id: number | string }[]>("SELECT id FROM organization_statuses WHERE name = 'active'");
-    if (!org[0] || Number(org[0].status_id) !== Number(activeOrg[0]?.id)) {
+    if (!org[0] || Number(org[0].status_id) !== activeOrgStatus) {
       throw new TokenCreateRefused(403, "ORG_ARCHIVED", "Organization is archived");
     }
     const countRows = await q<{ n: number | string }[]>(

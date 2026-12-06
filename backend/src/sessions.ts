@@ -155,6 +155,20 @@ export async function revokeSessionsForUser(userId: number, q: Query = query): P
   );
 }
 
+/**
+ * Inside a transaction: is this session of this user still unrevoked and
+ * unexpired? Reads it with a shared lock, so it sees the latest committed
+ * state (for example a password reset that revoked it while the request was
+ * in flight) and a revoke cannot commit until this transaction ends.
+ */
+export async function sessionIsLive(q: Query, sessionId: number, userId: number): Promise<boolean> {
+  const rows = await q<{ id: number | string }[]>(
+    "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
+    [sessionId, userId, nowUtc()]
+  );
+  return rows.length > 0;
+}
+
 /** Revoke every open session of a user except one (the caller's own). */
 export async function revokeOtherSessionsForUser(userId: number, keepSessionId: number, q: Query = query): Promise<void> {
   await q(

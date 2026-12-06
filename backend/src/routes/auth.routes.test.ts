@@ -39,7 +39,7 @@ const HASHES = {
   zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
 };
 
-type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number>; tx: string[]; txSql: string[]; failSql: string | null };
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number>; tx: string[]; txSql: string[]; failSql: string | null; deadlockSql: string | null; onBegin: (() => void) | null };
 let state: State;
 
 function resetState() {
@@ -57,7 +57,9 @@ function resetState() {
     openGatewayTokens: { 2: 2 },
     tx: [],
     txSql: [],
-    failSql: null
+    failSql: null,
+    deadlockSql: null,
+    onBegin: null
   };
 }
 resetState();
@@ -67,9 +69,17 @@ const userById = (id: unknown) => state.users.find((u) => u.id === Number(id));
 function run(rawSql: string, params: unknown[]): unknown {
   const s = rawSql.replace(/\s+/g, " ").trim();
   if (state.failSql !== null && s === state.failSql) throw new Error("fake db: injected failure");
-  if (s === "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE") {
+  if (state.deadlockSql !== null && s === state.deadlockSql) {
+    state.deadlockSql = null;
+    throw Object.assign(new Error("Deadlock found when trying to get lock"), { code: "ER_LOCK_DEADLOCK", errno: 1213 });
+  }
+  if (s === "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE") {
+    const sess = state.sessions.find((x) => x.id === Number(params[0]) && x.user_id === Number(params[1]) && !x.revoked);
+    return sess ? [{ id: sess.id }] : [];
+  }
+  if (s === "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE") {
     const u = userById(params[0]);
-    return u ? [{ organization_id: u.organization_id, status_id: 1 }] : [];
+    return u ? [{ organization_id: u.organization_id, status_id: 1, password_hash: u.password_hash }] : [];
   }
 
   if (s.startsWith("SELECT u.id, u.username, u.password_hash, u.organization_id, r.name as role, s.name as status, os.name as organization_status FROM users u")) {
@@ -163,6 +173,9 @@ const fakePool = {
       },
       beginTransaction: async () => {
         state.tx.push("begin");
+        // Another transaction that commits just before this one gets the lock.
+        state.onBegin?.();
+        state.onBegin = null;
         snapshot = JSON.stringify({ users: state.users, sessions: state.sessions, openGatewayTokens: state.openGatewayTokens });
       },
       commit: async () => { state.tx.push("commit"); snapshot = null; },
@@ -369,11 +382,68 @@ describe("password change", () => {
     expect(res.status).toBe(200);
     expect(state.tx).toEqual(["begin", "commit", "release"]);
     expect(state.txSql).toEqual([
-      "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE",
+      "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE",
+      "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
       "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?",
       "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL",
       "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL"
     ]);
+  });
+
+  test("an admin reset that commits while the change is in flight is not undone: 401, nothing written", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    state.tx = [];
+    state.audits = [];
+    const resetHash = await Bun.password.hash("admin-chosen-reset-pw", { algorithm: "bcrypt", cost: 4 });
+    // The reset commits after the current password was verified, before the lock.
+    state.onBegin = () => {
+      state.users[1].password_hash = resetHash;
+      for (const s of state.sessions) if (s.user_id === 2) s.revoked = true;
+      state.openGatewayTokens[2] = 0;
+    };
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "attacker-password-99" }
+    });
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe("INVALID_CREDENTIALS");
+    expect(state.tx).toEqual(["begin", "rollback", "release"]);
+    expect(state.users[1].password_hash).toBe(resetHash);
+    expect(state.audits).not.toContain("PASSWORD_CHANGE");
+  });
+
+  test("a session revoked while the change is in flight gets 401 and writes nothing", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const before = state.users[1].password_hash;
+    const mine = state.sessions[state.sessions.length - 1];
+    state.tx = [];
+    state.audits = [];
+    state.onBegin = () => { mine.revoked = true; };
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99" }
+    });
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe("SESSION_EXPIRED");
+    expect(state.tx).toEqual(["begin", "rollback", "release"]);
+    expect(state.users[1].password_hash).toBe(before);
+    expect(state.audits).not.toContain("PASSWORD_CHANGE");
+  });
+
+  test("a deadlock re-runs the change once: 200, two begins, one rollback, one commit, one audit", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    state.tx = [];
+    state.audits = [];
+    state.deadlockSql = "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL";
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99", revokeApiTokens: true }
+    });
+    expect(res.status).toBe(200);
+    expect(state.tx).toEqual(["begin", "rollback", "release", "begin", "commit", "release"]);
+    expect(await Bun.password.verify("ada-new-password-99", state.users[1].password_hash)).toBe(true);
+    expect(state.openGatewayTokens[2] ?? 0).toBe(0);
+    expect(state.audits.filter((a) => a === "PASSWORD_CHANGE")).toHaveLength(1);
   });
 
   test("a failure inside the change rolls it all back: old password, sessions and tokens kept, 500", async () => {

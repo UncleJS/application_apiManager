@@ -72,8 +72,11 @@ type State = {
   /** Transaction events (begin, commit, rollback, release) and the SQL run inside. */
   txEvents: string[];
   txSql: string[];
-  /** SQL that throws when run (simulates a failure mid-transaction). */
+  /** SQL (a prefix of the normalised text) that throws failError when run: a failure mid-transaction. */
   failSql: string | null;
+  failError: unknown;
+  /** When set, the users row read under the lock shows this org (a move that committed meanwhile). */
+  lockedOrgId: number | null;
 };
 let state: State;
 
@@ -115,7 +118,9 @@ function resetState() {
     lockBusy: false,
     txEvents: [],
     txSql: [],
-    failSql: null
+    failSql: null,
+    failError: null,
+    lockedOrgId: null
   };
 }
 resetState();
@@ -158,10 +163,10 @@ function projectApi(selectList: string, row: ApiRow): Record<string, unknown> {
 function run(rawSql: string, params: unknown[]): unknown {
   const s = rawSql.replace(/\s+/g, " ").trim();
   let m: RegExpExecArray | null;
-  if (state.failSql !== null && s === state.failSql) throw new Error("fake db: injected failure");
-  if (s === "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE") {
+  if (state.failSql !== null && s.startsWith(state.failSql)) throw state.failError ?? new Error("fake db: injected failure");
+  if (s === "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE") {
     const u = userById(params[0]);
-    return u ? [{ organization_id: u.organization_id, status_id: 1 }] : [];
+    return u ? [{ organization_id: state.lockedOrgId ?? u.organization_id, status_id: 1, password_hash: "x" }] : [];
   }
 
   if (/^SELECT u\.id, u\.organization_id, r\.name AS role FROM users u JOIN roles r ON u\.role_id = r\.id WHERE u\.id = \?$/.test(s)) {
@@ -550,7 +555,7 @@ describe("org_admin cannot act on global admins or peer org admins", () => {
     expect((await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" })).status).toBe(200);
     expect(state.txEvents).toEqual(["begin", "commit", "release"]);
     const sqlIn = state.txSql.map((s) => s.replace(/\s+/g, " ").trim());
-    expect(sqlIn[0]).toBe("SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE");
+    expect(sqlIn[0]).toBe("SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE");
     expect(sqlIn[1]).toStartWith("UPDATE users SET ");
     expect(sqlIn.slice(2)).toEqual([
       "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND revoked_UTC IS NULL",
@@ -568,6 +573,29 @@ describe("org_admin cannot act on global admins or peer org admins", () => {
     expect(res.status).toBe(500);
     expect(state.txEvents).toEqual(["begin", "rollback", "release"]);
     // Neither the new password nor the session revoke reached the database.
+    expect(state.writes).toEqual([]);
+  });
+
+  test("a duplicate username inside the transaction is 409 and rolls back", async () => {
+    as(U.acmeAdmin);
+    state.txEvents = [];
+    state.failSql = "UPDATE users SET ";
+    state.failError = Object.assign(new Error("Duplicate entry"), { code: "ER_DUP_ENTRY" });
+    const res = await call("PUT", `/users/${U.acmeUser.id}`, { username: "taken-name", password: "a-new-long-password" });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("CONFLICT");
+    expect(state.txEvents).toEqual(["begin", "rollback", "release"]);
+    expect(state.writes).toEqual([]);
+  });
+
+  test("a user moved to another org after the checks but before the lock: 409, nothing written", async () => {
+    as(U.acmeAdmin);
+    state.txEvents = [];
+    state.lockedOrgId = GLOBEX;
+    const res = await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("CONFLICT");
+    expect(state.txEvents).toEqual(["begin", "rollback", "release"]);
     expect(state.writes).toEqual([]);
   });
 

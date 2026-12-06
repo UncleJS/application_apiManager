@@ -59,6 +59,8 @@ type State = {
   /** Session id → user id; every user's session is 1000 + user id. */
   sessionUser: Record<number, number>;
   revokedSessions: number[];
+  /** The next statement starting with this text fails once with a deadlock. */
+  deadlockSql: string | null;
 };
 let state: State;
 
@@ -81,7 +83,8 @@ function resetState() {
     archivedOrgs: [],
     txSql: [],
     sessionUser: Object.fromEntries(Object.values(U).map((u) => [1000 + u.id, u.id])),
-    revokedSessions: []
+    revokedSessions: [],
+    deadlockSql: null
   };
 }
 resetState();
@@ -143,7 +146,7 @@ function run(s: string, params: unknown[]): unknown {
       }));
   }
   // Status ids: 1 active, 2 archived (users and organizations alike).
-  if (s === "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE") {
+  if (s === "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE") {
     const u = userById(params[0]);
     return u ? [{ organization_id: u.organization_id, status_id: u.status === "archived" ? 2 : 1 }] : [];
   }
@@ -207,6 +210,10 @@ const fakePool = {
     return {
       execute: async (sqlText: string, params: unknown[] = []) => {
         state.txSql.push(sqlText);
+        if (state.deadlockSql !== null && sqlText.startsWith(state.deadlockSql)) {
+          state.deadlockSql = null;
+          throw Object.assign(new Error("Deadlock found when trying to get lock"), { code: "ER_LOCK_DEADLOCK", errno: 1213 });
+        }
         return execute(sqlText, params);
       },
       beginTransaction: async () => {
@@ -388,7 +395,7 @@ describe("create", () => {
     as(U.acmeUser);
     expect((await create([1])).status).toBe(201);
     const at = (prefix: string) => state.txSql.findIndex((s) => s.startsWith(prefix));
-    const lock = at("SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE");
+    const lock = at("SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE");
     const session = at("SELECT id FROM sessions WHERE id = ?");
     const count = at("SELECT COUNT(*) AS n FROM gateway_tokens");
     const insert = at("INSERT INTO gateway_tokens");
@@ -403,11 +410,32 @@ describe("create", () => {
     expect((await create([1])).status).toBe(201);
     const locking = state.txSql.filter((s) => /FOR UPDATE|LOCK IN SHARE MODE/.test(s));
     expect(locking).toEqual([
-      "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE",
+      "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE",
       "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
       "SELECT status_id FROM organizations WHERE id = ? LOCK IN SHARE MODE"
     ]);
     expect(locking.some((s) => /JOIN|_statuses/.test(s))).toBe(false);
+  });
+
+  test("no plain read comes before a locking read in the transaction (it would fix the snapshot early)", async () => {
+    as(U.acmeUser);
+    expect((await create([1])).status).toBe(201);
+    const reads = state.txSql.filter((s) => s.startsWith("SELECT"));
+    const lastLocking = reads.map((s) => /FOR UPDATE|LOCK IN SHARE MODE/.test(s)).lastIndexOf(true);
+    const firstPlain = reads.findIndex((s) => !/FOR UPDATE|LOCK IN SHARE MODE/.test(s));
+    expect(firstPlain).toBeGreaterThan(lastLocking);
+    // The status lookups are read before the transaction starts.
+    expect(state.txSql.some((s) => s.includes("_statuses"))).toBe(false);
+  });
+
+  test("a deadlock re-runs the create once: 201, one token, one audit", async () => {
+    as(U.acmeUser);
+    state.deadlockSql = "INSERT INTO gateway_tokens";
+    const res = await create([1]);
+    expect(res.status).toBe(201);
+    expect(state.tx).toEqual(["begin", "rollback", "release", "begin", "commit", "release"]);
+    expect(state.tokens).toHaveLength(1);
+    expect(state.audits).toHaveLength(1);
   });
 
   test("a session revoked by a password reset while the request was in flight gets no token", async () => {

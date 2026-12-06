@@ -14,7 +14,7 @@ import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
-import { lockUserRow, withTransaction, type QueryValue } from "../db/index";
+import { lockUserRow, TransactionRefused, withTransaction, type QueryValue } from "../db/index";
 import { checkRoleAssignment, checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { UserList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
@@ -207,7 +207,14 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       let gatewayTokensRevokedCount = 0;
       try {
         gatewayTokensRevokedCount = await withTransaction(async (q) => {
-          await lockUserRow(q, userId);
+          // The checks above (who may manage this user, whether the org
+          // changes) used a read taken before the lock. If the user moved org
+          // in between, those decisions are stale: refuse rather than apply them.
+          const locked = await lockUserRow(q, userId);
+          if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "User not found");
+          if (Number(locked.organization_id) !== Number(target.organization_id)) {
+            throw new TransactionRefused(409, "CONFLICT", "The user was changed meanwhile. Reload and try again.");
+          }
           await q(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`, values);
           if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
             await revokeSessionsForUser(userId, q);
@@ -215,6 +222,10 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
           return tokensRevoked ? revokeGatewayTokensForUser(userId, authUser.id, q) : 0;
         });
       } catch (error) {
+        if (error instanceof TransactionRefused) {
+          set.status = error.status;
+          return buildError(error.code, error.message);
+        }
         if (isDuplicateEntryError(error)) {
           set.status = 409;
           return buildError("CONFLICT", "Username already exists");

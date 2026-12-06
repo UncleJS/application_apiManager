@@ -27,12 +27,13 @@ import {
   revokeSession,
   revokeSessionByToken,
   revokeSessionsForUser,
+  sessionIsLive,
   SESSION_COOKIE
 } from "../sessions";
 import { authenticatePlugin } from "../middleware/authenticate";
 import { logSecurityEvent } from "../logging";
 import { revokeGatewayTokensForUser } from "../gatewayTokens";
-import { lockUserRow, withTransaction } from "../db/index";
+import { lockUserRow, TransactionRefused, withTransaction } from "../db/index";
 import { dbErrorMessage } from "../db/errors";
 import { OkResponse, MeResponse, ErrorResponse } from "../schemas/responses";
 
@@ -321,23 +322,42 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       // commit together (or not at all) under the users row lock that token
       // creation also takes, so a create in flight cannot slip a live token
       // in after the revoke sweep.
-      const gatewayTokensRevoked = await withTransaction(async (q) => {
-        await lockUserRow(q, authUser.id);
-        await q(
-          "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?",
-          [newHash, nowUtc(), authUser.id]
-        );
-        // Every other session is signed out; the caller's own stays valid.
-        if (authUser.sessionId) {
-          await revokeOtherSessionsForUser(authUser.id, authUser.sessionId, q);
-        } else {
-          await revokeSessionsForUser(authUser.id, q);
+      let gatewayTokensRevoked: number;
+      try {
+        gatewayTokensRevoked = await withTransaction(async (q) => {
+          // Re-check under the lock what was checked before it. An admin reset
+          // that committed while this request was hashing has changed the hash
+          // (the current password we verified is no longer the password) and
+          // revoked this session; writing now would undo that reset.
+          const locked = await lockUserRow(q, authUser.id);
+          if (!locked || locked.password_hash !== currentHash) {
+            throw new TransactionRefused(401, "INVALID_CREDENTIALS", "The password was changed meanwhile. Sign in again.");
+          }
+          if (authUser.sessionId && !(await sessionIsLive(q, authUser.sessionId, authUser.id))) {
+            throw new TransactionRefused(401, "SESSION_EXPIRED", "Session expired");
+          }
+          await q(
+            "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?",
+            [newHash, nowUtc(), authUser.id]
+          );
+          // Every other session is signed out; the caller's own stays valid.
+          if (authUser.sessionId) {
+            await revokeOtherSessionsForUser(authUser.id, authUser.sessionId, q);
+          } else {
+            await revokeSessionsForUser(authUser.id, q);
+          }
+          // Opt-in: someone who suspects their account was used can end their
+          // gateway API tokens in the same step. Off by default, so a routine
+          // change does not break their clients.
+          return body.revokeApiTokens === true ? revokeGatewayTokensForUser(authUser.id, authUser.id, q) : 0;
+        });
+      } catch (error) {
+        if (error instanceof TransactionRefused) {
+          set.status = error.status;
+          return buildError(error.code, error.message);
         }
-        // Opt-in: someone who suspects their account was used can end their
-        // gateway API tokens in the same step. Off by default, so a routine
-        // change does not break their clients.
-        return body.revokeApiTokens === true ? revokeGatewayTokensForUser(authUser.id, authUser.id, q) : 0;
-      });
+        throw error;
+      }
       loginLimiter.recordSuccess(clientIp, username);
 
       await logSecurityEvent({
