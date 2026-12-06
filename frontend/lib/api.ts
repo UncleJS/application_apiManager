@@ -104,6 +104,9 @@ export type ReportResult = {
 /** Requests whose 401/403 must not trigger the global sign-out redirect. */
 const AUTH_FLOW_PATHS = new Set(["/auth/login", "/auth/logout"]);
 
+/** Detail of the window "auth:required" event fired when the session is lost. */
+export type AuthRequiredDetail = { status: number; code?: string };
+
 async function request<T = unknown>(
   path: string,
   options: RequestInit = {}
@@ -135,7 +138,7 @@ async function request<T = unknown>(
     // or sign-out is reported to the caller instead.
     const sessionLost = res.status === 401 || (res.status === 403 && code === "USER_ARCHIVED");
     if (sessionLost && !AUTH_FLOW_PATHS.has(path) && typeof window !== "undefined") {
-      window.dispatchEvent(new Event("auth:required"));
+      window.dispatchEvent(new CustomEvent<AuthRequiredDetail>("auth:required", { detail: { status: res.status, code } }));
     }
     throw new RequestError(msg, res.status, code);
   }

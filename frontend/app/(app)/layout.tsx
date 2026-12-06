@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
+import { loginRedirectPath } from "@/lib/returnTo";
 import Sidebar from "@/components/Sidebar";
 
 function AppShell({ children }: { children: React.ReactNode }) {
@@ -11,8 +12,10 @@ function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!loading && !user) {
-      const path = `${window.location.pathname}${window.location.search}`;
-      router.push(`/login?returnTo=${encodeURIComponent(path)}`);
+      // replace, not push: Back must not land on a page that redirects again.
+      // The auth:required handler computes the same target, so the two agree.
+      const target = loginRedirectPath(`${window.location.pathname}${window.location.search}`);
+      if (target) router.replace(target);
     }
   }, [user, loading, router]);
 

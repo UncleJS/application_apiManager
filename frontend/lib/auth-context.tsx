@@ -1,7 +1,8 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { getMe, logout, type User } from "@/lib/api";
+import { getMe, logout, type AuthRequiredDetail, type User } from "@/lib/api";
+import { loginRedirectPath } from "@/lib/returnTo";
 import { normalizeUser } from "@/lib/normalizeUser";
 import { useRouter } from "next/navigation";
 
@@ -55,18 +56,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Pages load several requests at once; handle only the first failure of
     // a burst. /login is outside this provider, so it unmounts after redirecting.
     let signingOut = false;
-    const handler = () => {
+    const handler = async (event: Event) => {
       if (signingOut) return;
       signingOut = true;
-      // Clear the session cookie too: a 403 USER_ARCHIVED leaves it in place.
-      logout().catch(() => undefined);
-      setUser(null);
-      const path = `${window.location.pathname}${window.location.search}`;
-      if (path.startsWith("/login")) {
-        router.replace("/login");
-        return;
+      const detail = (event as CustomEvent<AuthRequiredDetail | undefined>).detail;
+      // Only a 403 USER_ARCHIVED leaves a live cookie behind, so only then
+      // sign out. On a 401 the session is already gone and the backend has
+      // cleared the cookie; calling logout() then could revoke a NEW session
+      // that another tab created in the meantime.
+      if (detail?.status === 403 && detail.code === "USER_ARCHIVED") {
+        await logout().catch(() => undefined);
       }
-      router.replace(`/login?returnTo=${encodeURIComponent(path)}`);
+      setUser(null);
+      const target = loginRedirectPath(`${window.location.pathname}${window.location.search}`);
+      if (target) router.replace(target);
     };
     window.addEventListener("auth:required", handler);
     return () => window.removeEventListener("auth:required", handler);

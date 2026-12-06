@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_RETURN_PATH, safeReturnPath } from "./returnTo";
+import { DEFAULT_RETURN_PATH, loginRedirectPath, safeReturnPath } from "./returnTo";
 
 const ORIGIN = "https://admin.localhost:1100";
 const check = (value: string | null | undefined) => safeReturnPath(value, ORIGIN);
@@ -59,5 +59,30 @@ describe("safeReturnPath", () => {
   test("works without an explicit origin (server render)", () => {
     expect(safeReturnPath("/apis?org=1")).toBe("/apis?org=1");
     expect(safeReturnPath("//evil.example")).toBe(DEFAULT_RETURN_PATH);
+  });
+
+  test("never returns to /login", () => {
+    expect(check("/login")).toBe(DEFAULT_RETURN_PATH);
+    expect(check("/login?returnTo=%2Fusers")).toBe(DEFAULT_RETURN_PATH);
+    expect(check("/login/")).toBe(DEFAULT_RETURN_PATH);
+    expect(check("/loginx")).toBe("/loginx");
+  });
+});
+
+describe("loginRedirectPath", () => {
+  const redirect = (path: string) => loginRedirectPath(path, ORIGIN);
+
+  test("carries the current page as returnTo", () => {
+    expect(redirect("/reports")).toBe("/login?returnTo=%2Freports");
+    expect(redirect("/users?tab=2")).toBe("/login?returnTo=%2Fusers%3Ftab%3D2");
+  });
+
+  test("does not redirect when already on /login", () => {
+    expect(redirect("/login")).toBeNull();
+    expect(redirect("/login?returnTo=%2Freports")).toBeNull();
+  });
+
+  test("drops an unsafe current path instead of nesting it", () => {
+    expect(redirect("//evil.example")).toBe("/login");
   });
 });

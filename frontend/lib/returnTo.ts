@@ -42,5 +42,31 @@ export function safeReturnPath(value: string | null | undefined, origin?: string
   if (url.origin !== new URL(base).origin) return DEFAULT_RETURN_PATH;
   if (!url.pathname.startsWith("/") || url.pathname.startsWith("//")) return DEFAULT_RETURN_PATH;
 
-  return `${url.pathname}${url.search}${url.hash}`;
+  const path = `${url.pathname}${url.search}${url.hash}`;
+  // Going "back" to /login after signing in would only loop.
+  return isLoginPath(url.pathname) ? DEFAULT_RETURN_PATH : path;
+}
+
+/** True for /login itself and anything under it. */
+export function isLoginPath(pathname: string): boolean {
+  return pathname === "/login" || pathname.startsWith("/login/");
+}
+
+/**
+ * The /login URL to send a signed-out user to from `currentPath` (pathname +
+ * search), or null when they are already on /login. A returnTo that would point
+ * back at /login is dropped, so returnTo values never nest.
+ */
+export function loginRedirectPath(currentPath: string, origin?: string): string | null {
+  const base = origin ?? (typeof window !== "undefined" ? window.location.origin : SSR_ORIGIN);
+  let pathname: string;
+  try {
+    pathname = new URL(currentPath, base).pathname;
+  } catch {
+    return "/login";
+  }
+  if (isLoginPath(pathname)) return null;
+  const target = safeReturnPath(currentPath, origin);
+  if (target === DEFAULT_RETURN_PATH) return "/login";
+  return `/login?returnTo=${encodeURIComponent(target)}`;
 }
