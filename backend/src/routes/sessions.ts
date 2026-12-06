@@ -50,8 +50,13 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const conditions: string[] = ["1=1"];
     const params: QueryValue[] = [];
     if (authUser.role !== "global_admin") {
+      // org_admins see the sessions they may manage (see authz.ts): plain users
+      // in their org, and their own. Allow-list on the role so an unexpected
+      // role name stays hidden.
       conditions.push("u.organization_id = ?");
       params.push(authUser.organizationId);
+      conditions.push("(r.name = 'user' OR s.user_id = ?)");
+      params.push(authUser.id);
     } else if (orgId) {
       conditions.push("u.organization_id = ?");
       params.push(orgId);
