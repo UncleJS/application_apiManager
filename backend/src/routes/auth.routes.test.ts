@@ -143,6 +143,7 @@ mock.module("../db/client", () => ({ db: fakeDb, pool: fakePool }));
 
 const { createAdminApp } = await import("../app");
 const { loginLimiter } = await import("../utils/loginLimit");
+const { PASSWORD_CHANGE_MAX_FAILURES, resetPasswordChangeFailures } = await import("./auth");
 
 const app = createAdminApp({ isReady: () => true, adminOrigin: ADMIN_ORIGIN, docsEnabled: false });
 
@@ -174,6 +175,7 @@ async function login(username: string, password: string) {
 beforeEach(() => {
   resetState();
   loginLimiter.reset();
+  resetPasswordChangeFailures();
 });
 
 describe("login", () => {
@@ -440,5 +442,61 @@ describe("bcrypt rehash", () => {
     expect((await login("ada", PASSWORDS.ada)).status).toBe(200);
     expect(state.users[1].password_hash).toBe(hash);
     expect(state.rehashes).toBe(0);
+  });
+});
+
+describe("wrong current passwords on one session", () => {
+  test("the last allowed one revokes the session, is audited, and the session stops working", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const change = (currentPassword: string) =>
+      call("POST", "/auth/password", {
+        token: session.token,
+        body: { currentPassword, newPassword: "ada-new-password-99" }
+      });
+    for (let attempt = 1; attempt < PASSWORD_CHANGE_MAX_FAILURES; attempt += 1) {
+      const res = await change(`wrong-${attempt}`);
+      expect(res.status).toBe(401);
+      expect(res.body.code).toBe("INVALID_CREDENTIALS");
+    }
+    const auditsBefore = state.audits.length;
+    const last = await change("wrong-last");
+    expect(last.status).toBe(401);
+    expect(last.body.code).toBe("SESSION_REVOKED");
+    expect(last.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(state.sessions.find((s) => s.token_hash === hashToken(session.token!))?.revoked).toBe(true);
+    expect(state.audits.slice(auditsBefore)).toContain("SESSION_REVOKE");
+    expect(state.auditMeta.at(-1)).toMatchObject({ reason: "password_change_failures" });
+    // Even the right password no longer helps on this session, and nothing changed.
+    expect((await change(PASSWORDS.ada)).status).toBe(401);
+    expect(await Bun.password.verify(PASSWORDS.ada, state.users[1].password_hash)).toBe(true);
+  });
+
+  test("a correct current password resets the count", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const change = (currentPassword: string, newPassword: string) =>
+      call("POST", "/auth/password", { token: session.token, body: { currentPassword, newPassword } });
+    for (let attempt = 1; attempt < PASSWORD_CHANGE_MAX_FAILURES; attempt += 1) {
+      expect((await change(`wrong-${attempt}`, "ada-new-password-99")).status).toBe(401);
+    }
+    expect((await change(PASSWORDS.ada, "ada-new-password-99")).status).toBe(200);
+    for (let attempt = 1; attempt < PASSWORD_CHANGE_MAX_FAILURES; attempt += 1) {
+      expect((await change(`wrong-${attempt}`, "ada-newer-password-99")).body.code).toBe("INVALID_CREDENTIALS");
+    }
+  });
+
+  test("the count is per session", async () => {
+    const first = await login("ada", PASSWORDS.ada);
+    const second = await login("ada", PASSWORDS.ada);
+    for (let attempt = 1; attempt < PASSWORD_CHANGE_MAX_FAILURES; attempt += 1) {
+      await call("POST", "/auth/password", {
+        token: first.token,
+        body: { currentPassword: `wrong-${attempt}`, newPassword: "ada-new-password-99" }
+      });
+    }
+    const other = await call("POST", "/auth/password", {
+      token: second.token,
+      body: { currentPassword: "wrong-again", newPassword: "ada-new-password-99" }
+    });
+    expect(other.body.code).toBe("INVALID_CREDENTIALS");
   });
 });

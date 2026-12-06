@@ -22,6 +22,7 @@ import {
   createSession,
   getSessionUser,
   revokeOtherSessionsForUser,
+  revokeSession,
   revokeSessionByToken,
   revokeSessionsForUser,
   SESSION_COOKIE
@@ -46,6 +47,36 @@ export const USERNAME_MAX_LENGTH = 128;
 // The caller already holds a session, so only its own address+account pair is
 // limited: an account lock set by someone else must not block the change.
 const PASSWORD_CHANGE_SCOPES: readonly LimitScope[] = ["ip_user"];
+
+// Wrong current passwords allowed on one session before that session is
+// revoked. Unlike the address limits, this follows a stolen session across
+// addresses. Counts are in memory, like the login limits.
+export const PASSWORD_CHANGE_MAX_FAILURES = 5;
+const PASSWORD_CHANGE_TRACKED_MAX = 10_000;
+const passwordChangeFailures = new Map<number, number>();
+
+/** Counts a wrong current password; true when the session must be revoked. */
+function recordPasswordChangeFailure(sessionId: number): boolean {
+  const count = (passwordChangeFailures.get(sessionId) ?? 0) + 1;
+  passwordChangeFailures.delete(sessionId);
+  if (count >= PASSWORD_CHANGE_MAX_FAILURES) {
+    return true;
+  }
+  if (passwordChangeFailures.size >= PASSWORD_CHANGE_TRACKED_MAX) {
+    // Map order is oldest first.
+    const oldest = passwordChangeFailures.keys().next().value;
+    if (oldest !== undefined) {
+      passwordChangeFailures.delete(oldest);
+    }
+  }
+  passwordChangeFailures.set(sessionId, count);
+  return false;
+}
+
+/** For tests. */
+export function resetPasswordChangeFailures(): void {
+  passwordChangeFailures.clear();
+}
 
 type HeaderValue = string | string[] | undefined;
 
@@ -258,7 +289,23 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       if (!valid) {
         loginLimiter.recordFailure(clientIp, username, Date.now(), PASSWORD_CHANGE_SCOPES);
         set.status = 401;
+        if (authUser.sessionId && recordPasswordChangeFailure(authUser.sessionId)) {
+          await revokeSession(authUser.sessionId);
+          set.headers["Set-Cookie"] = clearSessionCookie();
+          await logSecurityEvent({
+            organizationId: authUser.organizationId,
+            userId: authUser.id,
+            actionCode: "SESSION_REVOKE",
+            entityName: "session",
+            entityId: authUser.sessionId,
+            metadata: { clientIp, reason: "password_change_failures", failures: PASSWORD_CHANGE_MAX_FAILURES }
+          });
+          return buildError("SESSION_REVOKED", "Too many wrong current passwords. Sign in again.");
+        }
         return buildError("INVALID_CREDENTIALS", "Current password is incorrect");
+      }
+      if (authUser.sessionId) {
+        passwordChangeFailures.delete(authUser.sessionId);
       }
 
       const newHash = await hashPassword(body.newPassword);

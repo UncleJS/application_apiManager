@@ -95,6 +95,7 @@ Passwords:
 - New passwords are 12 to 72 bytes. bcrypt ignores everything after 72 bytes, so longer new passwords are refused (400 `PASSWORD_TOO_LONG`), not truncated.
 - Older passwords longer than 72 bytes still work: bcryptjs only used their first 72 bytes, and login and `currentPassword` accept up to 1024 characters and check those same first 72 bytes.
 - `POST /api/auth/password` with `{ "currentPassword": "...", "newPassword": "..." }` changes the caller's own password. It signs out every other session of that user and keeps the current one. Wrong current passwords count only toward the address + username limit, so a username lock set by someone else does not block a signed-in user's password change.
+- The 5th wrong current password on one session revokes that session: the answer is 401 `SESSION_REVOKED`, the cookie is cleared, and a `SESSION_REVOKE` audit row records `"reason": "password_change_failures"`. A correct current password resets the count. This follows a stolen session even when it moves between addresses.
 
 [↑ Back to TOC](#table-of-contents)
 
