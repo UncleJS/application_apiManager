@@ -3,8 +3,29 @@ import {
   filterUpstreamResponseHeaders,
   isUpstreamRedirect,
   isUpstreamTimeout,
-  resolveUpstreamUrl
+  resolveUpstreamUrl,
+  upstreamHostParts
 } from "./proxy";
+
+describe("upstream host and TLS name", () => {
+  test("IPv6 literals lose their brackets and get no SNI", () => {
+    expect(upstreamHostParts(new URL("https://[2001:db8::1]:8443/x"))).toEqual({
+      hostname: "2001:db8::1",
+      servername: undefined
+    });
+  });
+
+  test("IPv4 literals get no SNI", () => {
+    expect(upstreamHostParts(new URL("https://203.0.113.5/x")).servername).toBeUndefined();
+  });
+
+  test("DNS names are sent as SNI", () => {
+    expect(upstreamHostParts(new URL("https://api.example.com/x"))).toEqual({
+      hostname: "api.example.com",
+      servername: "api.example.com"
+    });
+  });
+});
 
 describe("upstream path confinement", () => {
   test("keeps a suffix under the configured target path", () => {

@@ -4,7 +4,14 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createGatewayApp } from "./app";
-import { createProxyHandler, LOOP_GUARD_HEADER, PROXY_FORCED_RESPONSE_HEADERS, type ProxyDeps } from "./proxy";
+import {
+  createProxyHandler,
+  LOOP_GUARD_HEADER,
+  perClientLimit,
+  PROXY_FORCED_RESPONSE_HEADERS,
+  readBodyWithLimit,
+  type ProxyDeps
+} from "./proxy";
 
 type Upstream = { port: number; seenGuard: (string | null)[]; release: () => void; stop: () => void };
 
@@ -76,6 +83,112 @@ describe("gateway concurrency limit", () => {
       // The slot is free again.
       const third = await app.handle(new Request("http://gw.localhost/echo/c"));
       expect(third.status).toBe(200);
+    } finally {
+      upstream.release();
+      upstream.stop();
+    }
+  });
+});
+
+/** A request body that sends one byte and then stalls (a slowloris upload). */
+function stalledBody(): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([97]));
+    }
+  });
+}
+
+// Tests pick the client address through a header instead of a real peer.
+const byTestIp: Partial<ProxyDeps> = {
+  clientIp: ({ headers }) => String(headers["x-test-ip"] ?? "unknown")
+};
+
+function post(path: string, ip: string, body: BodyInit | ReadableStream<Uint8Array>) {
+  return new Request(`http://gw.localhost${path}`, {
+    method: "POST",
+    headers: { "x-test-ip": ip },
+    body,
+    duplex: "half"
+  } as RequestInit);
+}
+
+async function waitFor(condition: () => boolean) {
+  for (let tries = 0; tries < 200 && !condition(); tries += 1) {
+    await Bun.sleep(5);
+  }
+}
+
+describe("gateway slow uploads", () => {
+  test("readBodyWithLimit gives up at the deadline", async () => {
+    const started = Date.now();
+    const read = readBodyWithLimit(post("/echo/a", "a", stalledBody()), 1024, 50);
+    await expect(read).rejects.toThrow("REQUEST_TIMEOUT");
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  test("a stalled body gets 408 REQUEST_TIMEOUT", async () => {
+    const upstream = startUpstream(false);
+    try {
+      const app = gateway(upstream, { ...byTestIp, bodyTimeoutMs: () => 50 });
+      const res = await app.handle(post("/echo/a", "198.51.100.1", stalledBody()));
+      expect(res.status).toBe(408);
+      expect((await res.json()).code).toBe("REQUEST_TIMEOUT");
+      expectForcedHeaders(res);
+      expect(upstream.seenGuard).toEqual([]);
+    } finally {
+      upstream.stop();
+    }
+  });
+
+  test("uploads still in progress hold no global slot", async () => {
+    const upstream = startUpstream(false);
+    try {
+      // One global slot; four slow uploaders from different addresses.
+      const app = gateway(upstream, { ...byTestIp, maxConcurrency: () => 1, bodyTimeoutMs: () => 300 });
+      const slow = [1, 2, 3, 4].map((n) => app.handle(post("/echo/slow", `198.51.100.${n}`, stalledBody())));
+      await Bun.sleep(20);
+      const res = await app.handle(new Request("http://gw.localhost/echo/fast", { headers: { "x-test-ip": "203.0.113.9" } }));
+      expect(res.status).toBe(200);
+      for (const pending of slow) {
+        expect((await pending).status).toBe(408);
+      }
+    } finally {
+      upstream.stop();
+    }
+  });
+});
+
+describe("gateway per-client cap", () => {
+  test("one client may hold at most a quarter of the slots", async () => {
+    expect(perClientLimit(64)).toBe(16);
+    expect(perClientLimit(16)).toBe(4);
+    expect(perClientLimit(2)).toBe(1);
+    expect(perClientLimit(1)).toBe(1);
+  });
+
+  test("a client at its cap gets 503 while others still get through", async () => {
+    const upstream = startUpstream(true);
+    try {
+      const app = gateway(upstream, { ...byTestIp, maxConcurrency: () => 4 });
+      const get = (ip: string) => app.handle(new Request("http://gw.localhost/echo/a", { headers: { "x-test-ip": ip } }));
+      const first = get("2001:db8:1:2::1");
+      await waitFor(() => upstream.seenGuard.length === 1);
+      // Same /64, so the same client.
+      const second = await get("2001:db8:1:2::ffff");
+      expect(second.status).toBe(503);
+      expect((await second.json()).code).toBe("PROXY_BUSY");
+      expectForcedHeaders(second);
+
+      const other = get("198.51.100.20");
+      await waitFor(() => upstream.seenGuard.length === 2);
+      expect(upstream.seenGuard).toHaveLength(2);
+
+      upstream.release();
+      expect((await first).status).toBe(200);
+      expect((await other).status).toBe(200);
+      // The client's slot is free again.
+      expect((await get("2001:db8:1:2::1")).status).toBe(200);
     } finally {
       upstream.release();
       upstream.stop();

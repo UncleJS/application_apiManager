@@ -1,5 +1,6 @@
 import http from "node:http";
 import https from "node:https";
+import { isIP } from "node:net";
 import { buildError } from "./utils/errors";
 import { getMatchingApi, getNowSast, isWithinWindows, ApiDefinition, UserRecord } from "./access";
 import { logAccess, type AccessLogEntry } from "./logging";
@@ -10,7 +11,7 @@ import { normalizeRole } from "./middleware/authenticate";
 import { db } from "./db/client";
 import { sql } from "drizzle-orm";
 import { assertSafeTargetUrl } from "./utils/network";
-import { clientIpFrom } from "./utils/clientIp";
+import { clientIpFrom, ipLimitKey } from "./utils/clientIp";
 
 // Headers set on EVERY gateway response (proxied, error or redirect). Upstream
 // content is untrusted: a sandboxed CSP gives any HTML an opaque origin with no
@@ -205,6 +206,15 @@ export function isUpstreamTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 }
 
+/**
+ * The bare hostname of an upstream URL (URL keeps IPv6 literals bracketed) and
+ * the TLS SNI name to send: a DNS name only, never an IP literal.
+ */
+export function upstreamHostParts(target: URL): { hostname: string; servername: string | undefined } {
+  const hostname = target.hostname.replace(/^\[|\]$/g, "");
+  return { hostname, servername: isIP(hostname) ? undefined : hostname };
+}
+
 function requestUpstream(
   target: URL,
   address: string,
@@ -221,10 +231,11 @@ function requestUpstream(
       reject(error);
     };
     const lib = target.protocol === "https:" ? https : http;
+    const { servername } = upstreamHostParts(target);
     const req = lib.request(
       {
-        host: address,
-        servername: target.hostname,
+        host: address.replace(/^\[|\]$/g, ""),
+        ...(servername ? { servername } : {}),
         port: target.port || undefined,
         path: `${target.pathname}${target.search}`,
         method: init.method,
@@ -298,7 +309,17 @@ export function filterProxyHeaders(headers: Record<string, string | string[] | u
   return proxyHeaders;
 }
 
-async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Buffer | undefined> {
+/**
+ * Reads the whole request body, up to `maxBytes`, within `timeoutMs` in total.
+ * The deadline covers the whole body, so a client trickling one byte at a time
+ * cannot hold the request open. On expiry the reader is cancelled and
+ * REQUEST_TIMEOUT is thrown.
+ */
+export async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number,
+  timeoutMs: number
+): Promise<Buffer | undefined> {
   if (["GET", "HEAD"].includes(request.method) || !request.body) {
     return undefined;
   }
@@ -306,20 +327,31 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Bu
   const reader = request.body.getReader();
   const chunks: Buffer[] = [];
   let total = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("REQUEST_TIMEOUT")), timeoutMs);
+  });
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), deadline]);
+      if (done) {
+        break;
+      }
+
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        throw new Error("REQUEST_TOO_LARGE");
+      }
+
+      chunks.push(chunk);
     }
-
-    const chunk = Buffer.from(value);
-    total += chunk.length;
-    if (total > maxBytes) {
-      throw new Error("REQUEST_TOO_LARGE");
-    }
-
-    chunks.push(chunk);
+  } catch (error) {
+    reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
 
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
@@ -503,8 +535,12 @@ export type ProxyDeps = {
   logAccess: typeof logAccess;
   assertSafeTargetUrl: typeof assertSafeTargetUrl;
   maxRequestBytes: () => number;
-  /** Most requests proxied at once; more are refused with 503 PROXY_BUSY. */
+  /** Most requests at the upstream at once; more are refused with 503 PROXY_BUSY. */
   maxConcurrency: () => number;
+  /** Whole-body deadline for the request body; slower uploads get 408. */
+  bodyTimeoutMs: () => number;
+  /** The client address a request is counted under for the per-client cap. */
+  clientIp: (context: ProxyContext) => string;
 };
 
 const defaultProxyDeps: ProxyDeps = {
@@ -513,26 +549,64 @@ const defaultProxyDeps: ProxyDeps = {
   logAccess,
   assertSafeTargetUrl,
   maxRequestBytes: () => config.proxyMaxRequestBytes,
-  maxConcurrency: () => config.proxyMaxConcurrency
+  maxConcurrency: () => config.proxyMaxConcurrency,
+  bodyTimeoutMs: () => config.proxyBodyTimeoutMs,
+  clientIp: ({ headers, server, request }) => getClientIp(headers, server?.requestIP?.(request)?.address)
 };
+
+/** One client (IPv6 grouped by /64) may hold at most a quarter of the slots. */
+export function perClientLimit(maxConcurrency: number): number {
+  return Math.max(1, Math.ceil(maxConcurrency / 4));
+}
+
+function proxyBusy(context: ProxyContext, message: string) {
+  applyForcedProxyHeaders(context.set.headers);
+  context.set.status = 503;
+  context.set.headers["retry-after"] = "1";
+  return buildError("PROXY_BUSY", message);
+}
+
+/** Takes a global slot, or returns false when all are in use. */
+type AcquireSlot = () => boolean;
 
 export function createProxyHandler(overrides: Partial<ProxyDeps> = {}) {
   const deps: ProxyDeps = { ...defaultProxyDeps, ...overrides };
   // Each proxied request buffers up to the request and response limits in
-  // memory; the cap bounds that total and the number of open upstream sockets.
+  // memory; the global cap bounds that total and the open upstream sockets. A
+  // global slot is taken only once the body has been read (under its own
+  // deadline), so slow uploads cannot hold slots, and the per-client cap stops
+  // one source from filling them.
   let inFlight = 0;
+  const perClient = new Map<string, number>();
   return async (context: ProxyContext) => {
-    if (inFlight >= deps.maxConcurrency()) {
-      applyForcedProxyHeaders(context.set.headers);
-      context.set.status = 503;
-      context.set.headers["retry-after"] = "1";
-      return buildError("PROXY_BUSY", "The gateway is busy. Try again shortly.");
+    const max = deps.maxConcurrency();
+    const clientKey = ipLimitKey(deps.clientIp(context));
+    const held = perClient.get(clientKey) ?? 0;
+    if (held >= perClientLimit(max)) {
+      return proxyBusy(context, "Too many requests from this client in flight. Try again shortly.");
     }
-    inFlight += 1;
+    perClient.set(clientKey, held + 1);
+    let holdsSlot = false;
+    const acquire: AcquireSlot = () => {
+      if (inFlight >= max) {
+        return false;
+      }
+      inFlight += 1;
+      holdsSlot = true;
+      return true;
+    };
     try {
-      return await proxyRequest(context, deps);
+      return await proxyRequest(context, deps, acquire);
     } finally {
-      inFlight -= 1;
+      if (holdsSlot) {
+        inFlight -= 1;
+      }
+      const left = (perClient.get(clientKey) ?? 1) - 1;
+      if (left <= 0) {
+        perClient.delete(clientKey);
+      } else {
+        perClient.set(clientKey, left);
+      }
     }
   };
 }
@@ -548,7 +622,7 @@ async function recordAccess(deps: ProxyDeps, entry: AccessLogEntry): Promise<voi
 
 export const handleProxy = createProxyHandler();
 
-async function proxyRequest(context: ProxyContext, deps: ProxyDeps) {
+async function proxyRequest(context: ProxyContext, deps: ProxyDeps, acquireSlot: AcquireSlot) {
   const { request, set, headers, server } = context;
   // Forced first, so every exit path (404, deny, redirect, 5xx) carries them.
   applyForcedProxyHeaders(set.headers);
@@ -643,7 +717,7 @@ async function proxyRequest(context: ProxyContext, deps: ProxyDeps) {
   let body: Buffer | undefined;
 
   try {
-    body = await readBodyWithLimit(request, deps.maxRequestBytes());
+    body = await readBodyWithLimit(request, deps.maxRequestBytes(), deps.bodyTimeoutMs());
     requestBytes = body?.length ?? 0;
   } catch (error) {
     if (error instanceof Error && error.message === "REQUEST_TOO_LARGE") {
@@ -666,7 +740,33 @@ async function proxyRequest(context: ProxyContext, deps: ProxyDeps) {
       set.status = 413;
       return errorPayload;
     }
+    if (error instanceof Error && error.message === "REQUEST_TIMEOUT") {
+      const errorPayload = buildError("REQUEST_TIMEOUT", "The request body was not received in time");
+      await recordAccess(deps, {
+        organizationId: api.organization_id,
+        userId: decision.user?.id ?? null,
+        apiId: api.id,
+        method: request.method,
+        path: url.pathname,
+        status: 408,
+        requestBytes: 0,
+        responseBytes: Buffer.byteLength(JSON.stringify(errorPayload)),
+        responseHeaderBytes: 0,
+        durationMs: Date.now() - start,
+        clientIp: getClientIp(headers, remoteAddress),
+        denyReasonCode: null,
+        createdAtUtc: nowUtc()
+      });
+      set.status = 408;
+      set.headers["connection"] = "close";
+      return errorPayload;
+    }
     throw error;
+  }
+
+  // Only now, with the body in hand, is a global slot taken.
+  if (!acquireSlot()) {
+    return proxyBusy(context, "The gateway is busy. Try again shortly.");
   }
 
   try {
