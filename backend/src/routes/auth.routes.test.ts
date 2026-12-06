@@ -9,7 +9,8 @@ import type { SQL } from "drizzle-orm";
 import { hashToken, SESSION_COOKIE } from "../sessions";
 
 const ADMIN_ORIGIN = "https://admin.localhost:1100";
-const TS = "2026-12-06 10:00:00";
+// The current UTC time, so the session idle timeout never expires the fake sessions.
+const TS = new Date().toISOString().slice(0, 19).replace("T", " ");
 
 type FakeUser = {
   id: number;
