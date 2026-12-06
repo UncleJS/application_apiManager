@@ -19,10 +19,10 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           "inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 disabled:pointer-events-none",
           {
             default:
-              "bg-primary text-primary-foreground hover:bg-lime-300 font-semibold",
-            // red-600 (#dc2626) with white text is 4.8:1; the old red-500 was 3.6:1.
+              "btn-primary bg-primary text-primary-foreground hover:bg-primary-hover hover:text-primary-foreground font-semibold",
+            // --danger is red-600: white text is 4.8:1 (the old red-500 was 3.6:1).
             destructive:
-              "bg-red-600 text-white hover:bg-red-700 hover:text-white",
+              "btn-danger bg-danger text-danger-foreground hover:bg-danger-hover hover:text-danger-foreground",
             outline:
               "border border-border bg-transparent hover:bg-accent hover:text-foreground",
             secondary:
@@ -105,8 +105,8 @@ export function Badge({ className, variant = "default", ...props }: BadgeProps) 
         {
           default: "bg-primary/20 text-primary border border-primary/30",
           secondary: "bg-secondary text-secondary-foreground",
-          destructive: "bg-destructive/20 text-red-400 border border-red-500/30",
-          success: "bg-emerald-900/40 text-emerald-400 border border-emerald-500/30",
+          destructive: "bg-destructive/15 text-destructive border border-destructive/30",
+          success: "bg-success/15 text-success border border-success/30",
         }[variant],
         className
       )}
@@ -328,7 +328,7 @@ export function FormError({ id, message }: { id: string; message: string | null 
     <p
       id={id}
       role="alert"
-      className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-red-400"
+      className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
     >
       {message}
     </p>

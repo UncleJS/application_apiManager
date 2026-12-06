@@ -13,6 +13,7 @@ import {
   LogOut,
 } from "lucide-react";
 import { Button } from "@/components/ui";
+import ThemeToggle from "@/components/ThemeToggle";
 
 interface Props {
   user: User;
@@ -44,8 +45,9 @@ export default function Sidebar({ user }: Props) {
   return (
     <aside className="flex h-screen w-56 flex-col border-r border-border bg-card">
       {/* Brand */}
-      <div className="border-b border-border px-4 py-4">
+      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-4">
         <span className="text-base font-bold text-primary tracking-tight">API Manager</span>
+        <ThemeToggle className="h-8 w-8 justify-center px-0" showLabel={false} />
       </div>
 
       {/* Nav */}
@@ -75,7 +77,7 @@ export default function Sidebar({ user }: Props) {
       <div className="border-t border-border p-3 space-y-2">
         <div className="px-3 py-1">
           <p className="text-xs text-foreground/70 truncate">{user.username}</p>
-          <p className="text-xs text-primary/70 capitalize">{role.replace(/_/g, " ")}</p>
+          <p className="text-xs text-primary capitalize">{role.replace(/_/g, " ")}</p>
         </div>
         <Button
           variant="ghost"

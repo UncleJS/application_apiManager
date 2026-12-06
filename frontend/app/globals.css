@@ -2,8 +2,13 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Theme tokens. Values are HSL channels so Tailwind can add an alpha
+   (bg-primary/10). Dark is the default; [data-theme="light"] is set on <html>
+   by the pre-paint script in app/layout.tsx when the user picked light. */
 @layer base {
-  :root {
+  :root,
+  [data-theme="dark"] {
+    color-scheme: dark;
     --background: 0 0% 4%;
     --foreground: 0 0% 98%;
     --card: 0 0% 7%;
@@ -11,6 +16,7 @@
     --popover: 0 0% 7%;
     --popover-foreground: 0 0% 98%;
     --primary: 82 77% 55%;
+    --primary-hover: 83 89% 67%;
     --primary-foreground: 0 0% 4%;
     --secondary: 0 0% 10%;
     --secondary-foreground: 0 0% 64%;
@@ -18,12 +24,47 @@
     --muted-foreground: 0 0% 64%;
     --accent: 0 0% 10%;
     --accent-foreground: 0 0% 98%;
-    --destructive: 0 84% 60%;
+    /* Text-safe red for messages on the page background. */
+    --destructive: 0 91% 71%;
     --destructive-foreground: 0 0% 98%;
+    /* Solid red for destructive buttons (white text, 4.8:1 / 6.5:1 on hover). */
+    --danger: 0 72% 51%;
+    --danger-hover: 0 74% 42%;
+    --danger-foreground: 0 0% 100%;
+    --success: 158 64% 52%;
     --border: 0 0% 15%;
     --input: 0 0% 10%;
     --ring: 82 77% 55%;
     --radius: 0.5rem;
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+    --background: 0 0% 96%;
+    --foreground: 0 0% 9%;
+    --card: 0 0% 100%;
+    --card-foreground: 0 0% 9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 0 0% 9%;
+    /* lime-800: the dark theme's lime is unreadable on white. */
+    --primary: 85 69% 23%;
+    --primary-hover: 88 61% 20%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 0 0% 92%;
+    --secondary-foreground: 0 0% 32%;
+    --muted: 0 0% 90%;
+    --muted-foreground: 0 0% 38%;
+    --accent: 0 0% 91%;
+    --accent-foreground: 0 0% 9%;
+    --destructive: 0 74% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --danger: 0 72% 51%;
+    --danger-hover: 0 74% 42%;
+    --danger-foreground: 0 0% 100%;
+    --success: 163 94% 24%;
+    --border: 0 0% 80%;
+    --input: 0 0% 100%;
+    --ring: 85 69% 23%;
   }
 
   * {
@@ -32,16 +73,16 @@
   }
 
   body {
-    background-color: #0a0a0a;
-    color: #fafafa;
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
 
   input, textarea, select {
-    background-color: #1a1a1a;
-    color: #fafafa;
-    border: 1px solid #262626;
+    background-color: hsl(var(--input));
+    color: hsl(var(--foreground));
+    border: 1px solid hsl(var(--border));
     border-radius: 0.375rem;
     padding: 0.375rem 0.625rem;
     font-size: 0.875rem;
@@ -50,14 +91,29 @@
   }
 
   input:focus, textarea:focus, select:focus {
-    border-color: #a3e635;
-    box-shadow: 0 0 0 1px #a3e635;
+    border-color: hsl(var(--ring));
+    box-shadow: 0 0 0 1px hsl(var(--ring));
   }
 
   input[type="checkbox"] {
     width: auto;
-    accent-color: #a3e635;
+    accent-color: hsl(var(--primary));
   }
+}
+
+/* Primary and destructive buttons: element + class + state selectors, outside
+   any layer, so a generic hover utility passed through className (for example
+   hover:text-foreground) can never make the hover text unreadable. */
+button.btn-primary:hover:not(:disabled),
+button.btn-primary:focus-visible {
+  background-color: hsl(var(--primary-hover));
+  color: hsl(var(--primary-foreground));
+}
+
+button.btn-danger:hover:not(:disabled),
+button.btn-danger:focus-visible {
+  background-color: hsl(var(--danger-hover));
+  color: hsl(var(--danger-foreground));
 }
 
 /* Hides content visually but keeps it in the accessibility tree. Focusable
@@ -81,8 +137,8 @@
   z-index: 100;
   padding: 0.5rem 1rem;
   border-radius: 0.375rem;
-  background-color: #a3e635;
-  color: #0a0a0a;
+  background-color: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
   font-weight: 600;
 }
 

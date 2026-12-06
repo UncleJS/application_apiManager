@@ -6,6 +6,7 @@ import { getMe, login } from "@/lib/api";
 import { safeReturnPath } from "@/lib/returnTo";
 import { Button, Card, CardContent, Input, Label, PasswordInput } from "@/components/ui";
 import { KeyRound } from "lucide-react";
+import ThemeToggle from "@/components/ThemeToggle";
 
 function LoginForm() {
   const [username, setUsername] = useState("");
@@ -53,7 +54,10 @@ function LoginForm() {
   };
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-background p-4">
+    <main className="relative flex min-h-screen items-center justify-center bg-background p-4">
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
       <div className="w-full max-w-sm space-y-6">
         <div className="text-center space-y-2">
           <div className="flex justify-center">
@@ -104,7 +108,7 @@ function LoginForm() {
                   ref={errorRef}
                   role="alert"
                   tabIndex={-1}
-                  className="text-sm text-red-400 bg-destructive/10 border border-destructive/20 rounded-md px-3 py-2 focus:outline-none"
+                  className="text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-md px-3 py-2 focus:outline-none"
                 >
                   {error}
                 </p>

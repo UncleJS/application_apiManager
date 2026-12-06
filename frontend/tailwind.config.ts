@@ -1,7 +1,11 @@
 import type { Config } from "tailwindcss";
 
+// Every colour points at a CSS variable from app/globals.css, so the dark and
+// light themes ([data-theme] on <html>) need no dark: variants.
+const token = (name: string) => `hsl(var(--${name}) / <alpha-value>)`;
+
 const config: Config = {
-  darkMode: "class",
+  darkMode: ["selector", '[data-theme="dark"]'],
   content: [
     "./app/**/*.{ts,tsx}",
     "./components/**/*.{ts,tsx}",
@@ -10,38 +14,45 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        background: "#0a0a0a",
-        foreground: "#fafafa",
+        background: token("background"),
+        foreground: token("foreground"),
         primary: {
-          DEFAULT: "#a3e635",
-          foreground: "#0a0a0a",
+          DEFAULT: token("primary"),
+          hover: token("primary-hover"),
+          foreground: token("primary-foreground"),
         },
         muted: {
-          DEFAULT: "#262626",
-          foreground: "#a3a3a3",
+          DEFAULT: token("muted"),
+          foreground: token("muted-foreground"),
         },
-        border: "#262626",
-        input: "#1a1a1a",
-        ring: "#a3e635",
+        border: token("border"),
+        input: token("input"),
+        ring: token("ring"),
         destructive: {
-          DEFAULT: "#ef4444",
-          foreground: "#fafafa",
+          DEFAULT: token("destructive"),
+          foreground: token("destructive-foreground"),
         },
+        danger: {
+          DEFAULT: token("danger"),
+          hover: token("danger-hover"),
+          foreground: token("danger-foreground"),
+        },
+        success: token("success"),
         card: {
-          DEFAULT: "#111111",
-          foreground: "#fafafa",
+          DEFAULT: token("card"),
+          foreground: token("card-foreground"),
         },
         accent: {
-          DEFAULT: "#1a1a1a",
-          foreground: "#fafafa",
+          DEFAULT: token("accent"),
+          foreground: token("accent-foreground"),
         },
         popover: {
-          DEFAULT: "#111111",
-          foreground: "#fafafa",
+          DEFAULT: token("popover"),
+          foreground: token("popover-foreground"),
         },
         secondary: {
-          DEFAULT: "#1a1a1a",
-          foreground: "#a3a3a3",
+          DEFAULT: token("secondary"),
+          foreground: token("secondary-foreground"),
         },
       },
       borderRadius: {
