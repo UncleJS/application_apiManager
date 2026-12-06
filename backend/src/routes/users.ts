@@ -10,7 +10,7 @@ import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
 import { query, type QueryValue } from "../db/index";
-import { checkUserManagement, loadTargetUser } from "../authz";
+import { checkRoleAssignment, checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { UserList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -26,14 +26,13 @@ type UserParams = {
   id: string;
 };
 
-async function getRoleName(roleId: number): Promise<string> {
+async function getRoleName(roleId: number): Promise<string | null> {
   const rows = await db.execute(sql`SELECT name FROM roles WHERE id = ${roleId}`);
   const data = rows[0] as unknown as { name: string }[];
-  if (!data || data.length === 0) {
-    throw new Error(`Missing role ${roleId}`);
-  }
-  return data[0].name;
+  return data?.[0]?.name ?? null;
 }
+
+const RoleId = t.Integer({ minimum: 1 });
 
 function isDuplicateEntryError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
@@ -70,11 +69,9 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       }
 
       const targetOrganizationId = authUser.role === "org_admin" ? authUser.organizationId : body.organizationId;
-      const targetRole = await getRoleName(body.roleId);
-      if (authUser.role === "org_admin" && targetRole === "global_admin") {
-        set.status = 403;
-        return buildError("FORBIDDEN", "Cannot create global admins");
-      }
+      // org_admins create plain users only.
+      const roleCheck = checkRoleAssignment(authUser, await getRoleName(body.roleId));
+      if (roleCheck) { set.status = roleCheck.status; return roleCheck.error; }
 
       const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'active'`);
       const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
@@ -112,7 +109,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         username: t.String({ minLength: 2 }),
         password: t.String({ minLength: 12 }),
         organizationId: t.Number(),
-        roleId: t.Number()
+        roleId: RoleId
       }),
       response: { 201: IdResponse, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
     }
@@ -145,12 +142,10 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         set.status = 403;
         return buildError("FORBIDDEN", "Organization changes not allowed");
       }
-      if (body.roleId) {
-        const targetRole = await getRoleName(body.roleId);
-        if (authUser.role === "org_admin" && targetRole === "global_admin") {
-          set.status = 403;
-          return buildError("FORBIDDEN", "Cannot assign global admin");
-        }
+      if (body.roleId !== undefined) {
+        // org_admins may set only the plain user role (or resubmit their own).
+        const roleCheck = checkRoleAssignment(authUser, await getRoleName(body.roleId), target.role);
+        if (roleCheck) { set.status = roleCheck.status; return roleCheck.error; }
       }
 
       const updates: string[] = [];
@@ -199,7 +194,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         username: t.Optional(t.String({ minLength: 2 })),
         password: t.Optional(t.String({ minLength: 12 })),
         organizationId: t.Optional(t.Number()),
-        roleId: t.Optional(t.Number()),
+        roleId: t.Optional(RoleId),
         statusId: t.Optional(t.Number())
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors }

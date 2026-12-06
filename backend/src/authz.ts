@@ -43,6 +43,36 @@ export function checkUserManagement(actor: AuthUser, target: TargetUser): AuthzE
   return null;
 }
 
+/**
+ * Which role an actor may give a user (on create, or by changing roleId).
+ * `roleName` is null when the role id does not exist. An org_admin may hand out
+ * only the plain `user` role; `currentRole` lets an org_admin resubmit their own
+ * unchanged role (a no-op, not a promotion).
+ */
+export function checkRoleAssignment(
+  actor: AuthUser,
+  roleName: string | null,
+  currentRole?: string
+): AuthzError | null {
+  if (roleName === null) {
+    return { status: 400, error: buildError("INVALID_REQUEST", "Unknown role") };
+  }
+  if (actor.role === "global_admin") {
+    return null;
+  }
+  const role = normalizeRole(roleName);
+  if (role === "user") {
+    return null;
+  }
+  if (currentRole !== undefined && normalizeRole(currentRole) === role) {
+    return null;
+  }
+  return {
+    status: 403,
+    error: buildError("FORBIDDEN", role === "global_admin" ? "Cannot assign global admin" : "Org admins can only assign the user role")
+  };
+}
+
 export async function loadTargetUser(userId: number): Promise<TargetUser | null> {
   const rows = await query<TargetUser[]>(
     "SELECT u.id, u.organization_id, r.name AS role FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = ?",
