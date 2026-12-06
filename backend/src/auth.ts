@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 // Password hashing with Bun's native bcrypt. It runs off the main thread, so a
 // burst of logins cannot stall the event loop the way the old pure-JS bcrypt did.
 // Cost 12 is the modern baseline. Bun.password.verify reads the cost from each

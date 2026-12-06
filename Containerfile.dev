@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # Dev container for API Manager: backend and frontend sources with all
 # dependencies, for running tests and tools (scripts/dev.sh).
 # Bun is pinned to the same 1.x.y-alpine tag as the runtime images; see

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 
 # phpMyAdmin (opt-in). Its own host, so its cookies never mix with the admin
 # host's. Caddy basic_auth sits in front of phpMyAdmin's own MariaDB login;

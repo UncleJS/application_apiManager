@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # uninstall.sh — stop API Manager and remove everything it created to build and run.
 #
 # Default: stops the services and clears failed units, removes the containers

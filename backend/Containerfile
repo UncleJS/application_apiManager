@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # Backend images. Two targets from one file:
 #   runner  (default, last stage): the API server. Production dependencies only,
 #           code owned by root and read-only to the app user.

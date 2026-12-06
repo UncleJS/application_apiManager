@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /**
  * Login, password change, must-change gating, archived organizations and
  * logout, through the real admin app against an in-memory fake database.

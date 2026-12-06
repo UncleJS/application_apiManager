@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # seed.sh — run the seed script in a one-shot backend container in the pod.
 # Usage:
 #   scripts/seed.sh                    # uses SEED_DATA + SEED_ACCESS_LOGS from .env

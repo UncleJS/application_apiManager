@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /** Where to go after login when `returnTo` is missing or unsafe. */
 export const DEFAULT_RETURN_PATH = "/apis";
 

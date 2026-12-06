@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # dev.sh — build the dev container image and (re)start the dev unit.
 # Run this after any source code change: the sources are copied into the image
 # at build time (no bind mounts). The dev container runs on its own, outside the

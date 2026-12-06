@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { RequestError } from "@/lib/api";
 import { withReference } from "@/lib/page-utils";
 import type { PasswordField } from "@/lib/password";

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # start.sh — start all API Manager services via the pod unit
 set -euo pipefail
 # shellcheck source=scripts/common.sh

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_LOGIN_POLICIES, LoginLimiter, loginClientIp, MAX_TRUSTED_PER_USER } from "./loginLimit";
 import { ipLimitKey } from "./clientIp";

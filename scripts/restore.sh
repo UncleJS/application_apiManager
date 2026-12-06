@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # restore.sh — restore a backup made by scripts/backup.sh from the backups volume.
 #   scripts/restore.sh db_2026-12-06_081500.sql.gz         database (dropped and
 #                                                         re-created; app stopped meanwhile)

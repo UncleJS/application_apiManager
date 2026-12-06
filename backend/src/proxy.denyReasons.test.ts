@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /**
  * Every deny reason the gateway records must be seeded in `deny_reasons`;
  * logAccess throws on an unknown code (a NULL reason would count as allowed).

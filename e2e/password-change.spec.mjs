@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 // First-login password change, voluntary change and login rate limit, against
 // a fresh install (the bootstrap global-admin must still have its first
 // password). Run with e2e/run.sh.

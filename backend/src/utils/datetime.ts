@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { DateTime } from "luxon";
 
 const SQL_FORMAT = "yyyy-LL-dd HH:mm:ss";

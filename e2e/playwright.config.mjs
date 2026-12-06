@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 // Playwright config for the e2e suite. Run it with e2e/run.sh, which starts a
 // throwaway Playwright container inside the app's pod.
 import { defineConfig } from "@playwright/test";

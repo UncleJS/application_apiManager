@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 export const SESSION_TIME_ZONE_SQL = "SET time_zone = '+00:00'";
 
 export type RawConnection = { query: (sqlText: string, callback?: (error: Error | null) => void) => unknown };

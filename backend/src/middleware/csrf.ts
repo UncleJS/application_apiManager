@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { buildError, type ErrorPayload } from "../utils/errors";
 
 // CSRF / cross-site request defence for the admin listener (Fetch Metadata,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 export function sanitizeAuditMetadata(metadata?: Record<string, unknown>): Record<string, unknown> {
   if (!metadata) {
     return {};

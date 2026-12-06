@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { Elysia } from "elysia";
 import { buildError, type ErrorPayload } from "../utils/errors";
 import { parseCookies } from "../utils/cookies";

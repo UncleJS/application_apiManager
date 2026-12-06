@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 [Volume]
 # MariaDB runs as mysql (999) with no capabilities, so the data dir must be
 # owned by 999 from the start.

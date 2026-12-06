@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # scan.sh — scan the images this repo builds with Trivy, run in a container.
 # Each image is saved (podman save) into the Trivy cache volume and scanned from
 # that archive, so Trivy needs no access to the Podman socket. Afterwards the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { assertValidConfig, config } from "./config";
 import { runBootstrap } from "./bootstrap";
 import { adminServeOptions, createAdminApp, createGatewayApp, gatewayServeOptions } from "./app";

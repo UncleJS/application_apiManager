@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # common.sh — shared names, ports and helpers for the API Manager scripts.
 # Sourced by the other scripts; not meant to be run directly.
 #

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import type { User } from "@/lib/api";
 import { normalizeRole } from "@/lib/utils";
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /**
  * Client-side password rules, kept in step with the backend
  * (backend/src/auth.ts and POST /auth/password in backend/src/routes/auth.ts).

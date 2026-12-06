@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /**
  * Unit tests for the backend hardening pieces that need no database: password
  * hashing, config validation, the admin error handler and route gate, serve

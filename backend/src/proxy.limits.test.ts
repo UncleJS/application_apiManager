@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /**
  * Gateway limits with the real handler and a local upstream: concurrency cap,
  * loop guard, and an access-log failure that must not change the response.

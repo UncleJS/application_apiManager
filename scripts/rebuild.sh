@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # rebuild.sh — rebuild backend and/or frontend images and restart containers.
 # Usage:
 #   scripts/rebuild.sh            # rebuild both

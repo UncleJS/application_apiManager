@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import crypto from "node:crypto";
 import { Elysia } from "elysia";
 import { swagger } from "@elysiajs/swagger";

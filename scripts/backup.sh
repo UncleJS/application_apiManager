@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # backup.sh — back up the database and Caddy's data into the backups volume.
 #   db_<yyyy-MM-dd_HHmmss>.sql.gz          mariadb-dump --single-transaction (as root,
 #                                          password read from the secret inside

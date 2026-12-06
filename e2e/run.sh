@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # run.sh — run the Playwright e2e suite against an installed, running stack.
 # The browser runs in a throwaway container joined to the app's pod, so it
 # reaches https://admin.localhost:<web port> over the pod's loopback. Nothing

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # build.sh — build (or rebuild) the API Manager backend (+ migrate) and frontend images.
 # Usage:
 #   scripts/build.sh            # build both

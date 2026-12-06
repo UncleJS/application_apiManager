@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # install.sh — install (or re-apply) API Manager.
 # Normalises the repo-local .env, creates the Podman secrets from it, writes the
 # non-secret runtime env file, renders the Quadlet units, builds the images,

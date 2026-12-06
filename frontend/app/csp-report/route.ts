@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 /**
  * Receives CSP and Trusted Types violation reports (report-uri and the
  * Reporting API's report-to). Logs a short line per report and keeps nothing:

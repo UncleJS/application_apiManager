@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 # Stage 1 — build (Bun). Bun is pinned to the same 1.x.y-alpine tag in every
 # Containerfile; see "Image pinning" in docs/operations.md for how to bump it.
 FROM docker.io/oven/bun:1.4.5-alpine AS builder

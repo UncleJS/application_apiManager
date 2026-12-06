@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { parseRetryAfter } from "@/lib/password";
 
 // The admin API is only reachable same-origin, through the admin host's /api.

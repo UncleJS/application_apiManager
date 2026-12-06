@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { NextResponse, type NextRequest } from "next/server";
 
 /** Same-origin endpoint that receives CSP reports (app/csp-report/route.ts). */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { bootstrapPasswordProblem, config } from "./config";
 import { hashPassword } from "./auth";
 import { query, type QueryValue } from "./db/index";

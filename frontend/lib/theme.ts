@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 export type Theme = "dark" | "light";
 
 /** localStorage key for the user's theme choice. Dark is the default. */
