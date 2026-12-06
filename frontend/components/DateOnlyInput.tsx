@@ -132,8 +132,20 @@ export default function DateOnlyInput({
     const onPointerDown = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
+    // Tab or Shift+Tab out of the popup. A null relatedTarget (a press on a
+    // non-focusable part of the popup, a re-rendered day button) keeps it open;
+    // presses outside are handled above.
+    const root = rootRef.current;
+    const onFocusOut = (event: FocusEvent) => {
+      const next = event.relatedTarget;
+      if (next instanceof Node && !root?.contains(next)) setOpen(false);
+    };
     document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
+    root?.addEventListener("focusout", onFocusOut);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      root?.removeEventListener("focusout", onFocusOut);
+    };
   }, [open]);
 
   const handleGridKeyDown = (event: React.KeyboardEvent) => {
