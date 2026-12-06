@@ -221,11 +221,11 @@ Low priority until integration suite is green. Smoke tests only:
 
 A release is ready when:
 
-- [ ] All unit tests pass (`bun test` from `backend/`)
+- [ ] All unit tests pass in the dev container (`podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun test'`, and the same for `frontend/`)
 - [ ] All integration tests pass against a fresh seeded DB
 - [ ] All proxy authorization matrix cases pass
-- [ ] `npm run lint` passes with zero warnings in both `backend/` and `frontend/`
-- [ ] `npm run build` (frontend) succeeds with zero TypeScript errors
+- [ ] `bun run lint` passes with zero warnings in both `backend/` and `frontend/` (in the dev container, never on the host)
+- [ ] `bun run build` (frontend, in the dev container) succeeds with zero TypeScript errors
 - [ ] No `any` types introduced at route boundaries without justification
 - [ ] All new endpoints covered by at least one happy-path integration test
 - [ ] UTC timestamps verified for any new time-related code
@@ -238,14 +238,15 @@ A release is ready when:
 ## 4. Release Checklist
 
 ```
-[ ] Run: npm run lint (backend)
-[ ] Run: npm run lint (frontend)
-[ ] Run: bun test (backend) — once tests exist
+[ ] Run: scripts/dev.sh (rebuilds the dev container with the current source)
+[ ] Run: podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun run lint'
+[ ] Run: podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun run lint --max-warnings=0'
+[ ] Run: podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun test' (and /workspace/frontend)
 [ ] Verify seed.ts still runs clean on fresh schema
 [ ] Verify DB migration applies cleanly (drizzle-kit migrate)
 [ ] Check /openapi.json for any undocumented new fields
 [ ] Confirm all timestamps in DB are UTC (spot-check access_logs)
-[ ] Confirm frontend date inputs render yyyy-mm-dd (not locale-dependent)
+[ ] Confirm frontend date inputs take and show yyyy-MM-dd, and times show as yyyy-MM-dd HH:mm:ss local time (no M/d/yyyy, no AM/PM)
 [ ] Smoke-test login → me → logout via /docs Swagger UI
 [ ] Confirm archived user cannot proxy-authenticate
 [ ] Confirm uninstall.sh --purge does not affect running services

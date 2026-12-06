@@ -133,12 +133,18 @@ podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun test'
 podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun test'
 ```
 
-Common commands (run inside container):
-- Backend build: `bun run build` (from `backend/`)
-- Backend lint: `bun run lint` (from `backend/`)
-- Frontend build: `bun run build` (from `frontend/`)
-- Frontend lint: `bun run lint` (from `frontend/`)
-- Seed the runtime DB: `scripts/seed.sh` on the host (runs a one-shot container in the pod)
+Common commands. Never run `bun`, `npm` or `node` on the host; use `podman exec` into the dev container. The dev image holds a copy of the source, so run `scripts/dev.sh` again after editing.
+```bash
+# Backend build and lint
+podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun run build && bun run lint'
+
+# Frontend lint, typecheck and build
+podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun run lint --max-warnings=0 && bunx tsc --noEmit && bun run build'
+```
+
+The frontend tests run as a viewer in `America/New_York` with the `en_US` locale (preloaded by `frontend/bunfig.toml`), so a date shown in the browser's locale format or without the UTC-to-local conversion fails them.
+
+Seed the runtime DB with `scripts/seed.sh` on the host (it runs a one-shot container in the pod).
 
 [↑ Back to TOC](#table-of-contents)
 
