@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 const BLOCKED_PASSWORDS = new Set([
   "",
   "010203!@",
@@ -8,11 +10,30 @@ const BLOCKED_PASSWORDS = new Set([
 
 const BLOCKED_DB_PASSWORDS = new Set(["", "change_me", "api_manager_password", "010203!@", "root_password"]);
 
+// A secret comes from <NAME>_FILE (a Podman secret mounted as a file) when that
+// is set, else from the plain <NAME> environment variable. A trailing newline
+// in the file is ignored. An unreadable file is a startup error, not a silent
+// fallback to a default.
+function readSecret(name: string): string | undefined {
+  const file = process.env[`${name}_FILE`]?.trim();
+  if (file) {
+    try {
+      return readFileSync(file, "utf8").replace(/\r?\n$/, "");
+    } catch (error) {
+      throw new Error(`${name}_FILE (${file}) could not be read: ${(error as Error).message}`);
+    }
+  }
+  return process.env[name];
+}
+
+// BOOTSTRAP_ADMIN is on unless it is "false" in any case (matches the scripts).
+const bootstrapAdminEnabled = (process.env.BOOTSTRAP_ADMIN ?? "").trim().toLowerCase() !== "false";
+
 function resolveBootstrapPassword(): string {
-  const configured = process.env.BOOTSTRAP_ADMIN_PASSWORD?.trim() ?? "";
-  if (process.env.BOOTSTRAP_ADMIN === "false") {
+  if (!bootstrapAdminEnabled) {
     return "";
   }
+  const configured = readSecret("BOOTSTRAP_ADMIN_PASSWORD")?.trim() ?? "";
 
   if (BLOCKED_PASSWORDS.has(configured)) {
     throw new Error("BOOTSTRAP_ADMIN_PASSWORD must be set to a non-default value when bootstrap admin is enabled");
@@ -22,7 +43,7 @@ function resolveBootstrapPassword(): string {
 }
 
 function resolveDbPassword(): string {
-  const password = process.env.DB_PASSWORD ?? "";
+  const password = readSecret("DB_PASSWORD") ?? "";
   if (process.env.NODE_ENV === "production" && BLOCKED_DB_PASSWORDS.has(password)) {
     throw new Error("DB_PASSWORD must be set to a non-default value in production");
   }
@@ -54,7 +75,7 @@ export const config = {
   adminOrigin: adminOrigin(),
   seedData: process.env.SEED_DATA === "true",
   seedAccessLogs: process.env.SEED_ACCESS_LOGS === "true",
-  bootstrapAdmin: process.env.BOOTSTRAP_ADMIN !== "false",
+  bootstrapAdmin: bootstrapAdminEnabled,
   bootstrapPassword: resolveBootstrapPassword(),
   sessionIdleSeconds: Number.parseInt(process.env.SESSION_IDLE_SECONDS ?? "3600", 10),
   sessionHardMaxSeconds: Number.parseInt(process.env.SESSION_HARD_MAX_SECONDS ?? "10800", 10),
