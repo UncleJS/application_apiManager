@@ -1,5 +1,79 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_RETURN_PATH, loginRedirectPath, safeReturnPath } from "./returnTo";
+import {
+  afterPasswordChangePath,
+  changePasswordRedirectPath,
+  DEFAULT_RETURN_PATH,
+  forcedChangePath,
+  loginPathWithReason,
+  loginRedirectPath,
+  safeReturnPath,
+} from "./returnTo";
+
+describe("forcedChangePath", () => {
+  const ORIGIN = "https://admin.localhost:1100";
+  const forced = (value: string | null) => forcedChangePath(value, ORIGIN);
+
+  test("wraps the wanted page as returnTo", () => {
+    expect(forced("/users")).toBe("/change-password?returnTo=%2Fusers");
+    expect(forced(null)).toBe("/change-password");
+    expect(forced("https://evil.example/")).toBe("/change-password");
+  });
+
+  test("keeps a change-page target with its own returnTo", () => {
+    expect(forced("/change-password?returnTo=%2Fusers")).toBe("/change-password?returnTo=%2Fusers");
+  });
+});
+
+describe("loginPathWithReason", () => {
+  const ORIGIN = "https://admin.localhost:1100";
+
+  test("keeps the current page as returnTo and adds the reason", () => {
+    expect(loginPathWithReason("/change-password?returnTo=%2Fusers", "session-revoked", ORIGIN)).toBe(
+      "/login?returnTo=%2Fchange-password%3FreturnTo%3D%252Fusers&reason=session-revoked"
+    );
+  });
+
+  test("only the reason for the default page or the login page", () => {
+    expect(loginPathWithReason(DEFAULT_RETURN_PATH, "session-expired", ORIGIN)).toBe("/login?reason=session-expired");
+    expect(loginPathWithReason("/login", "session-expired", ORIGIN)).toBe("/login?reason=session-expired");
+  });
+});
+
+describe("changePasswordRedirectPath", () => {
+  const ORIGIN = "https://admin.localhost:1100";
+  const redirect = (path: string) => changePasswordRedirectPath(path, ORIGIN);
+
+  test("carries the current page as returnTo", () => {
+    expect(redirect("/users?tab=2")).toBe("/change-password?returnTo=%2Fusers%3Ftab%3D2");
+  });
+
+  test("leaves out returnTo for the default page or an unsafe one", () => {
+    expect(redirect(DEFAULT_RETURN_PATH)).toBe("/change-password");
+    expect(redirect("//evil.example")).toBe("/change-password");
+  });
+
+  test("does not redirect when already on the change page", () => {
+    expect(redirect("/change-password")).toBeNull();
+    expect(redirect("/change-password?returnTo=%2Fusers")).toBeNull();
+  });
+});
+
+describe("afterPasswordChangePath", () => {
+  const ORIGIN = "https://admin.localhost:1100";
+  const after = (value: string | null) => afterPasswordChangePath(value, ORIGIN);
+
+  test("continues to a safe returnTo", () => {
+    expect(after("/reports?x=1")).toBe("/reports?x=1");
+  });
+
+  test("never returns to the change page, login or another origin", () => {
+    expect(after("/change-password")).toBe(DEFAULT_RETURN_PATH);
+    expect(after("/change-password/x")).toBe(DEFAULT_RETURN_PATH);
+    expect(after("/login")).toBe(DEFAULT_RETURN_PATH);
+    expect(after("https://evil.example/")).toBe(DEFAULT_RETURN_PATH);
+    expect(after(null)).toBe(DEFAULT_RETURN_PATH);
+  });
+});
 
 const ORIGIN = "https://admin.localhost:1100";
 const check = (value: string | null | undefined) => safeReturnPath(value, ORIGIN);

@@ -70,3 +70,60 @@ export function loginRedirectPath(currentPath: string, origin?: string): string 
   if (target === DEFAULT_RETURN_PATH) return "/login";
   return `/login?returnTo=${encodeURIComponent(target)}`;
 }
+
+/** The page where a user sets a new password (forced or voluntary). */
+export const CHANGE_PASSWORD_PATH = "/change-password";
+
+/** True for /change-password itself and anything under it. */
+export function isChangePasswordPath(pathname: string): boolean {
+  return pathname === CHANGE_PASSWORD_PATH || pathname.startsWith(`${CHANGE_PASSWORD_PATH}/`);
+}
+
+/**
+ * Where to continue after a password change: a safe returnTo, but never back
+ * to the change page itself.
+ */
+export function afterPasswordChangePath(value: string | null | undefined, origin?: string): string {
+  const target = safeReturnPath(value, origin);
+  const base = origin ?? (typeof window !== "undefined" ? window.location.origin : SSR_ORIGIN);
+  return isChangePasswordPath(new URL(target, base).pathname) ? DEFAULT_RETURN_PATH : target;
+}
+
+/**
+ * The /change-password URL to send the user to from `currentPath`, with the
+ * page to come back to as returnTo. Null when already on the change page.
+ */
+export function changePasswordRedirectPath(currentPath: string, origin?: string): string | null {
+  const base = origin ?? (typeof window !== "undefined" ? window.location.origin : SSR_ORIGIN);
+  let pathname: string;
+  try {
+    pathname = new URL(currentPath, base).pathname;
+  } catch {
+    return CHANGE_PASSWORD_PATH;
+  }
+  if (isChangePasswordPath(pathname)) return null;
+  const target = afterPasswordChangePath(currentPath, origin);
+  if (target === DEFAULT_RETURN_PATH) return CHANGE_PASSWORD_PATH;
+  return `${CHANGE_PASSWORD_PATH}?returnTo=${encodeURIComponent(target)}`;
+}
+
+/**
+ * The change page to open for an account that must set a new password, given
+ * where it wanted to go. A target that is already the change page (with its
+ * own returnTo) is kept, so that returnTo survives a sign-in in between.
+ */
+export function forcedChangePath(value: string | null | undefined, origin?: string): string {
+  const target = safeReturnPath(value, origin);
+  const base = origin ?? (typeof window !== "undefined" ? window.location.origin : SSR_ORIGIN);
+  if (isChangePasswordPath(new URL(target, base).pathname)) return target;
+  return changePasswordRedirectPath(target, origin) ?? CHANGE_PASSWORD_PATH;
+}
+
+/**
+ * /login with a `reason` for the message shown there, keeping `currentPath`
+ * as returnTo so the user comes back after signing in.
+ */
+export function loginPathWithReason(currentPath: string, reason: string, origin?: string): string {
+  const login = loginRedirectPath(currentPath, origin) ?? "/login";
+  return `${login}${login.includes("?") ? "&" : "?"}reason=${encodeURIComponent(reason)}`;
+}

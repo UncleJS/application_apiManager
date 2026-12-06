@@ -1,3 +1,5 @@
+import { parseRetryAfter } from "@/lib/password";
+
 // The admin API is only reachable same-origin, through the admin host's /api.
 // The backend's CSRF check rejects other origins, so there is no override.
 const API_BASE_URL = "/api";
@@ -7,12 +9,23 @@ export type ApiError = { message: string; code?: string };
 export class RequestError extends Error {
   status: number;
   code?: string;
+  /** Server reference for support ("Reference: <id>"), from the body or X-Request-Id. */
+  requestId?: string;
+  /** Seconds from Retry-After on a 429. */
+  retryAfterSeconds?: number;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    extra: { requestId?: string; retryAfterSeconds?: number } = {}
+  ) {
     super(message);
     this.name = "RequestError";
     this.status = status;
     this.code = code;
+    this.requestId = extra.requestId;
+    this.retryAfterSeconds = extra.retryAfterSeconds;
   }
 }
 
@@ -26,6 +39,8 @@ export type User = {
   organization_name: string;
   status_name: string;
   status_id: number;
+  /** From /auth/me: the user must change their password before anything else. */
+  must_change_password?: boolean;
 };
 
 export type Org = {
@@ -101,11 +116,21 @@ export type ReportResult = {
   totals: ReportRow;
 };
 
-/** Requests whose 401/403 must not trigger the global sign-out redirect. */
-const AUTH_FLOW_PATHS = new Set(["/auth/login", "/auth/logout"]);
+/**
+ * Requests whose 401/403 must not trigger the global sign-out redirect. On
+ * /auth/password a 401 usually means a wrong current password, which the form
+ * shows itself (it also handles SESSION_REVOKED there).
+ */
+const AUTH_FLOW_PATHS = new Set(["/auth/login", "/auth/logout", "/auth/password"]);
 
 /** Detail of the window "auth:required" event fired when the session is lost. */
 export type AuthRequiredDetail = { status: number; code?: string };
+
+/**
+ * Window event fired when any call answers 403 PASSWORD_CHANGE_REQUIRED: the
+ * signed-in user must set a new password before using the admin API.
+ */
+export const PASSWORD_CHANGE_REQUIRED_EVENT = "auth:password-change-required";
 
 async function request<T = unknown>(
   path: string,
@@ -126,12 +151,21 @@ async function request<T = unknown>(
   if (!res.ok) {
     let msg = res.status === 401 ? "Unauthorized" : res.statusText;
     let code: string | undefined;
+    let requestId: string | undefined;
     try {
       const body = await res.json();
-      msg = body?.message ?? msg;
-      code = body?.code;
+      if (typeof body?.message === "string") msg = body.message;
+      if (typeof body?.code === "string") code = body.code;
+      if (typeof body?.requestId === "string") requestId = body.requestId;
     } catch {}
     if (res.status === 401) code ??= "AUTH_REQUIRED";
+    requestId ??= res.headers.get("x-request-id") ?? undefined;
+    const retryAfterSeconds =
+      res.status === 429 ? parseRetryAfter(res.headers.get("retry-after")) ?? undefined : undefined;
+
+    if (res.status === 403 && code === "PASSWORD_CHANGE_REQUIRED" && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(PASSWORD_CHANGE_REQUIRED_EVENT));
+    }
 
     // The session is gone (401) or the user was archived while signed in
     // (403 USER_ARCHIVED): sign out and send them to /login. A failed sign-in
@@ -140,7 +174,7 @@ async function request<T = unknown>(
     if (sessionLost && !AUTH_FLOW_PATHS.has(path) && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent<AuthRequiredDetail>("auth:required", { detail: { status: res.status, code } }));
     }
-    throw new RequestError(msg, res.status, code);
+    throw new RequestError(msg, res.status, code, { requestId, retryAfterSeconds });
   }
 
   const text = await res.text();
@@ -165,7 +199,19 @@ export async function getMe() {
     role: string;
     organizationId: number;
     username?: string;
+    mustChangePassword?: boolean;
   } }>("/auth/me");
+}
+
+/**
+ * Change the signed-in user's password. On success the backend signs out every
+ * other session; this one stays valid.
+ */
+export async function changePassword(currentPassword: string, newPassword: string) {
+  return request<OkResult>("/auth/password", {
+    method: "POST",
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
 }
 
 export async function logout() {
