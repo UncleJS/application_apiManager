@@ -1,5 +1,25 @@
+
+# phpMyAdmin (opt-in). Its own host, so its cookies never mix with the admin
+# host's. Caddy basic_auth sits in front of phpMyAdmin's own MariaDB login;
+# install.sh fills in the user and the bcrypt hash (made with caddy
+# hash-password) from PMA_AUTH_USER / PMA_AUTH_PASSWORD in .env.
+https://pma.localhost:1102 {
+  import security_headers
+  import access_log
+  request_body {
+    max_size 64MB
+  }
+  basic_auth {
+    __PMA_AUTH_USER__ __PMA_AUTH_HASH__
+  }
+  reverse_proxy 127.0.0.1:8080 {
+    header_up X-Forwarded-Proto https
+  }
+  tls internal
+}
+
 https://localhost:1102 {
   import security_headers
-  reverse_proxy 127.0.0.1:80
+  redir https://pma.localhost:1102{uri} 308
   tls internal
 }

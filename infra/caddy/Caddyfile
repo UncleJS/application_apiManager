@@ -4,6 +4,18 @@
   # The internal CA stays inside the container; never touch a trust store.
   skip_install_trust
   auto_https disable_redirects
+  servers {
+    # The pod publishes TCP only, so HTTP/3 can never be reached: serve h1/h2
+    # only, which also stops Caddy sending an Alt-Svc header on any host.
+    protocols h1 h2
+    timeouts {
+      read_header 10s
+      read_body 60s
+      # Longer than PROXY_TIMEOUT_MS (30 s default) so the backend times out first.
+      write 90s
+      idle 2m
+    }
+  }
 }
 
 (security_headers) {
@@ -13,6 +25,15 @@
     X-Content-Type-Options nosniff
     Referrer-Policy no-referrer
     X-Frame-Options DENY
+    -Server
+  }
+}
+
+# One JSON access log line per request, to stdout (journald via LogDriver).
+(access_log) {
+  log {
+    output stdout
+    format json
   }
 }
 
@@ -20,6 +41,11 @@
 # backend's admin listener (3001), which has no proxy catch-all.
 https://admin.localhost:1100 {
   import security_headers
+  import access_log
+  encode zstd gzip
+  request_body {
+    max_size 2MB
+  }
   route {
     handle_path /api/* {
       reverse_proxy 127.0.0.1:3001 {
@@ -38,6 +64,7 @@ https://admin.localhost:1100 {
 
 # Plain localhost never serves the app: send it to the admin host.
 https://localhost:1100 {
+  import security_headers
   redir https://admin.localhost:1100{uri} 308
   tls internal
 }
@@ -47,6 +74,12 @@ https://localhost:1100 {
 # here (it is a host-only __Host- cookie of the admin host) nor read.
 https://gw.localhost:1101 {
   import security_headers
+  import access_log
+  # Same cap as the backend's PROXY_MAX_REQUEST_BYTES (install.sh fills it in
+  # from .env), so an oversized body is cut off at the edge.
+  request_body {
+    max_size __PROXY_MAX_REQUEST_BYTES__
+  }
   # Belt and braces: the backend forces these on every gateway response; Caddy
   # forces them too, so even a response the backend never produced (a 502 from
   # Caddy itself) is sandboxed.
@@ -64,6 +97,14 @@ https://gw.localhost:1101 {
 }
 
 https://localhost:1101 {
+  import security_headers
   redir https://gw.localhost:1101{uri} 308
   tls internal
+}
+
+# Pod-internal health endpoint for the edge container's HealthCmd. Plain HTTP
+# on loopback inside the pod only; never published.
+http://127.0.0.1:2080 {
+  bind 127.0.0.1
+  respond /healthz "ok" 200
 }
