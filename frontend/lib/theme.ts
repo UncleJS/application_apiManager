@@ -17,16 +17,21 @@ export const THEME_PRE_PAINT_SCRIPT =
 /**
  * Trusted Types "default" policy, created before any app code runs. Next's
  * chunk loader assigns script URLs (script.src / setAttribute("src")); the
- * policy lets through only this origin's /_next/static/ scripts and rejects
- * everything else, and there is no HTML or script-text conversion at all. It
- * keeps require-trusted-types-for (report-only for now, see proxy.ts) quiet
- * for the app's own behaviour, so any report that arrives is worth a look.
+ * policy passes this origin's /_next/static/ scripts and returns null for
+ * anything else, and has no HTML or script-text conversion at all.
+ *
+ * While require-trusted-types-for is report-only (proxy.ts), null is the right
+ * answer: the browser reports the violation and carries on, so the app's own
+ * behaviour stays quiet and any report that arrives is worth a look. Throwing
+ * would break the caller even in report-only mode. When the policy is
+ * enforced, switch the null to `throw new TypeError(...)` (docs/operations.md,
+ * "Admin UI security headers").
  */
 export const TRUSTED_TYPES_POLICY_SCRIPT =
   `try{if(window.trustedTypes&&trustedTypes.createPolicy)trustedTypes.createPolicy("default",{` +
-  `createScriptURL:function(u){var x=new URL(u,location.href);` +
-  `if(x.origin===location.origin&&x.pathname.indexOf("/_next/static/")===0)return u;` +
-  `throw new TypeError("Blocked script URL")}})}catch(e){}`;
+  `createScriptURL:function(u){try{var x=new URL(u,location.href);` +
+  `if(x.origin===location.origin&&x.pathname.indexOf("/_next/static/")===0)return u}catch(e){}` +
+  `return null}})}catch(e){}`;
 
 export function readTheme(): Theme {
   if (typeof document === "undefined") return DEFAULT_THEME;
