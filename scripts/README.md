@@ -50,7 +50,7 @@ First-time setup. Idempotent — safe to re-run.
 **What it does:**
 1. Checks prerequisites (`podman`, `.env`)
 2. Asks about systemd user linger, or honours `--enable-linger` / `--no-linger`
-3. Normalises `.env` — patches missing aliases (`DB_*` ← `MARIADB_*`, `NEXT_PUBLIC_API_URL` ← `VITE_API_BASE_URL`) and auto-generates strong passwords (plain bash, from `/dev/urandom`) for the MariaDB passwords, `BOOTSTRAP_ADMIN_PASSWORD` and `SEED_USER_PASSWORD` if they are still set to placeholder values
+3. Normalises `.env` — patches missing aliases (`DB_*` ← `MARIADB_*`), points `CORS_ORIGIN` at the admin host, and auto-generates strong passwords (plain bash, from `/dev/urandom`) for the MariaDB passwords, `BOOTSTRAP_ADMIN_PASSWORD` and `SEED_USER_PASSWORD` if they are still set to placeholder values
 4. Copies Quadlet units from `quadlet/` → `~/.config/containers/systemd/` and rewrites the `EnvironmentFile=` path. phpMyAdmin is included only with `--enable-phpmyadmin` or `ENABLE_PHPMYADMIN=true` (then the commented `PublishPort=1102:1102` in the pod unit is enabled)
 5. Runs `systemctl --user daemon-reload`
 6. Builds `api-manager-backend:latest` and `api-manager-frontend:latest`
@@ -101,10 +101,10 @@ scripts/start.sh
 
 | Service    | URL                          |
 |------------|------------------------------|
-| Frontend   | https://localhost:1100      |
-| Backend    | https://localhost:1101      |
+| Admin UI + admin API (`/api`) | https://admin.localhost:1100 |
+| Gateway (proxied APIs) | https://gw.localhost:1101 |
 | phpMyAdmin | https://localhost:1102 when enabled |
-| API Docs   | https://localhost:1101/docs when `DOCS_ENABLED=true` |
+| API Docs   | https://admin.localhost:1100/api/docs when `DOCS_ENABLED=true` |
 
 **No options or arguments.**
 
@@ -229,7 +229,7 @@ JOB=test PORT_OFFSET=<n> scripts/install.sh --no-linger   # published ports = ba
 JOB=test PORT_OFFSET=<n> scripts/uninstall.sh --purge --remove-quadlets
 ```
 
-`install.sh` also points `CORS_ORIGIN` and `NEXT_PUBLIC_API_URL` at the published ports when they are empty or plain `https://localhost:<port>` values. Custom hosts are left alone.
+`install.sh` also points `CORS_ORIGIN` at the admin host on the published web port (`https://admin.localhost:<web port>`) when it is empty or a plain `https://localhost:<port>` / `https://admin.localhost:<port>` value. Custom hosts are left alone. Published ports bind to `127.0.0.1` only.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -340,8 +340,7 @@ Script-relevant variables from `.env` (full list in `.env.example`):
 | `SEED_USER_PASSWORD`      | `change_this_for_seeded_users`               | install.sh, seed.sh | Password for seeded users — auto-generated if left as placeholder |
 | `SEED_DATA`               | `false`                                      | install.sh, seed.sh | Seed sample data on startup / seed run                         |
 | `SEED_ACCESS_LOGS`        | `false`                                      | seed.sh           | Seed sample access-log entries                                  |
-| `NEXT_PUBLIC_API_URL`     | `https://localhost:1101`                    | install.sh, dev.sh | Frontend → backend API URL (aliased from `VITE_API_BASE_URL`)  |
-| `CORS_ORIGIN`             | `https://localhost:1100`                    | install.sh        | Allowed CORS origin for the backend                             |
+| `CORS_ORIGIN`             | `https://admin.localhost:1100`              | install.sh        | Admin origin: CORS, CSRF `Origin` check, gateway login redirect |
 
 [↑ Back to TOC](#table-of-contents)
 

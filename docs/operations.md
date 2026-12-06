@@ -28,30 +28,38 @@
 2. Run `scripts/install.sh`.
 3. After code changes, use `scripts/rebuild.sh`.
 4. Open the UI:
-   - Frontend: `https://localhost:1100`
-   - Backend (API + proxy): `https://localhost:1101`
+   - Admin UI and admin API (`/api`): `https://admin.localhost:1100`
+   - Gateway (proxied APIs only): `https://gw.localhost:1101`
    - phpMyAdmin (only when enabled): `https://localhost:1102`
 
 Notes:
 - The helper scripts need only bash, `podman` and `systemctl --user` on the host; `.env` normalisation is plain bash.
 - `scripts/install.sh` installs only the runtime Quadlets; build/start the separate dev container with `scripts/dev.sh`.
 - Public endpoints are served over HTTPS with a Caddy internal certificate; your browser will show a warning.
-- The frontend uses the same-origin `https://localhost:1100/api/*` proxy for browser API calls. Visit `https://localhost:1101` only when you need direct backend access.
-- `https://localhost:1101/healthz` is liveness. `https://localhost:1101/readyz` is readiness (database up). Swagger at `/docs` is served only when `DOCS_ENABLED=true`.
-- MariaDB has no host port; it is only reachable inside the pod.
+- The UI calls the admin API on the same origin, `https://admin.localhost:1100/api/*`. The gateway host serves no admin routes and never sees the session cookie.
+- Plain `https://localhost:1100` and `https://localhost:1101` redirect to the admin and gateway hosts. For `curl`, use `--resolve admin.localhost:1100:127.0.0.1` (and the same for `gw.localhost:1101`).
+- `https://admin.localhost:1100/api/healthz` is liveness. `https://admin.localhost:1100/api/readyz` is readiness (database up). Swagger at `/api/docs` is served only when `DOCS_ENABLED=true`.
+- Published ports listen on `127.0.0.1` only. MariaDB has no host port; it is only reachable inside the pod.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Sessions
-- Browser sessions use an HTTP-only cookie (`api_manager_session`).
-- API clients can reuse the same session token as either a cookie or `Authorization: Bearer <token>`.
+- Browser sessions use the cookie `__Host-api_manager_session` (`Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`). It is valid on the admin host only.
+- On the admin API, clients can send the session token as the cookie or as `Authorization: Bearer <token>`. On the gateway host, only `Authorization: Bearer <token>` is accepted.
 - Idle timeout: 60 minutes. Hard max: 180 minutes.
 
 API client usage:
-- `POST /auth/login` with JSON `{ "username": "...", "password": "..." }`
+- `POST https://admin.localhost:1100/api/auth/login` with JSON `{ "username": "...", "password": "..." }`, plus `Content-Type: application/json` and an `X-Requested-With` header (any value).
 - Response sets the auth cookie and returns `{ "ok": true }`
 - The login JSON body does **not** include the session token.
-- Non-browser clients that want bearer auth must extract the `api_manager_session` value from the `Set-Cookie` header, then send it as `Authorization: Bearer <token>`.
+- Non-browser clients that want bearer auth must extract the `__Host-api_manager_session` value from the `Set-Cookie` header, then send it as `Authorization: Bearer <token>`.
+
+CSRF rules on the admin API (checked before authentication):
+- `Sec-Fetch-Site`, when sent, must be `same-origin` or `none` (otherwise 403 `CROSS_SITE_REQUEST`).
+- `Origin`, when sent, must equal `CORS_ORIGIN` (otherwise 403 `ORIGIN_MISMATCH`).
+- `POST`, `PUT`, `PATCH` and `DELETE` need an `X-Requested-With` header (otherwise 403 `CSRF_HEADER_REQUIRED`).
+- A request body must be `application/json` (otherwise 415 `UNSUPPORTED_MEDIA_TYPE`).
+- Responses carry `Vary: Origin, Sec-Fetch-Site`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -135,7 +143,8 @@ Backend:
 - `BOOTSTRAP_ADMIN_PASSWORD` (must be non-default when bootstrap admin is enabled)
 - `SEED_DATA` (default `false`)
 - `SEED_ACCESS_LOGS` (default `false`)
-- `CORS_ORIGIN` (default `https://localhost:1100`)
+- `CORS_ORIGIN` (default `https://admin.localhost:1100`): the admin origin, used by CORS, the CSRF `Origin` check and the gateway's login redirect
+- `PORT` (default `3001`): admin API listener; `GATEWAY_PORT` (default `3002`): gateway listener. Both are pod-internal.
 - `DB_WAIT_RETRIES` (default `60`)
 - `DB_WAIT_DELAY_MS` (default `2000`)
 - `SESSION_IDLE_SECONDS` (default `3600`)
@@ -148,52 +157,58 @@ Setup script:
 - `DB_HOST` (default `127.0.0.1`)
 
 Frontend:
-- `NEXT_PUBLIC_API_URL` (the deployed frontend image calls `/api` through Caddy; set this only for local frontend dev, for example `https://localhost:1101`)
+- None. The UI always calls same-origin `/api`; `NEXT_PUBLIC_API_URL` is no longer read and can be removed from older `.env` files.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Ports
 Registered range `1100-1109`; the numbers live in `scripts/common.sh`.
-- Frontend: `1100`
-- Backend HTTPS: `1101`
+All published ports listen on `127.0.0.1` only.
+- Admin host (UI + `/api`): `1100`
+- Gateway host (proxied APIs): `1101`
 - phpMyAdmin: `1102` (only when enabled)
-- MariaDB: internal only
+- Pod-internal only: frontend 3000, admin API 3001, gateway 3002, MariaDB 3306
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Reverse proxy usage
-Requests to the backend HTTPS port are routed by longest-prefix match on `base_path`.
+Requests to the gateway host `https://gw.localhost:1101` are routed by longest-prefix match on `base_path`.
 The suffix after `base_path` is appended to `target_url`.
 Each configured `base_path` must be globally unique across all organisations.
 
+Gateway authentication is bearer-only: send `Authorization: Bearer <session token>`. The gateway never reads cookies, and Caddy strips any `Cookie` header on that host.
+
+Proxied responses are treated as untrusted:
+- Forced: `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`.
+- Dropped from upstream: `Set-Cookie`, `Content-Security-Policy*`, `Access-Control-*`, `Cross-Origin-*`, `Service-Worker-Allowed`, `Clear-Site-Data`, `Refresh`, `Link` and hop-by-hop headers.
+
 Browser login flow:
-- If a restricted API is accessed in a browser, the user is redirected to `/login`.
-- After successful login, the user is redirected back to the original URL.
+- If a restricted API is opened in a browser without a token, the user is redirected to the admin host's `/login` (`https://admin.localhost:1100/login`).
+- Browsers do not send a bearer token by themselves, so restricted APIs are meant for API clients; public APIs work in a browser.
 
 API client login flow:
-- `POST /auth/login` returns `{ ok: true }` and sets the auth cookie.
-- Bearer-token clients can still send `Authorization: Bearer <token>` when reusing an existing session token.
+- `POST https://admin.localhost:1100/api/auth/login` returns `{ ok: true }` and sets the auth cookie.
+- Take the token from `Set-Cookie` and send it to the gateway as `Authorization: Bearer <token>`.
 
 Example 1 (simple passthrough):
 - `base_path`: `/acme/orders`
 - `target_url`: `https://example.com/acme/orders`
-- Request: `https://localhost:1101/acme/orders/123?status=open`
+- Request: `https://gw.localhost:1101/acme/orders/123?status=open`
 - Upstream: `https://example.com/acme/orders/123?status=open`
 
 Example 2 (different upstream root):
 - `base_path`: `/globex/billing`
 - `target_url`: `https://api.globex.com/v2`
-- Request: `https://localhost:1101/globex/billing/invoices/55`
+- Request: `https://gw.localhost:1101/globex/billing/invoices/55`
 - Upstream: `https://api.globex.com/v2/invoices/55`
 
 Example 3 (public API, no auth):
 ```bash
-curl -k https://localhost:1101/global/public/ping
+curl -k --resolve gw.localhost:1101:127.0.0.1 https://gw.localhost:1101/global/public/ping
 ```
 
 Example 4 (restricted API):
-- Browser clients use the auth cookie set by `/auth/login`.
-- Bearer-token clients must use a valid session token taken from the `api_manager_session` cookie; the login JSON response does not include it.
+- Send `Authorization: Bearer <token>`, where the token is the `__Host-api_manager_session` value from the login `Set-Cookie`; the login JSON response does not include it.
 
 Notes:
 - The API must be enabled and within its allowed hours (unless global admin).
@@ -219,7 +234,7 @@ MariaDB cannot enforce a single FK across multiple tables, so validation is hand
 [↑ Back to TOC](#table-of-contents)
 
 ## TLS
-- Public HTTPS is terminated by Caddy with `tls internal` (a local CA). The backend listens on plain HTTP inside the pod.
+- Public HTTPS is terminated by Caddy with `tls internal` (a local CA) for `admin.localhost`, `gw.localhost` and `localhost`. `skip_install_trust` keeps the CA out of any trust store, and `admin off` disables the Caddy admin API. The backend listens on plain HTTP inside the pod (admin API 3001, gateway 3002).
 - The `api-manager-tls` and `api-manager-jwt` volumes are unused by the current units. They remain so existing purge scripts keep a stable volume list. Caddy certificates live in `api-manager-caddy-data`.
 
 [↑ Back to TOC](#table-of-contents)

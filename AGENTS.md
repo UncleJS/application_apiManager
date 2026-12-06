@@ -10,7 +10,7 @@ If guidance here conflicts with existing project conventions, follow the project
 - **Scripts**: `install.sh`, `uninstall.sh`, `start.sh`, `stop.sh`, `rebuild.sh`, `dev.sh`, `logs.sh`, `seed.sh` in `scripts/`.
 - **Dev container**: `Containerfile.dev` (`oven/bun`) + `quadlet/api-manager-dev.container`.
 - Frontend is served over HTTPS via Caddy. phpMyAdmin is opt-in (`ENABLE_PHPMYADMIN=true` or `scripts/install.sh --enable-phpmyadmin`).
-- Auth uses DB-backed sessions with cookie `api_manager_session`.
+- Auth uses DB-backed sessions with cookie `__Host-api_manager_session` (admin host only); the gateway host accepts only `Authorization: Bearer <token>`.
 - OpenAPI spec at `/openapi.json` and Swagger UI at `/docs` only when `DOCS_ENABLED=true`.
 - No Cursor or Copilot rules were found (`.cursor/rules/`, `.cursorrules`, `.github/copilot-instructions.md`).
 

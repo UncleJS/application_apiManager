@@ -30,8 +30,11 @@ This project includes:
 - A backend reverse proxy and admin API (`backend/`) built with **Bun + Elysia + Drizzle ORM** (TypeScript).
 - A **Next.js 14 App Router** admin UI (`frontend/`) with Tailwind high-contrast dark theme for orgs, users, APIs, permissions, windows, reports, and active sessions.
 - Rootless **Podman + systemd Quadlet** infrastructure (`quadlet/`) with MariaDB, backend, frontend, optional phpMyAdmin, and Caddy for HTTPS edge serving.
-- Caddy owns the public HTTPS ports; the backend runs on an internal-only HTTP port inside the pod.
-- OpenAPI spec at `/openapi.json` and Swagger UI at `/docs` when `DOCS_ENABLED=true`.
+- Caddy owns the HTTPS ports (bound to 127.0.0.1 only); the backend runs two internal-only HTTP listeners inside the pod: the admin API and the gateway.
+- Two hosts keep untrusted upstream content away from the admin session:
+  - `https://admin.localhost:1100`: the admin UI, and the admin API under `/api`.
+  - `https://gw.localhost:1101`: proxied APIs only (no admin routes, no UI, no session cookie).
+- OpenAPI spec at `/api/openapi.json` and Swagger UI at `/api/docs` on the admin host when `DOCS_ENABLED=true`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -39,7 +42,9 @@ This project includes:
 - Longest-prefix reverse proxy routing from `base_path` to `target_url`.
 - API `base_path` values are globally unique across all organisations.
 - Role-based access control (`global_admin`, `org_admin`, `user`).
-- DB-backed sessions with cookie `api_manager_session` and bearer token support using the same session token.
+- DB-backed sessions with the host-only cookie `__Host-api_manager_session` on the admin host, and bearer token support using the same session token.
+- Proxied responses are sandboxed: forced `Content-Security-Policy: sandbox`, `nosniff` and `Cross-Origin-Resource-Policy`, with dangerous upstream headers dropped.
+- CSRF defence on the admin API (Fetch Metadata, Origin check, `X-Requested-With`, JSON-only bodies).
 - Time-window access constraints for APIs and users.
 - Access and audit logging with report endpoints.
 - Archive/unarchive workflow (no delete endpoints).
@@ -76,13 +81,14 @@ scripts/install.sh
    For the separate dev container workflow, run `scripts/dev.sh`.
    
 3. Open:
-   - Frontend: `https://localhost:1100`
-   - Backend API: `https://localhost:1101` (Swagger at `/docs` when `DOCS_ENABLED=true`)
+   - Admin UI: `https://admin.localhost:1100` (admin API under `/api`, Swagger at `/api/docs` when `DOCS_ENABLED=true`)
+   - Gateway (proxied APIs): `https://gw.localhost:1101`
    - phpMyAdmin: `https://localhost:1102` only after `scripts/install.sh --enable-phpmyadmin`
 
 Notes:
-- Certificates are self-signed; browser warnings are expected.
-- Frontend requests use the same-origin `/api/*` proxy on `https://localhost:1100`; direct `1101` trust is only needed when you open backend docs or API routes yourself.
+- Certificates come from Caddy's internal CA and are not trusted by the browser; accept the warning once per host.
+- `*.localhost` names resolve to loopback in modern browsers. For `curl`, pass `--resolve admin.localhost:1100:127.0.0.1` (and the same for `gw.localhost:1101`).
+- Plain `https://localhost:1100` and `https://localhost:1101` redirect to the admin and gateway hosts.
 - After code changes, use `scripts/rebuild.sh` to rebuild images and restart.
 - `scripts/install.sh` does not install the dev Quadlet; use `scripts/dev.sh` for local development.
 - To stop: `scripts/stop.sh`
@@ -139,8 +145,8 @@ Set env in root `.env` (see `.env.example`).
 Important values:
 - `MARIADB_DATABASE`, `MARIADB_USER`, `MARIADB_PASSWORD`, `DB_ROOT_PASSWORD` — database credentials.
 - `BOOTSTRAP_ADMIN_PASSWORD` — required non-default bootstrap admin password; helper scripts now auto-generate one if the file still uses a placeholder.
-- `NEXT_PUBLIC_API_URL=https://localhost:1101`
-- `CORS_ORIGIN=https://localhost:1100`
+- `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` keeps it on the published web port.
+- `NEXT_PUBLIC_API_URL` is no longer used: the UI always calls same-origin `/api`. Remove it from older `.env` files.
 - `SESSION_IDLE_SECONDS`, `SESSION_HARD_MAX_SECONDS`
 - `SEED_DATA`, `SEED_ACCESS_LOGS`
 
@@ -148,19 +154,35 @@ Important values:
 
 ## Ports
 Registered range: `1100-1109` (`PORT_RANGE` in `scripts/common.sh`).
-- `1100` frontend (via Caddy HTTPS)
-- `1101` backend HTTPS (Elysia + Caddy)
-- `1102` phpMyAdmin (via Caddy HTTPS, opt-in; the pod unit carries `PublishPort=1102:1102` commented out and `install.sh --enable-phpmyadmin` enables it)
-- Pod-internal only (never published): frontend 3000, backend 3001, MariaDB 3306
+All published ports listen on `127.0.0.1` only (`PublishPort=127.0.0.1:<port>:<port>`).
+- `1100` admin host `https://admin.localhost:1100`: UI, and the admin API under `/api` (Caddy HTTPS)
+- `1101` gateway host `https://gw.localhost:1101`: proxied APIs only (Caddy HTTPS)
+- `1102` phpMyAdmin (via Caddy HTTPS, opt-in; the pod unit carries `#PublishPort=127.0.0.1:1102:1102` commented out and `install.sh --enable-phpmyadmin` enables it)
+- Pod-internal only (never published): frontend 3000, backend admin API 3001, backend gateway 3002, MariaDB 3306
 
-If you moved from an older install, update bookmarks, API clients, upstream callers and any `CORS_ORIGIN` / `NEXT_PUBLIC_API_URL` overrides to the ports above. A second copy can run beside the main install with `JOB=<slug> PORT_OFFSET=<n>` (every published port becomes its base port + `PORT_OFFSET`) (see [scripts/README.md](scripts/README.md#shared-names-and-ports-commonsh)).
+If you moved from an older install, update bookmarks, API clients and upstream callers: admin API calls now go to `https://admin.localhost:1100/api/...`, proxied API calls to `https://gw.localhost:1101/...`, and a custom `CORS_ORIGIN` must be the admin origin. A second copy can run beside the main install with `JOB=<slug> PORT_OFFSET=<n>` (every published port becomes its base port + `PORT_OFFSET`) (see [scripts/README.md](scripts/README.md#shared-names-and-ports-commonsh)).
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Authentication
-- Browser/admin sessions: secure HTTP-only cookie `api_manager_session`.
-- API clients: `POST /auth/login` with username/password. The response returns `{ ok: true }` and sets the `api_manager_session` cookie.
-- For non-browser clients, the session token can be taken from the `Set-Cookie` header and replayed as either the `api_manager_session` cookie or `Authorization: Bearer <token>`.
+- Browser/admin sessions: cookie `__Host-api_manager_session` (`Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`), so it belongs to the admin host only.
+- Login: `POST https://admin.localhost:1100/api/auth/login` with a JSON body `{ "username", "password" }`. The response returns `{ ok: true }` and sets the cookie.
+- CSRF rules on the admin API (checked before authentication):
+  - `Sec-Fetch-Site`, when sent, must be `same-origin` or `none`.
+  - `Origin`, when sent, must equal `CORS_ORIGIN`.
+  - `POST`, `PUT`, `PATCH` and `DELETE` must send an `X-Requested-With` header (any value; the UI sends `XMLHttpRequest`), and a body must be `Content-Type: application/json`.
+  - Responses carry `Vary: Origin, Sec-Fetch-Site`.
+- Gateway (`https://gw.localhost:1101`) authentication is **bearer-only**: send `Authorization: Bearer <session token>`. Non-browser clients take the token from the login `Set-Cookie` header. The session cookie is never accepted on the gateway, and Caddy strips any `Cookie` header there. Public APIs need no token. A browser that opens a non-public API without a token is redirected to the admin host's `/login`.
+
+```bash
+A=https://admin.localhost:1100
+curl -sk --resolve admin.localhost:1100:127.0.0.1 -c jar.txt \
+  -H 'Content-Type: application/json' -H 'X-Requested-With: curl' \
+  -d '{"username":"global-admin","password":"<password>"}' "$A/api/auth/login"
+TOKEN="$(awk '$6=="__Host-api_manager_session"{print $7}' jar.txt)"
+curl -sk --resolve gw.localhost:1101:127.0.0.1 -H "Authorization: Bearer $TOKEN" \
+  https://gw.localhost:1101/acme/orders/123
+```
 - Seeded/default passwords must be set to non-placeholder values before use.
 - Public HTTPS is terminated by Caddy; the backend itself is internal HTTP-only inside the pod.
 
