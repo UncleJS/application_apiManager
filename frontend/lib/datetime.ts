@@ -75,7 +75,8 @@ function daysInMonth(year: number, month: number): number {
 }
 
 function validPlainDate(year: number, month: number, day: number): PlainDate | null {
-  if (year < 1 || month < 1 || month > 12 || day < 1) return null;
+  // Four-digit years only: 0001-0999 are typos here, and Date maps 0-99 to 19xx.
+  if (year < 1000 || month < 1 || month > 12 || day < 1) return null;
   if (day > daysInMonth(year, month)) return null;
   return { year, month, day };
 }
@@ -156,7 +157,10 @@ function localInstant(
   minutes: number,
   seconds: number,
 ): Date | null {
-  const d = new Date(date.year, date.month - 1, date.day, hours, minutes, seconds, 0);
+  // setFullYear, not the Date constructor, which maps years 0-99 to 1900-1999.
+  const d = new Date(2000, 0, 1, 12, 0, 0, 0);
+  d.setFullYear(date.year, date.month - 1, date.day);
+  d.setHours(hours, minutes, seconds, 0);
   // A wall-clock time skipped by a DST change comes back shifted: reject it.
   if (
     d.getFullYear() !== date.year ||
@@ -182,20 +186,32 @@ export function localDateTimeToUtcIso(value: string): string | null {
   return instant ? toUtcIso(instant) : null;
 }
 
+/** The first instant of a local day, or null if the zone skipped that day. */
+function localDayStart(date: PlainDate): Date | null {
+  // Midnight can be skipped by DST in a few zones; the day then starts at 01:00.
+  return localInstant(date, 0, 0, 0) ?? localInstant(date, 1, 0, 0);
+}
+
 /** Local "yyyy-MM-dd" as the UTC instant of the start of that local day. */
 export function localDayStartUtcIso(value: string): string | null {
   const date = parsePlainDate(value);
   if (!date) return null;
-  // Midnight can be skipped by DST in a few zones; the day then starts at 01:00.
-  const instant = localInstant(date, 0, 0, 0) ?? localInstant(date, 1, 0, 0);
+  const instant = localDayStart(date);
   return instant ? toUtcIso(instant) : null;
 }
 
-/** Local "yyyy-MM-dd" as the UTC instant of the last second of that local day. */
+/**
+ * Local "yyyy-MM-dd" as the UTC instant of the last second of that local day:
+ * the start of the next local day minus 1 s. Unlike 23:59:59 local, this stays
+ * right when clocks fall back at midnight (23:00-24:00 then happens twice).
+ */
 export function localDayEndUtcIso(value: string): string | null {
   const date = parsePlainDate(value);
   if (!date) return null;
-  const instant = localInstant(date, 23, 59, 59);
+  if (!localDayStart(date)) return null;
+  const next = localDayStart(addDays(date, 1));
+  // The next local day can itself be skipped (Samoa, 2011-12-30).
+  const instant = next ? new Date(next.getTime() - 1000) : localInstant(date, 23, 59, 59);
   return instant ? toUtcIso(instant) : null;
 }
 
@@ -230,9 +246,17 @@ export function localDateRangeToUtc(from: string, to: string): UtcRange | undefi
   if (fromText && toText && comparePlainDates(parsePlainDate(fromText)!, parsePlainDate(toText)!) > 0) {
     throw new Error("From must be on or before To.");
   }
+  // A boundary is null only for a local day the time zone skipped entirely;
+  // never drop it quietly (that would widen the range).
   const range: UtcRange = {};
   const startDay = fromText || toText;
-  range.from = localDayStartUtcIso(startDay) ?? undefined;
-  if (toText) range.to = localDayEndUtcIso(toText) ?? undefined;
+  const start = localDayStartUtcIso(startDay);
+  if (!start) throw new Error(`${startDay} does not exist in your time zone.`);
+  range.from = start;
+  if (toText) {
+    const end = localDayEndUtcIso(toText);
+    if (!end) throw new Error(`${toText} does not exist in your time zone.`);
+    range.to = end;
+  }
   return range;
 }

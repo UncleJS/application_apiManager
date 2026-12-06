@@ -119,6 +119,63 @@ describe("parse user input", () => {
     expect(() => localDateRangeToUtc("2026-12-07", "2026-12-06")).toThrow("on or before");
     expect(() => localDateRangeToUtc("2026-12-32", "")).toThrow("yyyy-MM-dd");
   });
+
+  test("rejects years before 1000 (Date would map 0-99 to 19xx)", () => {
+    expect(parsePlainDate("0099-01-01")).toBeNull();
+    expect(parsePlainDate("0999-12-31")).toBeNull();
+    expect(localDayStartUtcIso("0050-06-01")).toBeNull();
+    expect(localDateTimeToUtcIso("0012-01-01 00:00:00")).toBeNull();
+    expect(() => localDateRangeToUtc("0026-12-01", "")).toThrow("yyyy-MM-dd");
+    expect(localDayStartUtcIso("1000-01-01")).toBe("1000-01-01T04:56:02Z"); // New York LMT
+  });
+
+  test("a fall-back day is 25 hours long", () => {
+    // New York falls back at 02:00 on 2026-11-01.
+    expect(localDayStartUtcIso("2026-11-01")).toBe("2026-11-01T04:00:00Z");
+    expect(localDayEndUtcIso("2026-11-01")).toBe("2026-11-02T04:59:59Z");
+  });
+});
+
+describe("DST at midnight", () => {
+  const withZone = (zone: string, fn: () => void) => {
+    const saved = process.env.TZ;
+    process.env.TZ = zone;
+    try {
+      fn();
+    } finally {
+      process.env.TZ = saved;
+    }
+  };
+
+  test("end of day when clocks fall back at midnight", () => {
+    // Santiago: 2026-04-04 24:00 -03 becomes 23:00 -04, so 23:00-23:59 runs
+    // twice. The day ends at the next day's start (04:00Z) minus 1 s, not at
+    // the first 23:59:59 (02:59:59Z).
+    withZone("America/Santiago", () => {
+      expect(localDayStartUtcIso("2026-04-04")).toBe("2026-04-04T03:00:00Z");
+      expect(localDayEndUtcIso("2026-04-04")).toBe("2026-04-05T03:59:59Z");
+    });
+  });
+
+  test("start of day when clocks spring forward at midnight", () => {
+    // Santiago: 2026-09-06 00:00 -04 becomes 01:00 -03.
+    withZone("America/Santiago", () => {
+      expect(localDayStartUtcIso("2026-09-06")).toBe("2026-09-06T04:00:00Z");
+      expect(localDayEndUtcIso("2026-09-05")).toBe("2026-09-06T03:59:59Z");
+    });
+  });
+
+  test("a skipped day is an error, not a dropped boundary", () => {
+    // Samoa skipped 2011-12-30 entirely.
+    withZone("Pacific/Apia", () => {
+      expect(localDayStartUtcIso("2011-12-30")).toBeNull();
+      expect(localDayEndUtcIso("2011-12-30")).toBeNull();
+      expect(() => localDateRangeToUtc("2011-12-30", "2011-12-31")).toThrow("does not exist");
+      expect(() => localDateRangeToUtc("2011-12-01", "2011-12-30")).toThrow("does not exist");
+      // The day before still ends at its own 23:59:59.
+      expect(localDayEndUtcIso("2011-12-29")).toBe("2011-12-30T09:59:59Z");
+    });
+  });
 });
 
 describe("default report ranges", () => {
