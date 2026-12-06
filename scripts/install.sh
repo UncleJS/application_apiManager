@@ -203,10 +203,14 @@ else
   green "  $SECRET_DB_ROOT (unchanged)"
 fi
 if [ "$root_rotated" = "true" ]; then
-  # Re-mount the new secret at once: later steps (and later runs, should this
-  # one fail) authenticate as root with the mounted file.
-  step "Restarting MariaDB with the new root password secret"
-  systemctl --user restart "$(svc mariadb)"
+  # The running container still has the old secret mounted. Stop it now (the
+  # app stops with it): "Starting the pod and MariaDB" below brings it back
+  # with the new one. Should this run fail before then, MariaDB stays stopped
+  # and the next run starts it with the new secret, which matches the account.
+  # (A plain restart is not enough: MariaDB is the pod's last container, so
+  # stopping it stops the pod and the start then fails on BindsTo=.)
+  step "Stopping MariaDB to mount the new root password secret"
+  systemctl --user stop "$(svc mariadb)"
 fi
 if secret_put "$SECRET_DB_APP" "$(env_get DB_PASSWORD)"; then
   green "  $SECRET_DB_APP (created/updated)"
