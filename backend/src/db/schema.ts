@@ -86,6 +86,8 @@ export const users = mysqlTable(
     organizationId: int("organization_id").notNull(),
     roleId: int("role_id").notNull(),
     statusId: int("status_id").notNull(),
+    // Set for the bootstrap admin; cleared by POST /auth/password (migration 0004).
+    mustChangePassword: tinyint("must_change_password").notNull().default(0),
     createdAtUtc: datetime("created_at_utc").notNull(),
     updatedAtUtc: datetime("updated_at_utc").notNull()
   },
@@ -259,8 +261,9 @@ export const auditLogs = mysqlTable(
   "audit_logs",
   {
     id: int("id").autoincrement().primaryKey(),
-    organizationId: int("organization_id").notNull(),
-    userId: int("user_id").notNull(),
+    // Nullable since migration 0004: auth events may have no user or organization.
+    organizationId: int("organization_id"),
+    userId: int("user_id"),
     actionId: int("action_id").notNull(),
     entityId: int("entity_id").notNull(),
     metadataJson: text("metadata_json").notNull(),

@@ -29,6 +29,13 @@
       "when": 1700000003000,
       "tag": "0003_base_path_binary_collation",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1700000004000,
+      "tag": "0004_backend_hardening",
+      "breakpoints": true
     }
   ]
 }
