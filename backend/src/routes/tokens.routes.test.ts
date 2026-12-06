@@ -56,6 +56,9 @@ type State = {
   failScopeInsert: boolean;
   archivedOrgs: number[];
   txSql: string[];
+  /** Session id → user id; every user's session is 1000 + user id. */
+  sessionUser: Record<number, number>;
+  revokedSessions: number[];
 };
 let state: State;
 
@@ -76,7 +79,9 @@ function resetState() {
     tx: [],
     failScopeInsert: false,
     archivedOrgs: [],
-    txSql: []
+    txSql: [],
+    sessionUser: Object.fromEntries(Object.values(U).map((u) => [1000 + u.id, u.id])),
+    revokedSessions: []
   };
 }
 resetState();
@@ -137,13 +142,21 @@ function run(s: string, params: unknown[]): unknown {
         assigned: state.perms.some((p) => p.user_id === userId && p.api_id === a.id) ? 1 : 0
       }));
   }
-  if (s === "SELECT u.organization_id, us.name AS status FROM users u JOIN user_statuses us ON u.status_id = us.id WHERE u.id = ? FOR UPDATE") {
+  // Status ids: 1 active, 2 archived (users and organizations alike).
+  if (s === "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE") {
     const u = userById(params[0]);
-    return u ? [{ organization_id: u.organization_id, status: u.status ?? "active" }] : [];
+    return u ? [{ organization_id: u.organization_id, status_id: u.status === "archived" ? 2 : 1 }] : [];
   }
-  if (s === "SELECT os.name AS organization_status FROM organizations o JOIN organization_statuses os ON o.status_id = os.id WHERE o.id = ? LOCK IN SHARE MODE") {
+  if (s === "SELECT id FROM user_statuses WHERE name = 'active'" || s === "SELECT id FROM organization_statuses WHERE name = 'active'") {
+    return [{ id: 1 }];
+  }
+  if (s === "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE") {
     const id = Number(params[0]);
-    return ORG_NAMES[id] ? [{ organization_status: state.archivedOrgs.includes(id) ? "archived" : "active" }] : [];
+    return state.revokedSessions.includes(id) || state.sessionUser[id] !== Number(params[1]) ? [] : [{ id }];
+  }
+  if (s === "SELECT status_id FROM organizations WHERE id = ? LOCK IN SHARE MODE") {
+    const id = Number(params[0]);
+    return ORG_NAMES[id] ? [{ status_id: state.archivedOrgs.includes(id) ? 2 : 1 }] : [];
   }
   if (s === "SELECT COUNT(*) AS n FROM gateway_tokens WHERE user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ?") {
     return [{ n: state.tokens.filter((t) => t.user_id === Number(params[0]) && !t.revoked_UTC && t.expires_UTC > String(params[1])).length }];
@@ -229,7 +242,7 @@ const app = new Elysia()
   .use(tokensPlugin);
 
 function as(user: UserRow) {
-  caller = { id: user.id, role: user.role, organizationId: user.organization_id };
+  caller = { id: user.id, role: user.role, organizationId: user.organization_id, sessionId: 1000 + user.id };
 }
 
 async function call(method: string, path: string, body?: unknown) {
@@ -374,12 +387,40 @@ describe("create", () => {
   test("the limit is counted inside the transaction, after locking the owner row", async () => {
     as(U.acmeUser);
     expect((await create([1])).status).toBe(201);
-    const lock = state.txSql.findIndex((s) => s.includes("FROM users u") && s.endsWith("FOR UPDATE"));
-    const count = state.txSql.findIndex((s) => s.startsWith("SELECT COUNT(*) AS n FROM gateway_tokens"));
-    const insert = state.txSql.findIndex((s) => s.startsWith("INSERT INTO gateway_tokens"));
+    const at = (prefix: string) => state.txSql.findIndex((s) => s.startsWith(prefix));
+    const lock = at("SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE");
+    const session = at("SELECT id FROM sessions WHERE id = ?");
+    const count = at("SELECT COUNT(*) AS n FROM gateway_tokens");
+    const insert = at("INSERT INTO gateway_tokens");
     expect(lock).toBe(0);
-    expect(count).toBeGreaterThan(lock);
+    expect(session).toBeGreaterThan(lock);
+    expect(count).toBeGreaterThan(session);
     expect(insert).toBeGreaterThan(count);
+  });
+
+  test("only users rows are locked: no lookup-table join under FOR UPDATE", async () => {
+    as(U.acmeUser);
+    expect((await create([1])).status).toBe(201);
+    const locking = state.txSql.filter((s) => /FOR UPDATE|LOCK IN SHARE MODE/.test(s));
+    expect(locking).toEqual([
+      "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE",
+      "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
+      "SELECT status_id FROM organizations WHERE id = ? LOCK IN SHARE MODE"
+    ]);
+    expect(locking.some((s) => /JOIN|_statuses/.test(s))).toBe(false);
+  });
+
+  test("a session revoked by a password reset while the request was in flight gets no token", async () => {
+    as(U.acmeUser);
+    // authenticate() passed; the reset (users lock, update, revoke sessions
+    // and tokens, one commit) finished before this create got the lock.
+    state.revokedSessions.push(1000 + U.acmeUser.id);
+    const res = await create([1]);
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe("SESSION_EXPIRED");
+    expect(state.tokens).toEqual([]);
+    expect(state.audits).toEqual([]);
+    expect(state.tx).toEqual(["begin", "rollback", "release"]);
   });
 
   test("an owner archived, moved or in an archived org while creating gets no token", async () => {

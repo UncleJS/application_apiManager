@@ -10,11 +10,9 @@
  * Lists, audit rows and logs carry the id and the public prefix only.
  */
 import { Elysia, t } from "elysia";
-import type { PoolConnection } from "mysql2/promise";
 import { checkUserManagement, type TargetUser } from "../authz";
 import { config } from "../config";
-import { pool } from "../db/client";
-import { query as dbQuery, type QueryValue } from "../db/index";
+import { lockUserRow, query as dbQuery, withTransaction, type QueryValue } from "../db/index";
 import {
   generateGatewayToken,
   intersectScopes,
@@ -116,8 +114,6 @@ async function reachableApis(user: AuthUser) {
     }));
 }
 
-type OwnerLockRow = { organization_id: number | string; status: string; organization_status: string | null };
-
 /** Why a token could not be created inside the locked transaction. */
 export class TokenCreateRefused extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -127,14 +123,16 @@ export class TokenCreateRefused extends Error {
 
 /**
  * Creates the token and its scopes in one transaction that first locks the
- * owner's users row (FOR UPDATE). Archiving the user or moving them to another
- * org updates that row, and concurrent creates by the same user take the same
- * lock, so:
+ * owner's users row (FOR UPDATE), and only that row. Archiving the user, moving them,
+ * a password reset and a self-service revoke all lock it too, and concurrent
+ * creates by the same user take the same lock, so:
  * - the active-token count and the insert cannot interleave with another
  *   create (the 50-token limit holds under concurrency);
  * - the owner is re-checked as active, in an active org and still in the
  *   caller's org; an archive that commits first is seen here, one that comes
- *   later waits for this commit and its token revocation then includes ours.
+ *   later waits for this commit and its token revocation then includes ours;
+ * - the caller's session is re-checked as live, so a reset that revoked it
+ *   while this request was in flight refuses the create.
  * The org row is read with a shared lock for the same reason (org archive).
  */
 async function insertToken(
@@ -144,52 +142,60 @@ async function insertToken(
   expiresUtc: string
 ): Promise<{ id: number; token: string; prefix: string }> {
   const generated = generateGatewayToken();
-  const conn: PoolConnection = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [ownerRows] = await conn.execute(
-      "SELECT u.organization_id, us.name AS status FROM users u JOIN user_statuses us ON u.status_id = us.id WHERE u.id = ? FOR UPDATE",
-      [user.id]
-    );
-    const owner = (ownerRows as OwnerLockRow[])[0];
-    if (!owner || owner.status !== "active") {
+  return withTransaction(async (q) => {
+    // Lock the users row only. Joining user_statuses here would also lock
+    // its shared 'active' row and serialise every create (and user create or
+    // unarchive) across all users.
+    const owner = await lockUserRow(q, user.id);
+    const activeUser = await q<{ id: number | string }[]>("SELECT id FROM user_statuses WHERE name = 'active'");
+    if (!owner || Number(owner.status_id) !== Number(activeUser[0]?.id)) {
       throw new TokenCreateRefused(403, "USER_ARCHIVED", "User is archived");
     }
     if (Number(owner.organization_id) !== Number(user.organizationId)) {
       // The session is revoked when the user moves org; treat it as gone.
       throw new TokenCreateRefused(401, "INVALID_TOKEN", "Invalid token");
     }
-    const [orgRows] = await conn.execute(
-      "SELECT os.name AS organization_status FROM organizations o JOIN organization_statuses os ON o.status_id = os.id WHERE o.id = ? LOCK IN SHARE MODE",
+    // The caller's session must still be live now that we hold the lock: a
+    // password reset (or a self-service change that revokes tokens) takes the
+    // same lock and revokes sessions and tokens in one transaction. If it
+    // committed while this request was in flight, refuse.
+    const session = user.sessionId === undefined
+      ? []
+      : await q<{ id: number | string }[]>(
+          "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
+          [user.sessionId, user.id, nowUtc()]
+        );
+    if (session.length === 0) {
+      throw new TokenCreateRefused(401, "SESSION_EXPIRED", "Session expired");
+    }
+    // The org row alone, with a shared lock: an org archive that commits
+    // first is seen here, one that comes later waits for this commit.
+    const org = await q<{ status_id: number | string }[]>(
+      "SELECT status_id FROM organizations WHERE id = ? LOCK IN SHARE MODE",
       [user.organizationId]
     );
-    if ((orgRows as OwnerLockRow[])[0]?.organization_status !== "active") {
+    const activeOrg = await q<{ id: number | string }[]>("SELECT id FROM organization_statuses WHERE name = 'active'");
+    if (!org[0] || Number(org[0].status_id) !== Number(activeOrg[0]?.id)) {
       throw new TokenCreateRefused(403, "ORG_ARCHIVED", "Organization is archived");
     }
-    const [countRows] = await conn.execute(
+    const countRows = await q<{ n: number | string }[]>(
       "SELECT COUNT(*) AS n FROM gateway_tokens WHERE user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ?",
       [user.id, nowUtc()]
     );
-    if (Number((countRows as { n: number | string }[])[0]?.n ?? 0) >= MAX_ACTIVE_TOKENS_PER_USER) {
+    if (Number(countRows[0]?.n ?? 0) >= MAX_ACTIVE_TOKENS_PER_USER) {
       throw new TokenCreateRefused(409, "TOKEN_LIMIT", `At most ${MAX_ACTIVE_TOKENS_PER_USER} active tokens per user. Revoke one first.`);
     }
-    const [result] = await conn.execute(
+    const result = await q<{ insertId: number | string }>(
       "INSERT INTO gateway_tokens (user_id, organization_id, name, token_prefix, token_hash, created_UTC, expires_UTC) VALUES (?, ?, ?, ?, ?, ?, ?)",
       [user.id, user.organizationId, name, generated.prefix, generated.hash, nowUtc(), expiresUtc]
     );
-    const id = Number((result as { insertId: number | string }).insertId);
-    await conn.execute(
+    const id = Number(result.insertId);
+    await q(
       `INSERT INTO gateway_token_apis (token_id, api_id) VALUES ${apiIds.map(() => "(?, ?)").join(", ")}`,
       apiIds.flatMap((apiId) => [id, apiId])
     );
-    await conn.commit();
     return { id, token: generated.token, prefix: generated.prefix };
-  } catch (error) {
-    await conn.rollback().catch(() => {});
-    throw error;
-  } finally {
-    conn.release();
-  }
+  });
 }
 
 export const tokensPlugin = new Elysia({ prefix: "/tokens" })
