@@ -1,8 +1,8 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { getMe, logout, type AuthRequiredDetail, type User } from "@/lib/api";
-import { loginRedirectPath } from "@/lib/returnTo";
+import { getMe, logout, PASSWORD_CHANGE_REQUIRED_EVENT, type AuthRequiredDetail, type User } from "@/lib/api";
+import { changePasswordRedirectPath, loginRedirectPath } from "@/lib/returnTo";
 import { normalizeUser } from "@/lib/normalizeUser";
 import { useRouter } from "next/navigation";
 
@@ -73,6 +73,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener("auth:required", handler);
     return () => window.removeEventListener("auth:required", handler);
+  }, [router]);
+
+  // Any call answered 403 PASSWORD_CHANGE_REQUIRED (e.g. the flag was set
+  // while signed in): go to the change page, then come back here.
+  useEffect(() => {
+    let redirecting = false;
+    const handler = () => {
+      if (redirecting) return;
+      redirecting = true;
+      const target = changePasswordRedirectPath(`${window.location.pathname}${window.location.search}`);
+      if (target) router.replace(target);
+    };
+    window.addEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, handler);
+    return () => window.removeEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, handler);
   }, [router]);
 
   return (

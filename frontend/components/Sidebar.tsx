@@ -11,7 +11,9 @@ import {
   BarChart3,
   MonitorDot,
   LogOut,
+  KeyRound,
 } from "lucide-react";
+import { changePasswordRedirectPath, CHANGE_PASSWORD_PATH } from "@/lib/returnTo";
 import { Button } from "@/components/ui";
 import ThemeToggle from "@/components/ThemeToggle";
 
@@ -79,6 +81,13 @@ export default function Sidebar({ user }: Props) {
           <p className="text-xs text-foreground/70 truncate">{user.username}</p>
           <p className="text-xs text-primary capitalize">{role.replace(/_/g, " ")}</p>
         </div>
+        <Link
+          href={changePasswordRedirectPath(pathname) ?? CHANGE_PASSWORD_PATH}
+          className="flex h-7 w-full items-center gap-2 rounded-md px-3 text-xs font-medium text-foreground/70 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <KeyRound className="h-4 w-4" aria-hidden="true" />
+          Change password
+        </Link>
         <Button
           variant="ghost"
           size="sm"

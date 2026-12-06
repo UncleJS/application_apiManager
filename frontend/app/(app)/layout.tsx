@@ -3,7 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
-import { loginRedirectPath } from "@/lib/returnTo";
+import { changePasswordRedirectPath, loginRedirectPath } from "@/lib/returnTo";
 import Sidebar from "@/components/Sidebar";
 
 function AppShell({ children }: { children: React.ReactNode }) {
@@ -16,6 +16,10 @@ function AppShell({ children }: { children: React.ReactNode }) {
       // The auth:required handler computes the same target, so the two agree.
       const target = loginRedirectPath(`${window.location.pathname}${window.location.search}`);
       if (target) router.replace(target);
+    } else if (!loading && user?.must_change_password) {
+      // Every admin route answers 403 until the password is changed.
+      const target = changePasswordRedirectPath(`${window.location.pathname}${window.location.search}`);
+      if (target) router.replace(target);
     }
   }, [user, loading, router]);
 
@@ -27,7 +31,8 @@ function AppShell({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (!user) return null;
+  // Render no page (and so start no admin requests) while redirecting.
+  if (!user || user.must_change_password) return null;
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">
