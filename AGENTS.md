@@ -5,7 +5,7 @@ If guidance here conflicts with existing project conventions, follow the project
 
 ## Repository status
 - **Backend**: Bun + Elysia + Drizzle ORM (TypeScript) in `backend/`.
-- **Frontend**: Next.js 14 App Router + Tailwind + shadcn-compatible dark UI in `frontend/`.
+- **Frontend**: Next.js 16 App Router + React 19 + Tailwind + shadcn-compatible dark UI in `frontend/`.
 - **Infra**: Rootless Podman + systemd Quadlet units in `quadlet/`; `infra/` kept for DB reference SQL and Caddyfile template.
 - **Scripts**: `install.sh`, `uninstall.sh`, `start.sh`, `stop.sh`, `rebuild.sh`, `dev.sh`, `logs.sh`, `seed.sh` in `scripts/`.
 - **Dev container**: `Containerfile.dev` (`oven/bun`) + `quadlet/api-manager-dev.container`.

@@ -3,7 +3,7 @@
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0-lightgrey.svg)](LICENSE.md)
 [![Bun](https://img.shields.io/badge/Bun-runtime-000000?logo=bun&logoColor=white)](backend/package.json)
 [![Elysia](https://img.shields.io/badge/Elysia-backend-f472b6)](backend/package.json)
-[![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=nextdotjs&logoColor=white)](frontend/package.json)
+[![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)](frontend/package.json)
 [![MariaDB](https://img.shields.io/badge/MariaDB-11.4-003545?logo=mariadb&logoColor=white)](quadlet/api-manager-mariadb.container)
 [![Podman Quadlet](https://img.shields.io/badge/Podman-Quadlet-892CA0?logo=podman&logoColor=white)](quadlet/)
 
@@ -28,7 +28,7 @@ API gateway and admin console for managing proxied APIs with org-level access co
 ## Overview
 This project includes:
 - A backend reverse proxy and admin API (`backend/`) built with **Bun + Elysia + Drizzle ORM** (TypeScript).
-- A **Next.js 14 App Router** admin UI (`frontend/`) with Tailwind high-contrast dark theme for orgs, users, APIs, permissions, windows, reports, and active sessions.
+- A **Next.js 16 App Router** (React 19) admin UI (`frontend/`) with Tailwind high-contrast dark theme for orgs, users, APIs, permissions, windows, reports, and active sessions.
 - Rootless **Podman + systemd Quadlet** infrastructure (`quadlet/`) with MariaDB, backend, frontend, optional phpMyAdmin, and Caddy for HTTPS edge serving.
 - Caddy owns the HTTPS ports (bound to 127.0.0.1 only); the backend runs two internal-only HTTP listeners inside the pod: the admin API and the gateway.
 - Two hosts keep untrusted upstream content away from the admin session:
@@ -53,7 +53,7 @@ This project includes:
 
 ## Repository Structure
 - `backend/`: Bun + Elysia + Drizzle ORM API/proxy
-- `frontend/`: Next.js 14 App Router admin UI
+- `frontend/`: Next.js 16 App Router (React 19) admin UI
 - `quadlet/`: Podman Quadlet pod/volume/container units (systemd user services)
 - `infra/`: Caddyfile templates (seeded into the Caddy config volume by `install.sh`) and DB reference SQL
 - `scripts/`: install/build/start/stop/restart/rebuild/uninstall/dev/logs/seed helpers; shared names and ports live in `scripts/common.sh`
