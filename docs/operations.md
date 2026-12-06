@@ -208,7 +208,7 @@ A re-run of `install.sh` restarts only the services that something changed for, 
 |--------|----------|
 | Pod unit (published ports, phpMyAdmin port, exit policy) | the pod, and so every container |
 | A container's unit file | that service |
-| Backend or frontend source (`build.sh --if-changed` fingerprints the build context), or a running container whose image is not the one the tag points at (for example built by an earlier, failed run) | backend (after the migrations) or frontend |
+| Backend or frontend source (`build.sh --if-changed` fingerprints the mode, path and content of the files in the build context, as listed by git and filtered by `.containerignore`; see the limitation in [scripts/README.md](../scripts/README.md)), or a running container whose image is not the one the tag points at (for example built by an earlier, failed run) | backend (after the migrations) or frontend |
 | `.env.runtime` (non-secret settings) | backend |
 | `MARIADB_ROOT_PASSWORD` | MariaDB only, after `ALTER USER` (see [Secrets](#secrets)) |
 | `DB_PASSWORD` | backend (MariaDB reads it only when it initialises an empty volume) |
@@ -247,7 +247,7 @@ flowchart LR
   sec -->|"--secret"| oneshot["migrate / seed one-shots"]
 ```
 
-Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the secret and restarts what uses it. A changed `MARIADB_ROOT_PASSWORD` is first applied with `ALTER USER` (authenticated with the old secret while MariaDB is still running). Then MariaDB alone restarts to mount the new secret; the app keeps running (see [Service dependencies](#service-dependencies)). App and migrator passwords are applied in the grants step.
+Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the secret and restarts what uses it. A changed `MARIADB_ROOT_PASSWORD` is first applied with `ALTER USER` (authenticated with the old secret while MariaDB is still running), unless MariaDB already accepts the new password (an earlier run changed it and failed before it stored the secret); then only the secret is updated. MariaDB alone is then restarted to mount the new secret, together with the other restarts, after the new units are installed; the app keeps running (see [Service dependencies](#service-dependencies)). If the run fails before that restart, the next run sees the container's outdated secret and restarts it. A root password changed in `.env` while MariaDB is stopped cannot be applied: set it back to the one MariaDB has, run `install.sh`, then change it with MariaDB running. App and migrator passwords are applied in the grants step.
 
 [↑ Back to TOC](#table-of-contents)
 

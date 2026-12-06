@@ -95,7 +95,9 @@ scripts/build.sh backend       # api-manager-backend:latest and api-manager-migr
 scripts/build.sh frontend      # api-manager-frontend:latest only
 ```
 
-Each image carries an `api-manager.context` label: a SHA-256 over the path and content of every file in its build context that git does not ignore (Containerfile included). `--if-changed` compares it with the files on disk and skips the build when they match. Outside a git checkout the label is empty and the image is always built.
+Each image carries an `api-manager.context` label: a SHA-256 over the mode, path and content of every file in its build context (Containerfile included). The file list comes from git (tracked and untracked files, minus deleted ones), filtered by the context's `.containerignore` instead of `.gitignore`, so a file git ignores but the build copies still counts. `--if-changed` compares the label with the files on disk and skips the build when they match. Outside a git checkout, or when listing or hashing the files fails, the label is empty and the image is always built.
+
+Limitation: git reads the `.containerignore` patterns with gitignore rules, where a bare name (`dist`) matches in every folder, not only at the top of the context as in the build. A file that only that difference leaves out (say `src/dist/x.ts`) goes into the image but not into the fingerprint, so changing only that file does not trigger a rebuild. Use `build.sh` without `--if-changed` then.
 
 The backend `Containerfile` has two final targets: the default runtime image (production dependencies only, no `drizzle-kit`) and `migrate` (all dependencies plus the migrations, run once by `install.sh`).
 
