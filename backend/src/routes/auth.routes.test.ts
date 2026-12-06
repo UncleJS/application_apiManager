@@ -36,7 +36,7 @@ const HASHES = {
   zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
 };
 
-type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; nextSession: number };
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; nextSession: number };
 let state: State;
 
 function resetState() {
@@ -48,6 +48,7 @@ function resetState() {
     ],
     sessions: [],
     audits: [],
+    auditMeta: [],
     nextSession: 100
   };
 }
@@ -99,10 +100,14 @@ function run(rawSql: string, params: unknown[]): unknown {
     const u = userById(params[0]);
     return u ? [{ password_hash: u.password_hash }] : [];
   }
-  if (s === "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?") {
-    const u = userById(params[1])!;
+  if (s === "UPDATE users SET password_hash = ?, must_change_password = 0, updated_at_utc = ? WHERE id = ?") {
+    const u = userById(params[2])!;
     u.password_hash = String(params[0]);
     u.must_change_password = 0;
+    return { affectedRows: 1 };
+  }
+  if (s === "UPDATE users SET password_hash = ? WHERE id = ?") {
+    userById(params[1])!.password_hash = String(params[0]);
     return { affectedRows: 1 };
   }
   if (s === "SELECT id FROM audit_actions WHERE code = ?") {
@@ -113,6 +118,7 @@ function run(rawSql: string, params: unknown[]): unknown {
     return [{ id: 1 }];
   }
   if (s.startsWith("INSERT INTO audit_logs ")) {
+    state.auditMeta.push(JSON.parse(String(params[4] ?? "{}")) ?? {});
     return { affectedRows: 1 };
   }
   throw new Error(`fake db: unexpected SQL: ${s}`);
@@ -190,7 +196,7 @@ describe("login", () => {
     expect(state.sessions).toHaveLength(0);
   });
 
-  test("a password over 72 bytes is refused without a lookup", async () => {
+  test("a wrong password over 72 bytes is still a plain 401", async () => {
     const res = await login("ada", "€".repeat(25));
     expect(res.status).toBe(401);
   });
@@ -281,7 +287,7 @@ describe("password change", () => {
       body: { currentPassword: "wrong-current", newPassword: "ada-new-password-99" }
     });
     expect(res.status).toBe(401);
-    expect(state.users[1].password_hash).toBe(HASHES.ada);
+    expect(await Bun.password.verify(PASSWORDS.ada, state.users[1].password_hash)).toBe(true);
   });
 
   test("a short new password fails validation, a long one is 400, an unchanged one is 400", async () => {
@@ -315,5 +321,116 @@ describe("logout", () => {
 
   test("without a session is still 200", async () => {
     expect((await call("POST", "/auth/logout")).status).toBe(200);
+  });
+});
+
+// Requests through app.handle have no peer, so their client address is "unknown".
+const TEST_CLIENT_IP = "unknown";
+
+function lockAccountFromElsewhere(username: string) {
+  for (let index = 0; index < 30; index += 1) {
+    loginLimiter.recordFailure(`198.51.100.${index}`, username);
+  }
+}
+
+describe("account lock and known-good addresses", () => {
+  test("an attacker locks the account; the owner from a known-good address still logs in", async () => {
+    expect((await login("ada", PASSWORDS.ada)).status).toBe(200);
+    lockAccountFromElsewhere("ada");
+    expect(loginLimiter.check("192.0.2.77", "ada").limited).toBe(true);
+    const again = await login("ada", PASSWORDS.ada);
+    expect(again.status).toBe(200);
+  });
+
+  test("without a prior login from this address the account lock applies", async () => {
+    lockAccountFromElsewhere("ada");
+    expect((await login("ada", PASSWORDS.ada)).status).toBe(429);
+  });
+
+  test("an account lock does not block a password change from a signed-in session", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    // Forget the trusted pair, so only the ip_user-only rule can let it through.
+    loginLimiter.reset();
+    lockAccountFromElsewhere("ada");
+    expect(loginLimiter.check(TEST_CLIENT_IP, "ada").limited).toBe(true);
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99" }
+    });
+    expect(res.status).toBe(200);
+  });
+
+  test("attempts refused while locked write no audit rows", async () => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await login("ada", `bad-${attempt}`);
+    }
+    const before = state.audits.length;
+    expect((await login("ada", "bad-again")).status).toBe(429);
+    expect((await login(`nobody-${Math.random()}`, "x")).status).toBe(401);
+    expect(state.audits.length).toBe(before + 1);
+  });
+});
+
+describe("login failure audit metadata", () => {
+  test("stores the username only for a real account", async () => {
+    await login("ada", "wrong-password");
+    await login("my-secret-typed-in-the-wrong-box", "whatever");
+    const failures = state.auditMeta.filter((meta) => "reason" in meta);
+    expect(failures[0]).toMatchObject({ username: "ada", reason: "bad_password" });
+    expect(failures[1]).toMatchObject({ unknownUser: true, reason: "unknown_user" });
+    expect(JSON.stringify(failures[1])).not.toContain("my-secret");
+  });
+});
+
+describe("passwords longer than 72 bytes from before the limit", () => {
+  // Real bcryptjs 2.4.3 hash of LONG (96 UTF-8 bytes). bcryptjs used only the
+  // first 72 bytes, which here end in the middle of a "ü".
+  const LONG = "Pässwörd-" + "ü".repeat(40) + "-tail";
+  const BCRYPTJS_LONG = "$2a$04$yhMpClQ22110ytl.fsOJ7ud/9ubnBswRDja3ytAF1dAmCnWsGh7j6";
+
+  function addLegacyUser() {
+    state.users.push({
+      id: 9, username: "legacy", password_hash: BCRYPTJS_LONG, organization_id: 2,
+      role: "user", status: "active", must_change_password: 0
+    });
+  }
+
+  test("still log in, and the hash is upgraded to $2b$ cost 12 that keeps working", async () => {
+    addLegacyUser();
+    expect(Buffer.byteLength(LONG)).toBe(96);
+    const first = await login("legacy", LONG);
+    expect(first.status).toBe(200);
+    const stored = state.users.find((u) => u.id === 9)!.password_hash;
+    expect(stored.startsWith("$2b$12$")).toBe(true);
+    expect((await login("legacy", LONG)).status).toBe(200);
+    expect((await login("legacy", LONG.slice(0, 20))).status).toBe(401);
+  });
+
+  test("work as the current password, while a new one must still fit in 72 bytes", async () => {
+    addLegacyUser();
+    const session = await login("legacy", LONG);
+    const tooLong = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: LONG, newPassword: LONG + "-2" }
+    });
+    expect(tooLong.body.code).toBe("PASSWORD_TOO_LONG");
+    const ok = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: LONG, newPassword: "a-fresh-short-password" }
+    });
+    expect(ok.status).toBe(200);
+  });
+
+  test("over 1024 characters is a validation error", async () => {
+    expect((await login("ada", "x".repeat(1025))).status).toBe(422);
+  });
+});
+
+describe("bcrypt rehash", () => {
+  test("a current $2b$ cost-12 hash is left alone", async () => {
+    const hash = await Bun.password.hash(PASSWORDS.ada, { algorithm: "bcrypt", cost: 12 });
+    state.users[1].password_hash = hash;
+    expect((await login("ada", PASSWORDS.ada)).status).toBe(200);
+    expect(state.users[1].password_hash).toBe(hash);
   });
 });

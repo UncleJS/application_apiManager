@@ -1,4 +1,4 @@
-import { clientIpFrom } from "./clientIp";
+import { clientIpFrom, ipLimitKey } from "./clientIp";
 
 /**
  * In-memory login throttling with three independent scopes:
@@ -150,12 +150,23 @@ export function normalizeLoginUsername(username: string): string {
   return username.trim().toLowerCase();
 }
 
+export const ALL_LIMIT_SCOPES: readonly LimitScope[] = ["ip_user", "ip", "account"];
+
+// How long a successful login keeps its address+username pair trusted.
+const TRUSTED_PAIR_MS = 30 * 24 * 60 * MINUTE;
+
 export class LoginLimiter {
   private readonly tables: Record<LimitScope, LimitTable>;
+  // address+username pairs that logged in successfully, with expiry. A trusted
+  // pair skips the account scope, so an attacker who locks an account from
+  // elsewhere cannot keep its owner out.
+  private readonly trusted = new Map<string, number>();
+  private readonly maxEntries: number;
 
   constructor(options: { policies?: Partial<Record<LimitScope, LimitPolicy>>; maxEntries?: number } = {}) {
     const policies = { ...DEFAULT_LOGIN_POLICIES, ...options.policies };
     const maxEntries = options.maxEntries ?? 10_000;
+    this.maxEntries = maxEntries;
     this.tables = {
       ip_user: new LimitTable(policies.ip_user, maxEntries),
       ip: new LimitTable(policies.ip, maxEntries),
@@ -165,14 +176,37 @@ export class LoginLimiter {
 
   private keys(ip: string, username: string): Record<LimitScope, string> {
     const user = normalizeLoginUsername(username);
-    return { ip_user: `${ip}\n${user}`, ip, account: user };
+    const address = ipLimitKey(ip);
+    return { ip_user: `${address}\n${user}`, ip: address, account: user };
   }
 
-  /** Is this attempt blocked? Checked before any password work. */
-  check(ip: string, username: string, now = Date.now()): LoginCheck {
+  /** Has this address+username pair logged in successfully recently? */
+  isTrusted(ip: string, username: string, now = Date.now()): boolean {
+    const key = this.keys(ip, username).ip_user;
+    const expires = this.trusted.get(key);
+    if (expires === undefined) {
+      return false;
+    }
+    if (expires <= now) {
+      this.trusted.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  private scopesFor(ip: string, username: string, now: number, scopes: readonly LimitScope[]): LimitScope[] {
+    const trusted = scopes.includes("account") && this.isTrusted(ip, username, now);
+    return scopes.filter((scope) => !(scope === "account" && trusted));
+  }
+
+  /**
+   * Is this attempt blocked? Checked before any password work. `scopes` limits
+   * which scopes apply (the password change route uses only ip_user).
+   */
+  check(ip: string, username: string, now = Date.now(), scopes: readonly LimitScope[] = ALL_LIMIT_SCOPES): LoginCheck {
     const keys = this.keys(ip, username);
     let worst: LoginCheck = { limited: false };
-    for (const scope of ["ip_user", "ip", "account"] as const) {
+    for (const scope of this.scopesFor(ip, username, now, scopes)) {
       const waitMs = this.tables[scope].retryAfterMs(keys[scope], now);
       if (waitMs > 0) {
         const retryAfterSeconds = Math.ceil(waitMs / 1000);
@@ -185,10 +219,16 @@ export class LoginLimiter {
   }
 
   /** Records a failed login. Returns the scopes this failure just locked. */
-  recordFailure(ip: string, username: string, now = Date.now()): LimitScope[] {
+  recordFailure(
+    ip: string,
+    username: string,
+    now = Date.now(),
+    scopes: readonly LimitScope[] = ALL_LIMIT_SCOPES
+  ): LimitScope[] {
     const keys = this.keys(ip, username);
     const locked: LimitScope[] = [];
-    for (const scope of ["ip_user", "ip", "account"] as const) {
+    // A trusted pair's typos do not count against the account.
+    for (const scope of this.scopesFor(ip, username, now, scopes)) {
       if (this.tables[scope].fail(keys[scope], now)) {
         locked.push(scope);
       }
@@ -196,16 +236,33 @@ export class LoginLimiter {
     return locked;
   }
 
-  /** A successful login clears the pair and account counters, never the IP's. */
-  recordSuccess(ip: string, username: string): void {
+  /**
+   * A successful login clears the pair and account counters, never the IP's,
+   * and trusts the pair so a later account lock does not apply to it.
+   */
+  recordSuccess(ip: string, username: string, now = Date.now()): void {
     const keys = this.keys(ip, username);
     this.tables.ip_user.clearFailures(keys.ip_user);
     this.tables.account.clearFailures(keys.account);
+    this.trusted.delete(keys.ip_user);
+    if (this.trusted.size >= this.maxEntries) {
+      // Map order is oldest first.
+      const oldest = this.trusted.keys().next().value;
+      if (oldest !== undefined) {
+        this.trusted.delete(oldest);
+      }
+    }
+    this.trusted.set(keys.ip_user, now + TRUSTED_PAIR_MS);
   }
 
   sweep(now = Date.now()): void {
     for (const table of Object.values(this.tables)) {
       table.sweep(now);
+    }
+    for (const [key, expires] of this.trusted) {
+      if (expires <= now) {
+        this.trusted.delete(key);
+      }
     }
   }
 
@@ -213,10 +270,15 @@ export class LoginLimiter {
     return { ip_user: this.tables.ip_user.size, ip: this.tables.ip.size, account: this.tables.account.size };
   }
 
+  get trustedSize(): number {
+    return this.trusted.size;
+  }
+
   reset(): void {
     for (const table of Object.values(this.tables)) {
       table.clear();
     }
+    this.trusted.clear();
   }
 }
 

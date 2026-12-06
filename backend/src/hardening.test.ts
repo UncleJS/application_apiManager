@@ -7,14 +7,16 @@
 import { describe, expect, test } from "bun:test";
 import { DateTime } from "luxon";
 import {
+  bcryptInput,
   hashPassword,
   MAX_PASSWORD_BYTES,
+  needsRehash,
   normalizeBcryptPrefix,
   passwordTooLong,
   verifyAgainstDummy,
   verifyPassword
 } from "./auth";
-import { config, validateConfig, type AppConfig } from "./config";
+import { bootstrapPasswordProblem, config, configWarnings, validateConfig, type AppConfig } from "./config";
 import { adminServeOptions, createAdminApp, gatewayServeOptions, protectedRouteGate } from "./app";
 import { clientIpFrom } from "./utils/clientIp";
 import { truncateChars } from "./utils/text";
@@ -73,6 +75,25 @@ describe("password hashing", () => {
     expect(passwordTooLong("€".repeat(25))).not.toBeNull();
     expect(passwordTooLong("€".repeat(24))).toBeNull();
   });
+
+  test("bcrypt input is cut to the first 72 UTF-8 bytes, like bcryptjs", async () => {
+    expect(bcryptInput("short")).toBe("short");
+    const long = "ü".repeat(40); // 80 bytes
+    const cut = bcryptInput(long);
+    expect(cut).toBeInstanceOf(Uint8Array);
+    expect((cut as Uint8Array).length).toBe(72);
+    // Only the first 72 bytes count, so a different tail still matches.
+    const hash = await hashPassword(long);
+    expect(await verifyPassword("ü".repeat(36) + "different tail", hash)).toBe(true);
+    expect(await verifyPassword("ü".repeat(35), hash)).toBe(false);
+  });
+
+  test("only $2b$ cost-12 hashes are left alone on login", () => {
+    expect(needsRehash("$2b$12$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234")).toBe(false);
+    expect(needsRehash("$2a$12$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234")).toBe(true);
+    expect(needsRehash("$2b$10$abcdefghijklmnopqrstuuabcdefghijklmnopqrstuvwxyz01234")).toBe(true);
+    expect(needsRehash("$argon2id$v=19$...")).toBe(true);
+  });
 });
 
 // ── config validation ─────────────────────────────────────────────────────────
@@ -93,6 +114,7 @@ describe("validateConfig", () => {
     proxyTimeoutMs: 30_000,
     adminMaxRequestBytes: 1_048_576,
     proxyMaxConcurrency: 16,
+    proxyBodyTimeoutMs: 15_000,
     sessionTouchIntervalSeconds: 60,
     sessionPurgeIntervalSeconds: 3600
   };
@@ -108,8 +130,8 @@ describe("validateConfig", () => {
     ["fractional timeout", { proxyTimeoutMs: 1.5 }, "PROXY_TIMEOUT_MS"],
     ["tiny admin body limit", { adminMaxRequestBytes: 10 }, "ADMIN_MAX_REQUEST_BYTES"],
     ["same ports", { gatewayPort: 3001 }, "must differ"],
-    ["short bootstrap password", { bootstrapPassword: "short-pass" }, "at least 16"],
-    ["bootstrap password over 72 bytes", { bootstrapPassword: "p".repeat(73) }, "72 bytes"],
+    ["tiny body deadline", { proxyBodyTimeoutMs: 10 }, "PROXY_BODY_TIMEOUT_MS"],
+    ["touch interval over half the idle time", { sessionIdleSeconds: 100, sessionTouchIntervalSeconds: 51 }, "half of SESSION_IDLE_SECONDS"],
     ["bad gateway origin", { gatewayOrigin: "not a url" }, "GATEWAY_ORIGIN"]
   ] as [string, Partial<AppConfig>, string][])("rejects %s", (_name, change, fragment) => {
     const errors = validateConfig({ ...valid, ...change });
@@ -118,6 +140,25 @@ describe("validateConfig", () => {
 
   test("the bootstrap password is not checked when bootstrap is off", () => {
     expect(validateConfig({ ...valid, bootstrapAdmin: false, bootstrapPassword: "" })).toEqual([]);
+    expect(configWarnings({ ...valid, bootstrapAdmin: false, bootstrapPassword: "" })).toEqual([]);
+  });
+
+  test("a weak bootstrap password is a warning, not a startup error", () => {
+    const weak = { ...valid, bootstrapPassword: "short-pass" };
+    expect(validateConfig(weak)).toEqual([]);
+    expect(configWarnings(weak).join()).toContain("at least 16");
+    expect(configWarnings({ ...valid, bootstrapPassword: "p".repeat(73) }).join()).toContain("72 bytes");
+    expect(configWarnings(valid)).toEqual([]);
+  });
+
+  test("a touch interval of exactly half the idle time is allowed", () => {
+    expect(validateConfig({ ...valid, sessionIdleSeconds: 100, sessionTouchIntervalSeconds: 50 })).toEqual([]);
+  });
+
+  test("bootstrapPasswordProblem", () => {
+    expect(bootstrapPasswordProblem("a-long-bootstrap-pass")).toBeNull();
+    expect(bootstrapPasswordProblem("short")).toContain("at least 16");
+    expect(bootstrapPasswordProblem("€".repeat(25))).toContain("72 bytes");
   });
 });
 
@@ -295,7 +336,13 @@ describe("session helpers", () => {
 
 // ── bootstrap ────────────────────────────────────────────────────────────────
 describe("bootstrap admin", () => {
-  type Fake = { activeAdmin: boolean; usernameTaken: boolean; writes: string[]; audits: string[] };
+  type Fake = {
+    activeAdmin: boolean;
+    usernameTaken: boolean;
+    writes: string[];
+    audits: string[];
+    auditMeta?: Record<string, unknown>[];
+  };
 
   function fakeDeps(state: Fake): BootstrapDeps {
     return {
@@ -318,6 +365,7 @@ describe("bootstrap admin", () => {
       hashPassword: async () => "$2b$12$hash",
       audit: async (entry) => {
         state.audits.push(entry.actionCode);
+        state.auditMeta?.push(entry.metadata ?? {});
       }
     };
   }
@@ -347,14 +395,25 @@ describe("bootstrap admin", () => {
     const originalLog = console.log;
     console.log = () => {};
     try {
-      const state: Fake = { activeAdmin: false, usernameTaken: false, writes: [], audits: [] };
+      const state: Fake = { activeAdmin: false, usernameTaken: false, writes: [], audits: [], auditMeta: [] };
       expect(await run(state)).toBe("created");
       expect(state.writes).toHaveLength(1);
       expect(state.writes[0]).toContain("must_change_password");
       expect(state.audits).toEqual(["BOOTSTRAP_ADMIN_CREATE"]);
+      expect(state.auditMeta).toEqual([{ username: "global-admin", forcedChange: true }]);
     } finally {
       console.log = originalLog;
     }
+  });
+
+  test("a short bootstrap password stops creation, and only creation", async () => {
+    const short = (state: Fake) =>
+      ensureBootstrapAdmin(1, { enabled: true, password: "short-pass", deps: fakeDeps(state) });
+    const exists: Fake = { activeAdmin: true, usernameTaken: true, writes: [], audits: [] };
+    expect(await short(exists)).toBe("admin_exists");
+    const fresh: Fake = { activeAdmin: false, usernameTaken: false, writes: [], audits: [] };
+    await expect(short(fresh)).rejects.toThrow("at least 16");
+    expect(fresh.writes).toEqual([]);
   });
 
   test("disabled bootstrap touches nothing", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_LOGIN_POLICIES, LoginLimiter, loginClientIp } from "./loginLimit";
+import { ipLimitKey } from "./clientIp";
 
 const MINUTE = 60_000;
 const T0 = 1_000_000;
@@ -131,6 +132,99 @@ describe("login limiter: memory cap", () => {
     limiter.recordFailure("203.0.113.5", "Ada", T0);
     limiter.sweep(T0 + 7 * 60 * MINUTE);
     expect(limiter.sizes()).toEqual({ ip_user: 0, ip: 0, account: 0 });
+  });
+});
+
+describe("login limiter: trusted pairs", () => {
+  function lockAccountFromElsewhere(limiter: LoginLimiter, username: string, now: number) {
+    for (let index = 0; index < DEFAULT_LOGIN_POLICIES.account.maxFailures; index += 1) {
+      limiter.recordFailure(`198.51.100.${index}`, username, now);
+    }
+  }
+
+  test("an attacker locks the account, but its owner's known-good address still gets in", () => {
+    const limiter = new LoginLimiter();
+    limiter.recordSuccess("203.0.113.5", "Ada", T0);
+    lockAccountFromElsewhere(limiter, "Ada", T0 + MINUTE);
+
+    const stranger = limiter.check("192.0.2.200", "Ada", T0 + MINUTE);
+    expect(stranger.limited && stranger.scope).toBe("account");
+    expect(limiter.check("203.0.113.5", "ADA", T0 + MINUTE).limited).toBe(false);
+  });
+
+  test("a trusted pair still has its own ip_user limit", () => {
+    const limiter = new LoginLimiter();
+    limiter.recordSuccess("203.0.113.5", "Ada", T0);
+    for (let index = 0; index < DEFAULT_LOGIN_POLICIES.ip_user.maxFailures; index += 1) {
+      limiter.recordFailure("203.0.113.5", "Ada", T0);
+    }
+    const check = limiter.check("203.0.113.5", "Ada", T0);
+    expect(check.limited && check.scope).toBe("ip_user");
+  });
+
+  test("a trusted pair's typos do not count against the account", () => {
+    const limiter = new LoginLimiter();
+    limiter.recordSuccess("203.0.113.5", "Ada", T0);
+    for (let index = 0; index < 40; index += 1) {
+      // Spread over windows so the pair itself never locks.
+      limiter.recordFailure("203.0.113.5", "Ada", T0 + index * 16 * MINUTE);
+    }
+    expect(limiter.check("192.0.2.200", "Ada", T0 + 40 * 16 * MINUTE).limited).toBe(false);
+  });
+
+  test("trust expires after 30 days", () => {
+    const limiter = new LoginLimiter();
+    limiter.recordSuccess("203.0.113.5", "Ada", T0);
+    const later = T0 + 31 * 24 * 60 * MINUTE;
+    lockAccountFromElsewhere(limiter, "Ada", later);
+    expect(limiter.check("203.0.113.5", "Ada", later).limited).toBe(true);
+  });
+
+  test("the ip_user scope alone ignores an account lock", () => {
+    const limiter = new LoginLimiter();
+    lockAccountFromElsewhere(limiter, "Ada", T0);
+    expect(limiter.check("203.0.113.5", "Ada", T0).limited).toBe(true);
+    expect(limiter.check("203.0.113.5", "Ada", T0, ["ip_user"]).limited).toBe(false);
+    // and failures recorded under ip_user alone leave the account untouched
+    const fresh = new LoginLimiter();
+    for (let index = 0; index < 40; index += 1) {
+      fresh.recordFailure(`198.51.100.${index}`, "Bob", T0, ["ip_user"]);
+    }
+    expect(fresh.check("192.0.2.1", "Bob", T0).limited).toBe(false);
+  });
+
+  test("the trusted set is capped", () => {
+    const limiter = new LoginLimiter({ maxEntries: 5 });
+    for (let index = 0; index < 20; index += 1) {
+      limiter.recordSuccess(`198.51.100.${index}`, "Ada", T0);
+    }
+    expect(limiter.trustedSize).toBe(5);
+    expect(limiter.isTrusted("198.51.100.19", "Ada", T0)).toBe(true);
+    expect(limiter.isTrusted("198.51.100.0", "Ada", T0)).toBe(false);
+  });
+});
+
+describe("login limiter: IPv6 grouping", () => {
+  test("ipLimitKey groups IPv6 by /64 and leaves IPv4 alone", () => {
+    expect(ipLimitKey("203.0.113.5")).toBe("203.0.113.5");
+    expect(ipLimitKey("2001:db8:1:2:aaaa:bbbb:cccc:dddd")).toBe("2001:0db8:0001:0002::/64");
+    expect(ipLimitKey("2001:db8:1:2::1")).toBe("2001:0db8:0001:0002::/64");
+    expect(ipLimitKey("[2001:DB8:1:2::99]")).toBe("2001:0db8:0001:0002::/64");
+    expect(ipLimitKey("fe80::1%eth0")).toBe("fe80:0000:0000:0000::/64");
+    expect(ipLimitKey("::1")).toBe("0000:0000:0000:0000::/64");
+    expect(ipLimitKey("::ffff:198.51.100.7")).toBe("198.51.100.7");
+    expect(ipLimitKey("unknown")).toBe("unknown");
+    expect(ipLimitKey("1:2:3")).toBe("1:2:3");
+  });
+
+  test("rotating addresses inside one /64 shares the ip limit", () => {
+    const limiter = new LoginLimiter();
+    for (let index = 0; index < DEFAULT_LOGIN_POLICIES.ip.maxFailures; index += 1) {
+      limiter.recordFailure(`2001:db8:1:2::${index.toString(16)}`, randomName(index), T0);
+    }
+    const check = limiter.check("2001:db8:1:2:ffff::1", randomName(999), T0);
+    expect(check.limited && check.scope).toBe("ip");
+    expect(limiter.check("2001:db8:1:3::1", randomName(1000), T0).limited).toBe(false);
   });
 });
 

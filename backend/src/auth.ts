@@ -28,8 +28,30 @@ export function passwordTooLong(password: string): string | null {
     : null;
 }
 
+/**
+ * Longest password accepted when checking an existing one (login, current
+ * password). Passwords set before the 72-byte limit may be longer: bcryptjs
+ * silently used only their first 72 bytes.
+ */
+export const MAX_VERIFY_PASSWORD_LENGTH = 1024;
+
+/**
+ * What bcrypt actually reads: the UTF-8 bytes, cut at 72. Bun prehashes longer
+ * input with SHA-512 instead, which would never match a bcryptjs hash of a long
+ * password, so the cut is made here, the same way bcryptjs made it.
+ */
+export function bcryptInput(password: string): string | Uint8Array {
+  const bytes = Buffer.from(password, "utf8");
+  return bytes.length > MAX_PASSWORD_BYTES ? new Uint8Array(bytes.subarray(0, MAX_PASSWORD_BYTES)) : password;
+}
+
+/** True when a stored hash should be replaced by a fresh $2b$ cost-12 hash. */
+export function needsRehash(hash: string): boolean {
+  return !hash.startsWith(`$2b$${BCRYPT_COST}$`);
+}
+
 export async function hashPassword(password: string): Promise<string> {
-  return Bun.password.hash(password, { algorithm: "bcrypt", cost: BCRYPT_COST });
+  return Bun.password.hash(bcryptInput(password), { algorithm: "bcrypt", cost: BCRYPT_COST });
 }
 
 export async function verifyPassword(password: string, hash: string): Promise<boolean> {
@@ -37,7 +59,7 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
     return false;
   }
   try {
-    return await Bun.password.verify(password, normalizeBcryptPrefix(hash));
+    return await Bun.password.verify(bcryptInput(password), normalizeBcryptPrefix(hash));
   } catch {
     // Unknown or malformed hash format: never a match.
     return false;

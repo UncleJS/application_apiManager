@@ -6,13 +6,16 @@ import {
   MAX_PASSWORD_BYTES,
   MIN_PASSWORD_LENGTH,
   passwordTooLong,
+  MAX_VERIFY_PASSWORD_LENGTH,
+  needsRehash,
   verifyAgainstDummy,
   verifyPassword
 } from "../auth";
 import { buildError } from "../utils/errors";
 import { parseCookies } from "../utils/cookies";
 import { config } from "../config";
-import { loginClientIp, loginLimiter, normalizeLoginUsername } from "../utils/loginLimit";
+import { loginClientIp, loginLimiter, normalizeLoginUsername, type LimitScope } from "../utils/loginLimit";
+import { nowUtc } from "../utils/datetime";
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -39,6 +42,10 @@ type LoginRow = {
 
 // Usernames are VARCHAR(120); 128 leaves room without inviting huge inputs.
 export const USERNAME_MAX_LENGTH = 128;
+
+// The caller already holds a session, so only its own address+account pair is
+// limited: an account lock set by someone else must not block the change.
+const PASSWORD_CHANGE_SCOPES: readonly LimitScope[] = ["ip_user"];
 
 type HeaderValue = string | string[] | undefined;
 
@@ -83,7 +90,15 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       // the same account share one bucket.
       let limitName = body.username;
 
-      const recordFailure = async (userId: number | null, organizationId: number | null, reason: string) => {
+      // The typed username is stored only when it names a real account: an
+      // unknown one is often a password typed into the wrong field.
+      const recordFailure = async (
+        account: { id: number; organization_id: number; username: string } | null,
+        reason: string
+      ) => {
+        const userId = account?.id ?? null;
+        const organizationId = account?.organization_id ?? null;
+        const who = account ? { username: account.username } : { unknownUser: true };
         const locked = loginLimiter.recordFailure(clientIp, limitName);
         await logSecurityEvent({
           organizationId,
@@ -91,9 +106,10 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
           actionCode: "LOGIN_FAILURE",
           entityName: "auth",
           entityId: userId,
-          metadata: { username: body.username.slice(0, USERNAME_MAX_LENGTH), clientIp, reason }
+          metadata: { ...who, clientIp, reason }
         });
-        // One audit row per new lockout, not one per refused attempt.
+        // One audit row per new lockout. While locked, attempts are refused
+        // with 429 above and write nothing.
         if (locked.length > 0) {
           await logSecurityEvent({
             organizationId,
@@ -101,19 +117,12 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
             actionCode: "LOGIN_RATE_LIMITED",
             entityName: "auth",
             entityId: userId,
-            metadata: { username: body.username.slice(0, USERNAME_MAX_LENGTH), clientIp, scopes: locked }
+            metadata: { ...who, clientIp, scopes: locked }
           });
         }
         set.status = 401;
         return invalidCredentials();
       };
-
-      // bcrypt only reads the first 72 bytes; refuse longer input instead of
-      // letting two different passwords match.
-      if (passwordTooLong(body.password)) {
-        await verifyAgainstDummy("x");
-        return recordFailure(null, null, "password_too_long");
-      }
 
       const rows = await db.execute(
         sql`SELECT u.id, u.username, u.password_hash, u.organization_id, r.name as role, s.name as status, os.name as organization_status FROM users u JOIN roles r ON u.role_id = r.id JOIN user_statuses s ON u.status_id = s.id JOIN organizations o ON u.organization_id = o.id JOIN organization_statuses os ON o.status_id = os.id WHERE u.username = ${body.username}`
@@ -122,7 +131,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
 
       if (!data || data.length === 0) {
         await verifyAgainstDummy(body.password);
-        return recordFailure(null, null, "unknown_user");
+        return recordFailure(null, "unknown_user");
       }
 
       const user = data[0];
@@ -137,13 +146,24 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       }
       const valid = await verifyPassword(body.password, user.password_hash);
       if (!valid) {
-        return recordFailure(user.id, user.organization_id, "bad_password");
+        return recordFailure(user, "bad_password");
       }
       if (user.status !== "active") {
-        return recordFailure(user.id, user.organization_id, "user_archived");
+        return recordFailure(user, "user_archived");
       }
       if (user.organization_status !== "active") {
-        return recordFailure(user.id, user.organization_id, "org_archived");
+        return recordFailure(user, "org_archived");
+      }
+
+      // Move old bcryptjs ($2a$, lower cost) hashes to $2b$ cost 12. The new
+      // hash covers the same 72 bytes the old one did.
+      if (needsRehash(user.password_hash)) {
+        try {
+          const upgraded = await hashPassword(body.password);
+          await db.execute(sql`UPDATE users SET password_hash = ${upgraded} WHERE id = ${user.id}`);
+        } catch (error) {
+          console.warn("password rehash failed:", error instanceof Error ? error.message : error);
+        }
       }
 
       loginLimiter.recordSuccess(clientIp, limitName);
@@ -173,8 +193,9 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
     {
       body: t.Object({
         username: t.String({ minLength: 1, maxLength: USERNAME_MAX_LENGTH }),
-        // Characters, not bytes: the 72-byte bcrypt limit is checked above.
-        password: t.String({ minLength: 1, maxLength: MAX_PASSWORD_BYTES })
+        // Longer than the 72-byte limit for new passwords: accounts created
+        // before it may have longer ones, of which bcrypt reads 72 bytes.
+        password: t.String({ minLength: 1, maxLength: MAX_VERIFY_PASSWORD_LENGTH })
       }),
       response: { 200: OkResponse, 401: ErrorResponse, 429: ErrorResponse }
     }
@@ -206,7 +227,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       const username = authUser.username ?? String(authUser.id);
 
       // A stolen session must not be able to guess the current password freely.
-      const limit = loginLimiter.check(clientIp, username);
+      const limit = loginLimiter.check(clientIp, username, Date.now(), PASSWORD_CHANGE_SCOPES);
       if (limit.limited) {
         set.status = 429;
         set.headers["retry-after"] = String(limit.retryAfterSeconds);
@@ -227,18 +248,18 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       const data = rows[0] as unknown as { password_hash: string }[];
       const currentHash = data?.[0]?.password_hash;
       const valid =
-        !passwordTooLong(body.currentPassword) && currentHash
+        currentHash
           ? await verifyPassword(body.currentPassword, currentHash)
           : false;
       if (!valid) {
-        loginLimiter.recordFailure(clientIp, username);
+        loginLimiter.recordFailure(clientIp, username, Date.now(), PASSWORD_CHANGE_SCOPES);
         set.status = 401;
         return buildError("INVALID_CREDENTIALS", "Current password is incorrect");
       }
 
       const newHash = await hashPassword(body.newPassword);
       await db.execute(
-        sql`UPDATE users SET password_hash = ${newHash}, must_change_password = 0 WHERE id = ${authUser.id}`
+        sql`UPDATE users SET password_hash = ${newHash}, must_change_password = 0, updated_at_utc = ${nowUtc()} WHERE id = ${authUser.id}`
       );
       // Every other session is signed out; the caller's own stays valid.
       if (authUser.sessionId) {
@@ -261,7 +282,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
     },
     {
       body: t.Object({
-        currentPassword: t.String({ minLength: 1, maxLength: MAX_PASSWORD_BYTES }),
+        currentPassword: t.String({ minLength: 1, maxLength: MAX_VERIFY_PASSWORD_LENGTH }),
         newPassword: t.String({ minLength: MIN_PASSWORD_LENGTH, maxLength: MAX_PASSWORD_BYTES })
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 429: ErrorResponse }
