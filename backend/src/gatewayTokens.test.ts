@@ -12,6 +12,8 @@ import {
   isGatewayTokenFormat,
   ownerCanReach,
   resolveTokenExpiry,
+  resolveTokenTtl,
+  EXPIRY_CLAMP_MINUTES,
   shouldTouchToken,
   tokenState,
   type GatewayTokenRecord
@@ -94,6 +96,32 @@ describe("resolveTokenExpiry", () => {
     expect(resolveTokenExpiry(NOW.plus({ days: 90 }).toISO() ?? "", 90, NOW).ok).toBe(true);
     expect(resolveTokenExpiry("2026-11-10T14:05:09", 90, NOW).ok).toBe(false);
     expect(resolveTokenExpiry("tomorrow", 90, NOW).ok).toBe(false);
+  });
+
+  test("clamps an expiry a few minutes past the maximum (fast client clock)", () => {
+    const max = NOW.plus({ days: 90 });
+    const slightlyOver = resolveTokenExpiry(max.plus({ minutes: 4 }).toISO() ?? "", 90, NOW);
+    expect(slightlyOver).toEqual({ ok: true, expires: max });
+    const atSlack = resolveTokenExpiry(max.plus({ minutes: EXPIRY_CLAMP_MINUTES }).toISO() ?? "", 90, NOW);
+    expect(atSlack.ok).toBe(true);
+    expect(resolveTokenExpiry(max.plus({ minutes: EXPIRY_CLAMP_MINUTES, seconds: 1 }).toISO() ?? "", 90, NOW).ok).toBe(false);
+  });
+});
+
+describe("resolveTokenTtl", () => {
+  test("adds whole days to the server clock", () => {
+    const result = resolveTokenTtl(30, 90, NOW);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.expires.toISO()).toBe(NOW.plus({ days: 30 }).toISO());
+    }
+    expect(resolveTokenTtl(90, 90, NOW).ok).toBe(true);
+  });
+
+  test("refuses zero, fractions and anything over the maximum", () => {
+    expect(resolveTokenTtl(0, 90, NOW).ok).toBe(false);
+    expect(resolveTokenTtl(1.5, 90, NOW).ok).toBe(false);
+    expect(resolveTokenTtl(91, 90, NOW).ok).toBe(false);
   });
 });
 

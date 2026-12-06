@@ -22,6 +22,7 @@ import {
   MAX_TOKEN_SCOPES,
   ownerCanReach,
   resolveTokenExpiry,
+  resolveTokenTtl,
   tokenState
 } from "../gatewayTokens";
 import { logSecurityEvent } from "../logging";
@@ -62,7 +63,7 @@ type CandidateApiRow = {
   assigned: number | string;
 };
 
-type CreateTokenBody = { name: string; apiIds: number[]; expiresAt: string };
+type CreateTokenBody = { name: string; apiIds: number[]; ttlDays?: number; expiresAt?: string };
 type TokenParams = { id: string };
 type TokensQuery = { userId?: string; orgId?: string; limit?: string };
 
@@ -115,6 +116,27 @@ async function reachableApis(user: AuthUser) {
     }));
 }
 
+type OwnerLockRow = { organization_id: number | string; status: string; organization_status: string | null };
+
+/** Why a token could not be created inside the locked transaction. */
+export class TokenCreateRefused extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+/**
+ * Creates the token and its scopes in one transaction that first locks the
+ * owner's users row (FOR UPDATE). Archiving the user or moving them to another
+ * org updates that row, and concurrent creates by the same user take the same
+ * lock, so:
+ * - the active-token count and the insert cannot interleave with another
+ *   create (the 50-token limit holds under concurrency);
+ * - the owner is re-checked as active, in an active org and still in the
+ *   caller's org; an archive that commits first is seen here, one that comes
+ *   later waits for this commit and its token revocation then includes ours.
+ * The org row is read with a shared lock for the same reason (org archive).
+ */
 async function insertToken(
   user: AuthUser,
   name: string,
@@ -125,6 +147,32 @@ async function insertToken(
   const conn: PoolConnection = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const [ownerRows] = await conn.execute(
+      "SELECT u.organization_id, us.name AS status FROM users u JOIN user_statuses us ON u.status_id = us.id WHERE u.id = ? FOR UPDATE",
+      [user.id]
+    );
+    const owner = (ownerRows as OwnerLockRow[])[0];
+    if (!owner || owner.status !== "active") {
+      throw new TokenCreateRefused(403, "USER_ARCHIVED", "User is archived");
+    }
+    if (Number(owner.organization_id) !== Number(user.organizationId)) {
+      // The session is revoked when the user moves org; treat it as gone.
+      throw new TokenCreateRefused(401, "INVALID_TOKEN", "Invalid token");
+    }
+    const [orgRows] = await conn.execute(
+      "SELECT os.name AS organization_status FROM organizations o JOIN organization_statuses os ON o.status_id = os.id WHERE o.id = ? LOCK IN SHARE MODE",
+      [user.organizationId]
+    );
+    if ((orgRows as OwnerLockRow[])[0]?.organization_status !== "active") {
+      throw new TokenCreateRefused(403, "ORG_ARCHIVED", "Organization is archived");
+    }
+    const [countRows] = await conn.execute(
+      "SELECT COUNT(*) AS n FROM gateway_tokens WHERE user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ?",
+      [user.id, nowUtc()]
+    );
+    if (Number((countRows as { n: number | string }[])[0]?.n ?? 0) >= MAX_ACTIVE_TOKENS_PER_USER) {
+      throw new TokenCreateRefused(409, "TOKEN_LIMIT", `At most ${MAX_ACTIVE_TOKENS_PER_USER} active tokens per user. Revoke one first.`);
+    }
     const [result] = await conn.execute(
       "INSERT INTO gateway_tokens (user_id, organization_id, name, token_prefix, token_hash, created_UTC, expires_UTC) VALUES (?, ?, ?, ?, ?, ?, ?)",
       [user.id, user.organizationId, name, generated.prefix, generated.hash, nowUtc(), expiresUtc]
@@ -167,7 +215,15 @@ export const tokensPlugin = new Elysia({ prefix: "/tokens" })
       if (!authUser) { set.status = 401; return _authError; }
       const name = body.name.trim();
       if (!name) { set.status = 400; return buildError("INVALID_REQUEST", "Name is required"); }
-      const expiry = resolveTokenExpiry(body.expiresAt, config.gatewayTokenMaxTtlDays);
+      // ttlDays (what the UI sends) is turned into an instant on the server
+      // clock. expiresAt is kept for API clients; one of the two is required.
+      if ((body.ttlDays === undefined) === (body.expiresAt === undefined)) {
+        set.status = 400;
+        return buildError("INVALID_REQUEST", "Send either ttlDays or expiresAt");
+      }
+      const expiry = body.ttlDays !== undefined
+        ? resolveTokenTtl(body.ttlDays, config.gatewayTokenMaxTtlDays)
+        : resolveTokenExpiry(body.expiresAt ?? "", config.gatewayTokenMaxTtlDays);
       if (!expiry.ok) { set.status = 400; return buildError("INVALID_REQUEST", expiry.message); }
 
       const reachable = new Set((await reachableApis(authUser)).map((api) => api.id));
@@ -178,17 +234,17 @@ export const tokensPlugin = new Elysia({ prefix: "/tokens" })
       }
       if (granted.length === 0) { set.status = 400; return buildError("INVALID_REQUEST", "Choose at least one API"); }
 
-      const active = await dbQuery<{ n: number | string }[]>(
-        "SELECT COUNT(*) AS n FROM gateway_tokens WHERE user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ?",
-        [authUser.id, nowUtc()]
-      );
-      if (Number(active[0]?.n ?? 0) >= MAX_ACTIVE_TOKENS_PER_USER) {
-        set.status = 409;
-        return buildError("TOKEN_LIMIT", `At most ${MAX_ACTIVE_TOKENS_PER_USER} active tokens per user. Revoke one first.`);
-      }
-
       const expiresUtc = toUtcSql(expiry.expires);
-      const created = await insertToken(authUser, name, granted, expiresUtc);
+      let created: Awaited<ReturnType<typeof insertToken>>;
+      try {
+        created = await insertToken(authUser, name, granted, expiresUtc);
+      } catch (error) {
+        if (error instanceof TokenCreateRefused) {
+          set.status = error.status;
+          return buildError(error.code, error.message);
+        }
+        throw error;
+      }
       await logSecurityEvent({
         organizationId: authUser.organizationId,
         userId: authUser.id,
@@ -204,7 +260,8 @@ export const tokensPlugin = new Elysia({ prefix: "/tokens" })
       body: t.Object({
         name: t.String({ minLength: 1, maxLength: TOKEN_NAME_MAX }),
         apiIds: t.Array(t.Integer({ minimum: 1 }), { minItems: 1, maxItems: MAX_TOKEN_SCOPES }),
-        expiresAt: t.String({ minLength: 1, maxLength: 40 })
+        ttlDays: t.Optional(t.Integer({ minimum: 1, maximum: 3650 })),
+        expiresAt: t.Optional(t.String({ minLength: 1, maxLength: 40 }))
       }),
       response: { 201: TokenCreated, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
     }
@@ -262,8 +319,11 @@ export const tokensPlugin = new Elysia({ prefix: "/tokens" })
     const conditions: string[] = ["1=1"];
     const params: QueryValue[] = [];
     if (authUser.role !== "global_admin") {
-      // Same scope as the sessions list: plain users of the org, and oneself.
-      conditions.push("u.organization_id = ?", "(r.name = 'user' OR t.user_id = ?)");
+      // Tokens issued in the admin's org (t.organization_id, not the owner's
+      // current org: a user who moved keeps their old org's token and API
+      // names out of the new org admin's view), owned by plain users or by
+      // the admin.
+      conditions.push("t.organization_id = ?", "(r.name = 'user' OR t.user_id = ?)");
       params.push(authUser.organizationId, authUser.id);
     } else if (orgId) {
       conditions.push("t.organization_id = ?");

@@ -14,7 +14,7 @@ import { DateTime } from "luxon";
 import type { AuthUser } from "../middleware/authenticate";
 import { gatewayTokenHashMatches } from "../gatewayTokens";
 
-type UserRow = { id: number; username: string; organization_id: number; role: string };
+type UserRow = { id: number; username: string; organization_id: number; role: string; status?: string };
 type ApiRow = { id: number; name: string; base_path: string; organization_id: number; is_public: number; is_enabled: number };
 type TokenRow = {
   id: number;
@@ -39,7 +39,8 @@ const U = {
   acmeUser: { id: 3, username: "acme-user", organization_id: ACME, role: "user" },
   acmeUser2: { id: 4, username: "acme-user2", organization_id: ACME, role: "user" },
   globexUser: { id: 5, username: "globex-user", organization_id: GLOBEX, role: "user" },
-  acmeAdmin2: { id: 6, username: "acme-admin2", organization_id: ACME, role: "org_admin" }
+  acmeAdmin2: { id: 6, username: "acme-admin2", organization_id: ACME, role: "org_admin" },
+  globexAdmin: { id: 7, username: "globex-admin", organization_id: GLOBEX, role: "org_admin" }
 } satisfies Record<string, UserRow>;
 
 const sqlNow = () => DateTime.utc().toFormat("yyyy-MM-dd HH:mm:ss");
@@ -53,6 +54,8 @@ type State = {
   audits: { params: unknown[] }[];
   tx: string[];
   failScopeInsert: boolean;
+  archivedOrgs: number[];
+  txSql: string[];
 };
 let state: State;
 
@@ -71,7 +74,9 @@ function resetState() {
     scopes: [],
     audits: [],
     tx: [],
-    failScopeInsert: false
+    failScopeInsert: false,
+    archivedOrgs: [],
+    txSql: []
   };
 }
 resetState();
@@ -132,6 +137,14 @@ function run(s: string, params: unknown[]): unknown {
         assigned: state.perms.some((p) => p.user_id === userId && p.api_id === a.id) ? 1 : 0
       }));
   }
+  if (s === "SELECT u.organization_id, us.name AS status FROM users u JOIN user_statuses us ON u.status_id = us.id WHERE u.id = ? FOR UPDATE") {
+    const u = userById(params[0]);
+    return u ? [{ organization_id: u.organization_id, status: u.status ?? "active" }] : [];
+  }
+  if (s === "SELECT os.name AS organization_status FROM organizations o JOIN organization_statuses os ON o.status_id = os.id WHERE o.id = ? LOCK IN SHARE MODE") {
+    const id = Number(params[0]);
+    return ORG_NAMES[id] ? [{ organization_status: state.archivedOrgs.includes(id) ? "archived" : "active" }] : [];
+  }
   if (s === "SELECT COUNT(*) AS n FROM gateway_tokens WHERE user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ?") {
     return [{ n: state.tokens.filter((t) => t.user_id === Number(params[0]) && !t.revoked_UTC && t.expires_UTC > String(params[1])).length }];
   }
@@ -179,7 +192,10 @@ const fakePool = {
     // Writes inside a transaction are kept aside until commit.
     let snapshot: { tokens: TokenRow[]; scopes: State["scopes"] } | null = null;
     return {
-      execute,
+      execute: async (sqlText: string, params: unknown[] = []) => {
+        state.txSql.push(sqlText);
+        return execute(sqlText, params);
+      },
       beginTransaction: async () => {
         state.tx.push("begin");
         snapshot = { tokens: state.tokens.map((t) => ({ ...t })), scopes: [...state.scopes] };
@@ -349,7 +365,71 @@ describe("create", () => {
         token_hash: "0".repeat(64), created_UTC: sqlNow(), expires_UTC: "2099-01-01 00:00:00", last_used_UTC: null, revoked_UTC: null, revoked_by_user_id: null
       });
     }
-    expect((await create([1])).status).toBe(409);
+    const res = await create([1]);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("TOKEN_LIMIT");
+    expect(state.tx).toEqual(["begin", "rollback", "release"]);
+  });
+
+  test("the limit is counted inside the transaction, after locking the owner row", async () => {
+    as(U.acmeUser);
+    expect((await create([1])).status).toBe(201);
+    const lock = state.txSql.findIndex((s) => s.includes("FROM users u") && s.endsWith("FOR UPDATE"));
+    const count = state.txSql.findIndex((s) => s.startsWith("SELECT COUNT(*) AS n FROM gateway_tokens"));
+    const insert = state.txSql.findIndex((s) => s.startsWith("INSERT INTO gateway_tokens"));
+    expect(lock).toBe(0);
+    expect(count).toBeGreaterThan(lock);
+    expect(insert).toBeGreaterThan(count);
+  });
+
+  test("an owner archived, moved or in an archived org while creating gets no token", async () => {
+    as(U.acmeUser);
+    // The caller was authenticated before; the change commits before the lock.
+    userById(U.acmeUser.id)!.status = "archived";
+    let res = await create([1]);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("USER_ARCHIVED");
+
+    userById(U.acmeUser.id)!.status = "active";
+    userById(U.acmeUser.id)!.organization_id = GLOBEX;
+    res = await create([1]);
+    expect(res.status).toBe(401);
+    userById(U.acmeUser.id)!.organization_id = ACME;
+
+    state.archivedOrgs.push(ACME);
+    res = await create([1]);
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("ORG_ARCHIVED");
+
+    expect(state.tokens).toEqual([]);
+    expect(state.audits).toEqual([]);
+    expect(state.tx.filter((x) => x === "commit")).toEqual([]);
+  });
+
+  test("ttlDays is turned into an expiry on the server clock", async () => {
+    as(U.acmeUser);
+    const before = DateTime.utc();
+    const res = await call("POST", "/tokens", { name: "ci", apiIds: [1], ttlDays: 30 });
+    expect(res.status).toBe(201);
+    const expires = DateTime.fromISO(res.body.expires_at_utc, { zone: "utc" });
+    const days = expires.diff(before, "days").days;
+    expect(days).toBeGreaterThan(29.99);
+    expect(days).toBeLessThan(30.01);
+    // Above the configured maximum (90), zero, or both / neither field.
+    expect((await call("POST", "/tokens", { name: "ci", apiIds: [1], ttlDays: 91 })).status).toBe(400);
+    expect((await call("POST", "/tokens", { name: "ci", apiIds: [1], ttlDays: 0 })).status).toBe(422);
+    expect((await call("POST", "/tokens", { name: "ci", apiIds: [1], ttlDays: 7, expiresAt: inDays(7) })).status).toBe(400);
+    expect((await call("POST", "/tokens", { name: "ci", apiIds: [1] })).status).toBe(400);
+  });
+
+  test("an expiresAt a few minutes past the maximum (fast client clock) is clamped, not refused", async () => {
+    as(U.acmeUser);
+    const fast = DateTime.utc().plus({ days: 90, minutes: 3 }).toISO() ?? "";
+    const res = await create([1], { expiresAt: fast });
+    expect(res.status).toBe(201);
+    const expires = DateTime.fromISO(res.body.expires_at_utc, { zone: "utc" });
+    expect(expires <= DateTime.utc().plus({ days: 90 })).toBe(true);
+    expect((await create([1], { expiresAt: DateTime.utc().plus({ days: 90, minutes: 30 }).toISO() ?? "" })).status).toBe(400);
   });
 
   test("needs a signed-in caller", async () => {
@@ -403,6 +483,22 @@ describe("revoke and lists by role", () => {
     expect((await call("POST", `/tokens/${userToken}/revoke`)).status).toBe(200);
     expect((await call("POST", `/tokens/${ownToken}/revoke`)).status).toBe(200);
     expect(state.tokens.filter((t) => t.revoked_UTC).map((t) => t.id).sort()).toEqual([userToken, ownToken].sort());
+  });
+
+  test("an org admin's list follows the token's org, not the owner's current org", async () => {
+    const acmeToken = await tokenOf(U.acmeUser, [1]);
+    // The owner moves to Globex (the move also revokes the token; the row stays).
+    userById(U.acmeUser.id)!.organization_id = GLOBEX;
+    state.tokens.find((t) => t.id === acmeToken)!.revoked_UTC = sqlNow();
+
+    as(U.globexAdmin);
+    const globexList = await call("GET", "/tokens");
+    expect(globexList.status).toBe(200);
+    expect(globexList.body.items).toEqual([]);
+    expect(globexList.text).not.toContain("orders");
+
+    as(U.acmeAdmin);
+    expect((await call("GET", "/tokens")).body.items.map((t: { id: number }) => t.id)).toEqual([acmeToken]);
   });
 
   test("a global admin lists and revokes any token, and can filter", async () => {

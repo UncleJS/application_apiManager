@@ -92,11 +92,35 @@ export function resolveTokenExpiry(
   if (expires <= now) {
     return { ok: false, message: "expiresAt must be in the future" };
   }
-  // A minute of slack so "now + max" computed by a client a moment ago passes.
-  if (expires > now.plus({ days: maxTtlDays, minutes: 1 })) {
-    return { ok: false, message: `expiresAt must be at most ${maxTtlDays} days from now` };
+  // A client clock a little fast (or "now + max" computed a moment ago) lands
+  // just past the maximum: clamp anything within the slack to the maximum
+  // instead of refusing it. Further out is a real error.
+  const max = now.plus({ days: maxTtlDays }).startOf("second");
+  if (expires > max) {
+    if (expires > max.plus({ minutes: EXPIRY_CLAMP_MINUTES })) {
+      return { ok: false, message: `expiresAt must be at most ${maxTtlDays} days from now` };
+    }
+    return { ok: true, expires: max };
   }
   return { ok: true, expires };
+}
+
+/** Slack past the maximum lifetime that is clamped rather than refused. */
+export const EXPIRY_CLAMP_MINUTES = 10;
+
+/**
+ * Expiry from a lifetime in whole days, computed on the server clock (what the
+ * UI sends, so a wrong browser clock cannot matter). 1 to `maxTtlDays`.
+ */
+export function resolveTokenTtl(
+  ttlDays: number,
+  maxTtlDays: number,
+  now: DateTime = DateTime.utc()
+): { ok: true; expires: DateTime } | { ok: false; message: string } {
+  if (!Number.isInteger(ttlDays) || ttlDays < 1 || ttlDays > maxTtlDays) {
+    return { ok: false, message: `ttlDays must be a whole number from 1 to ${maxTtlDays}` };
+  }
+  return { ok: true, expires: now.plus({ days: ttlDays }).startOf("second") };
 }
 
 // ── request-time checks ───────────────────────────────────────────────────────
@@ -259,18 +283,26 @@ export async function touchGatewayToken(tokenId: number): Promise<void> {
   );
 }
 
-/** Revoke every open token of a user (archive, move to another org). */
-export async function revokeGatewayTokensForUser(userId: number, byUserId: number | null = null): Promise<void> {
-  await query(
-    "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL",
-    [nowUtc(), byUserId, userId]
-  );
+function affectedRows(result: unknown): number {
+  return Number((result as { affectedRows?: number | string } | null)?.affectedRows ?? 0);
 }
 
-/** Revoke every open token of every user in an organization (org archive). */
-export async function revokeGatewayTokensForOrg(organizationId: number, byUserId: number | null = null): Promise<void> {
-  await query(
+/**
+ * Revoke every open token of a user (archive, move to another org, admin
+ * password reset, or on request with a self-service password change).
+ * Returns how many were revoked.
+ */
+export async function revokeGatewayTokensForUser(userId: number, byUserId: number | null = null): Promise<number> {
+  return affectedRows(await query(
+    "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL",
+    [nowUtc(), byUserId, userId]
+  ));
+}
+
+/** Revoke every open token of every user in an organization (org archive). Returns how many. */
+export async function revokeGatewayTokensForOrg(organizationId: number, byUserId: number | null = null): Promise<number> {
+  return affectedRows(await query(
     "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE organization_id = ? AND revoked_UTC IS NULL",
     [nowUtc(), byUserId, organizationId]
-  );
+  ));
 }
