@@ -151,6 +151,8 @@ SECRETS=("$SECRET_DB_ROOT" "$SECRET_DB_APP" "$SECRET_DB_MIGRATE" "$SECRET_BOOTST
 # Non-secret settings for the units' EnvironmentFile=: .env minus every
 # password key (see env_write_runtime). Derived; rewritten by install.sh.
 RUNTIME_ENV_FILE="$ROOT_DIR/.env.runtime"
+# Default IANA zone for access windows (ACCESS_WINDOW_TZ); same as the backend's.
+DEFAULT_ACCESS_WINDOW_TZ="Africa/Johannesburg"
 # Every container this install's units and scripts name (incl. the pod infra).
 all_containers() {
   printf '%s\n' "$CTR_EDGE" "$CTR_FRONTEND" "$CTR_BACKEND" "$CTR_PHPMYADMIN" "$CTR_MARIADB" "$CTR_DEV" \
@@ -313,6 +315,12 @@ env_normalize_base() {
   origin="$(env_get CORS_ORIGIN)"
   if [ -z "$origin" ] || [[ "$origin" =~ ^https?://(admin\.)?localhost:[0-9]+/?$ ]]; then
     env_set CORS_ORIGIN "https://$ADMIN_HOST:$WEB_PORT"
+  fi
+  # IANA zone access windows are evaluated in. An .env from before this key
+  # gets the default written out, so .env.runtime always carries it. The
+  # backend validates the name at startup and refuses to start on a bad one.
+  if [ -z "$(env_get ACCESS_WINDOW_TZ)" ]; then
+    env_set ACCESS_WINDOW_TZ "$DEFAULT_ACCESS_WINDOW_TZ"
   fi
 }
 

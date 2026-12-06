@@ -53,7 +53,9 @@ export const MeResponse = obj({
     username: t.Optional(Str),
     // True until the user sets a new password (POST /auth/password).
     mustChangePassword: t.Optional(t.Boolean())
-  })
+  }),
+  // IANA zone access windows are evaluated in (ACCESS_WINDOW_TZ).
+  accessWindowTimeZone: t.String({ description: "IANA time zone of access windows, e.g. Africa/Johannesburg" })
 });
 
 // ── orgs ──────────────────────────────────────────────────────────────────────

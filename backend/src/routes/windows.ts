@@ -121,7 +121,7 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     if (accessError) { set.status = accessError.status; return accessError.error; }
     const limit = resolveListLimit(query.limit);
     const rows = await db.execute(
-      sql`SELECT id, subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_at_utc FROM access_windows WHERE subject_type = ${subjectType} AND subject_id = ${subjectId} ORDER BY id ASC LIMIT ${limit}`
+      sql`SELECT id, subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC AS created_at_utc FROM access_windows WHERE subject_type = ${subjectType} AND subject_id = ${subjectId} ORDER BY id ASC LIMIT ${limit}`
     );
     return serializeUtcFields({ items: rows[0] });
   }, { response: { 200: WindowList, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })
@@ -144,7 +144,7 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       if (timeError) { set.status = 400; return buildError("INVALID_TIME", timeError); }
       const now = nowUtc();
       const [result] = await pool.execute<ResultSetHeader>(
-        "INSERT INTO access_windows (subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_at_utc) VALUES (?, ?, ?, ?, ?, 1, ?)",
+        "INSERT INTO access_windows (subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC) VALUES (?, ?, ?, ?, ?, 1, ?)",
         [body.subjectType, body.subjectId, body.dayOfWeek, body.startTime, body.endTime, now] as QueryValue[]
       );
       const createdId = Number(result.insertId);

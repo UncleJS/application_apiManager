@@ -1,7 +1,7 @@
 import { bootstrapPasswordProblem, config } from "./config";
 import { hashPassword } from "./auth";
 import { query, type QueryValue } from "./db/index";
-import { SAST_TZ, reportBasePathOverlaps } from "./access";
+import { reportBasePathOverlaps } from "./access";
 import { nowUtc } from "./utils/datetime";
 import { assertSeedPassword } from "./utils/seedGuard";
 import { logSecurityEvent } from "./logging";
@@ -31,7 +31,7 @@ export async function ensureGlobalOrg(): Promise<number> {
 
   const now = nowUtc();
   await query(
-    "INSERT INTO organizations (name, status_id, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?)",
+    "INSERT INTO organizations (name, status_id, created_UTC, updated_UTC) VALUES (?, ?, ?, ?)",
     [GLOBAL_ORG_NAME, statusId, now, now]
   );
   const rows = await query<{ id: number }[]>("SELECT id FROM organizations WHERE name = ?", [GLOBAL_ORG_NAME]);
@@ -116,7 +116,7 @@ export async function ensureBootstrapAdmin(
   const passwordHash = await deps.hashPassword(bootstrapPassword);
   const now = nowUtc();
   await deps.query(
-    "INSERT INTO users (username, password_hash, organization_id, role_id, status_id, must_change_password, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+    "INSERT INTO users (username, password_hash, organization_id, role_id, status_id, must_change_password, created_UTC, updated_UTC) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
     [BOOTSTRAP_USERNAME, passwordHash, globalOrgId, roleRows[0].id, statusRows[0].id, now, now]
   );
   const created = await deps.query<{ id: number }[]>("SELECT id FROM users WHERE username = ?", [BOOTSTRAP_USERNAME]);
@@ -153,7 +153,7 @@ export async function runBootstrap(): Promise<void> {
 
   if (seedRequested && seedAllowed && config.seedAccessLogs) {
     const { seedAccessLogs } = await import("./scripts/seed");
-    await seedAccessLogs(SAST_TZ);
+    await seedAccessLogs(config.accessWindowTimeZone);
   }
 
   // Report cross-org base-path overlaps left over from before ownership checks.

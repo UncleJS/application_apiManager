@@ -7,7 +7,9 @@ import type { ProtectedContext } from "../types/http";
 import type { AuthUser } from "../middleware/authenticate";
 import { ReportResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
-const REPORT_TZ = "Africa/Johannesburg";
+// Report ranges are UTC throughout: bounds are parsed into UTC, default weeks
+// (ISO, Monday first) and months are UTC calendar periods, and access_logs.created_UTC
+// is compared in UTC. The UI converts the viewer's local days to UTC instants.
 
 type ReportsQuery = {
   from?: string;
@@ -64,15 +66,31 @@ function getMonthRange(now: DateTime) {
   return { start, end };
 }
 
-function parseDate(value: string, boundary: "start" | "end"): DateTime | null {
-  const parsed = DateTime.fromISO(value, { zone: REPORT_TZ });
-  if (!parsed.isValid) {
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+// Full instant: date, time (seconds and fraction optional), and Z or ±hh:mm.
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/i;
+
+/**
+ * Parse a `from`/`to` report bound, always into UTC.
+ * - `yyyy-MM-dd`: a whole UTC day (start: 00:00:00Z, end: 23:59:59.999Z).
+ * - ISO 8601 instant with `Z` or an offset (`2026-12-05T22:00:00Z`): used as
+ *   is. The UI sends the viewer's local-day boundaries this way.
+ * A date-time without a zone is refused: it would be ambiguous.
+ */
+export function parseReportBound(value: string, boundary: "start" | "end"): DateTime | null {
+  const text = value.trim();
+  if (DATE_ONLY.test(text)) {
+    const day = DateTime.fromISO(text, { zone: "utc" });
+    if (!day.isValid) {
+      return null;
+    }
+    return boundary === "start" ? day.startOf("day") : day.endOf("day");
+  }
+  if (!INSTANT.test(text)) {
     return null;
   }
-  if (!value.includes("T")) {
-    return boundary === "start" ? parsed.startOf("day") : parsed.endOf("day");
-  }
-  return parsed;
+  const instant = DateTime.fromISO(text, { setZone: true });
+  return instant.isValid ? instant.toUTC() : null;
 }
 
 function resolveRange(queryParams: ReportsQuery, fallback: { start: DateTime; end: DateTime }) {
@@ -83,23 +101,23 @@ function resolveRange(queryParams: ReportsQuery, fallback: { start: DateTime; en
   let end = fallback.end;
 
   if (fromRaw) {
-    const parsed = parseDate(fromRaw, "start");
+    const parsed = parseReportBound(fromRaw, "start");
     if (!parsed) {
-      return { error: buildError("INVALID_REQUEST", "Invalid from date") };
+      return { error: buildError("INVALID_REQUEST", "Invalid from: use yyyy-MM-dd (a UTC day) or an ISO 8601 instant with Z or an offset") };
     }
     start = parsed;
   }
 
   if (toRaw) {
-    const parsed = parseDate(toRaw, "end");
+    const parsed = parseReportBound(toRaw, "end");
     if (!parsed) {
-      return { error: buildError("INVALID_REQUEST", "Invalid to date") };
+      return { error: buildError("INVALID_REQUEST", "Invalid to: use yyyy-MM-dd (a UTC day) or an ISO 8601 instant with Z or an offset") };
     }
     end = parsed;
   }
 
   if (fromRaw && !toRaw) {
-    end = DateTime.now().setZone(REPORT_TZ);
+    end = DateTime.utc();
   }
 
   if (toRaw && !fromRaw) {
@@ -203,7 +221,7 @@ const ORG_QUERY =
   `SUM(CASE WHEN l.deny_reason_id IS NOT NULL THEN l.response_header_bytes ELSE 0 END) as response_header_bytes_denied, ` +
   `SUM(l.request_bytes) as request_bytes_total, SUM(l.response_bytes) as response_bytes_total, SUM(l.response_header_bytes) as response_header_bytes_total ` +
   `FROM access_logs l JOIN organizations o ON l.organization_id = o.id ` +
-  `WHERE l.created_at_utc BETWEEN ? AND ? AND (? = 'global_admin' OR l.organization_id = ?) AND (? IS NULL OR l.user_id = ?) GROUP BY o.id, o.name`;
+  `WHERE l.created_UTC BETWEEN ? AND ? AND (? = 'global_admin' OR l.organization_id = ?) AND (? IS NULL OR l.user_id = ?) GROUP BY o.id, o.name`;
 
 const USER_QUERY =
   `SELECT u.id as user_id, u.username, ` +
@@ -218,13 +236,13 @@ const USER_QUERY =
   `SUM(CASE WHEN l.deny_reason_id IS NOT NULL THEN l.response_header_bytes ELSE 0 END) as response_header_bytes_denied, ` +
   `SUM(l.request_bytes) as request_bytes_total, SUM(l.response_bytes) as response_bytes_total, SUM(l.response_header_bytes) as response_header_bytes_total ` +
   `FROM access_logs l JOIN users u ON l.user_id = u.id ` +
-  `WHERE l.created_at_utc BETWEEN ? AND ? AND (? = 'global_admin' OR u.organization_id = ?) AND (? IS NULL OR l.user_id = ?) GROUP BY u.id, u.username`;
+  `WHERE l.created_UTC BETWEEN ? AND ? AND (? = 'global_admin' OR u.organization_id = ?) AND (? IS NULL OR l.user_id = ?) GROUP BY u.id, u.username`;
 
 export const reportsPlugin = new Elysia({ prefix: "/reports" })
   .get("/orgs/weekly", async (context) => {
     const { query: queryParams, authUser, _authError, set } = context as unknown as ProtectedContext<ReportsQuery>;
     if (!authUser) { set.status = 401; return _authError; }
-    const now = DateTime.now().setZone(REPORT_TZ);
+    const now = DateTime.utc();
     const range = resolveRange(queryParams, getWeekRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
@@ -234,7 +252,7 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
   .get("/orgs/monthly", async (context) => {
     const { query: queryParams, authUser, _authError, set } = context as unknown as ProtectedContext<ReportsQuery>;
     if (!authUser) { set.status = 401; return _authError; }
-    const now = DateTime.now().setZone(REPORT_TZ);
+    const now = DateTime.utc();
     const range = resolveRange(queryParams, getMonthRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
@@ -244,7 +262,7 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
   .get("/users/weekly", async (context) => {
     const { query: queryParams, authUser, _authError, set } = context as unknown as ProtectedContext<ReportsQuery>;
     if (!authUser) { set.status = 401; return _authError; }
-    const now = DateTime.now().setZone(REPORT_TZ);
+    const now = DateTime.utc();
     const range = resolveRange(queryParams, getWeekRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
@@ -254,7 +272,7 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
   .get("/users/monthly", async (context) => {
     const { query: queryParams, authUser, _authError, set } = context as unknown as ProtectedContext<ReportsQuery>;
     if (!authUser) { set.status = 401; return _authError; }
-    const now = DateTime.now().setZone(REPORT_TZ);
+    const now = DateTime.utc();
     const range = resolveRange(queryParams, getMonthRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;

@@ -42,7 +42,7 @@ export async function logAccess(params: AccessLogEntry): Promise<void> {
   const { method, path, clientIp } = fitAccessLogText(params);
 
   await db.execute(
-    sql`INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_at_utc) VALUES (${params.organizationId}, ${params.userId}, ${params.apiId}, ${method}, ${path}, ${params.status}, ${params.requestBytes}, ${params.responseBytes}, ${params.responseHeaderBytes}, ${params.durationMs}, ${clientIp}, ${reasonId}, ${params.createdAtUtc})`
+    sql`INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_UTC) VALUES (${params.organizationId}, ${params.userId}, ${params.apiId}, ${method}, ${path}, ${params.status}, ${params.requestBytes}, ${params.responseBytes}, ${params.responseHeaderBytes}, ${params.durationMs}, ${clientIp}, ${reasonId}, ${params.createdAtUtc})`
   );
 }
 
@@ -61,7 +61,7 @@ export async function logAudit(params: AuditEntry): Promise<void> {
   const entityId = await getAuditEntityId(params.entityName);
 
   await db.execute(
-    sql`INSERT INTO audit_logs (organization_id, user_id, action_id, entity_id, metadata_json, created_at_utc) VALUES (${params.organizationId}, ${params.userId}, ${actionId}, ${entityId}, ${JSON.stringify(sanitizeAuditMetadata(params.metadata))}, ${params.createdAtUtc})`
+    sql`INSERT INTO audit_logs (organization_id, user_id, action_id, entity_id, metadata_json, created_UTC) VALUES (${params.organizationId}, ${params.userId}, ${actionId}, ${entityId}, ${JSON.stringify(sanitizeAuditMetadata(params.metadata))}, ${params.createdAtUtc})`
   );
 }
 

@@ -63,8 +63,8 @@ export const organizations = mysqlTable(
     id: int("id").autoincrement().primaryKey(),
     name: varchar("name", { length: 120 }).notNull().unique(),
     statusId: int("status_id").notNull(),
-    createdAtUtc: datetime("created_at_utc").notNull(),
-    updatedAtUtc: datetime("updated_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull(),
+    updatedUtc: datetime("updated_UTC").notNull()
   },
   (t) => ({
     fkOrgStatus: foreignKey({
@@ -88,8 +88,8 @@ export const users = mysqlTable(
     statusId: int("status_id").notNull(),
     // Set for the bootstrap admin; cleared by POST /auth/password (migration 0004).
     mustChangePassword: tinyint("must_change_password").notNull().default(0),
-    createdAtUtc: datetime("created_at_utc").notNull(),
-    updatedAtUtc: datetime("updated_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull(),
+    updatedUtc: datetime("updated_UTC").notNull()
   },
   (t) => ({
     fkUserOrg: foreignKey({
@@ -118,10 +118,10 @@ export const sessions = mysqlTable(
     id: bigint("id", { mode: "number" }).autoincrement().primaryKey(),
     sessionTokenHash: char("session_token_hash", { length: 64 }).notNull(),
     userId: int("user_id").notNull(),
-    createdAtUtc: datetime("created_at_utc").notNull(),
-    lastActivityUtc: datetime("last_activity_utc").notNull(),
-    expiresAtUtc: datetime("expires_at_utc").notNull(),
-    revokedAtUtc: datetime("revoked_at_utc"),
+    createdUtc: datetime("created_UTC").notNull(),
+    lastActivityUtc: datetime("last_activity_UTC").notNull(),
+    expiresUtc: datetime("expires_UTC").notNull(),
+    revokedUtc: datetime("revoked_UTC"),
     userAgent: varchar("user_agent", { length: 255 }),
     clientIp: varchar("client_ip", { length: 64 })
   },
@@ -150,8 +150,8 @@ export const apiDefinitions = mysqlTable(
     isPublic: tinyint("is_public").notNull().default(0),
     isEnabled: tinyint("is_enabled").notNull().default(1),
     alwaysOn: tinyint("always_on").notNull().default(0),
-    createdAtUtc: datetime("created_at_utc").notNull(),
-    updatedAtUtc: datetime("updated_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull(),
+    updatedUtc: datetime("updated_UTC").notNull()
   },
   (t) => ({
     idxApiOrg: index("idx_api_org").on(t.organizationId),
@@ -172,7 +172,7 @@ export const userApiPermissions = mysqlTable(
     id: int("id").autoincrement().primaryKey(),
     userId: int("user_id").notNull(),
     apiId: int("api_id").notNull(),
-    createdAtUtc: datetime("created_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull()
   },
   (t) => ({
     uqUserApi: uniqueIndex("uq_user_api").on(t.userId, t.apiId),
@@ -201,7 +201,7 @@ export const accessWindows = mysqlTable(
     startTime: time("start_time").notNull(),
     endTime: time("end_time").notNull(),
     isActive: tinyint("is_active").notNull().default(1),
-    createdAtUtc: datetime("created_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull()
   },
   (t) => ({
     idxWindowsSubject: index("idx_windows_subject").on(t.subjectType, t.subjectId)
@@ -226,12 +226,12 @@ export const accessLogs = mysqlTable(
     durationMs: int("duration_ms").notNull().default(0),
     clientIp: varchar("client_ip", { length: 64 }).notNull(),
     denyReasonId: int("deny_reason_id"),
-    createdAtUtc: datetime("created_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull()
   },
   (t) => ({
-    idxAccessOrgTime: index("idx_access_org_time").on(t.organizationId, t.createdAtUtc),
-    idxAccessUserTime: index("idx_access_user_time").on(t.userId, t.createdAtUtc),
-    idxAccessTime: index("idx_access_time").on(t.createdAtUtc),
+    idxAccessOrgTime: index("idx_access_org_time").on(t.organizationId, t.createdUtc),
+    idxAccessUserTime: index("idx_access_user_time").on(t.userId, t.createdUtc),
+    idxAccessTime: index("idx_access_time").on(t.createdUtc),
     fkAccessOrg: foreignKey({
       name: "fk_access_org",
       columns: [t.organizationId],
@@ -267,7 +267,7 @@ export const auditLogs = mysqlTable(
     actionId: int("action_id").notNull(),
     entityId: int("entity_id").notNull(),
     metadataJson: text("metadata_json").notNull(),
-    createdAtUtc: datetime("created_at_utc").notNull()
+    createdUtc: datetime("created_UTC").notNull()
   },
   (t) => ({
     idxAuditOrg: index("idx_audit_org").on(t.organizationId),

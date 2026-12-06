@@ -70,7 +70,7 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       const userOrgId = target.organization_id;
       const now = nowUtc();
       await db.execute(
-        sql`INSERT IGNORE INTO user_api_permissions (user_id, api_id, created_at_utc) VALUES (${body.userId}, ${body.apiId}, ${now})`
+        sql`INSERT IGNORE INTO user_api_permissions (user_id, api_id, created_UTC) VALUES (${body.userId}, ${body.apiId}, ${now})`
       );
       await logAudit({
         organizationId: userOrgId,

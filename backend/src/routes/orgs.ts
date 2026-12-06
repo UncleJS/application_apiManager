@@ -44,10 +44,10 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     const limit = resolveListLimit((context as unknown as ProtectedContext<{ limit?: string }>).query?.limit);
     const rows = authUser.role === "global_admin"
       ? await db.execute(
-        sql`SELECT o.id, o.name, o.status_id, s.name as status_name, o.created_at_utc, o.updated_at_utc FROM organizations o JOIN organization_statuses s ON o.status_id = s.id ORDER BY o.id ASC LIMIT ${limit}`
+        sql`SELECT o.id, o.name, o.status_id, s.name as status_name, o.created_UTC AS created_at_utc, o.updated_UTC AS updated_at_utc FROM organizations o JOIN organization_statuses s ON o.status_id = s.id ORDER BY o.id ASC LIMIT ${limit}`
       )
       : await db.execute(
-        sql`SELECT o.id, o.name, o.status_id, s.name as status_name, o.created_at_utc, o.updated_at_utc FROM organizations o JOIN organization_statuses s ON o.status_id = s.id WHERE o.id = ${authUser.organizationId} ORDER BY o.id ASC LIMIT ${limit}`
+        sql`SELECT o.id, o.name, o.status_id, s.name as status_name, o.created_UTC AS created_at_utc, o.updated_UTC AS updated_at_utc FROM organizations o JOIN organization_statuses s ON o.status_id = s.id WHERE o.id = ${authUser.organizationId} ORDER BY o.id ASC LIMIT ${limit}`
       );
 
     return serializeUtcFields({ items: rows[0] });
@@ -63,7 +63,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       const now = nowUtc();
       try {
         await db.execute(
-          sql`INSERT INTO organizations (name, status_id, created_at_utc, updated_at_utc) VALUES (${body.name}, ${statusId}, ${now}, ${now})`
+          sql`INSERT INTO organizations (name, status_id, created_UTC, updated_UTC) VALUES (${body.name}, ${statusId}, ${now}, ${now})`
         );
       } catch (error) {
         if (isDuplicateEntryError(error)) {
@@ -105,7 +105,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       const values: QueryValue[] = [];
       if (body.name) { updates.push("name = ?"); values.push(body.name); }
       if (body.statusId) { updates.push("status_id = ?"); values.push(body.statusId); }
-      updates.push("updated_at_utc = ?");
+      updates.push("updated_UTC = ?");
       values.push(nowUtc());
 
       if (updates.length === 1) { set.status = 400; return buildError("INVALID_REQUEST", "No updates provided"); }
@@ -154,7 +154,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     if (Number.isNaN(orgId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid organization id"); }
     const statusId = await getStatusId("archived");
     const now = nowUtc();
-    await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_at_utc = ${now} WHERE id = ${orgId}`);
+    await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${orgId}`);
     // Users of an archived org cannot log in; end the sessions they already have.
     await revokeSessionsForOrg(orgId);
     await logAudit({
@@ -177,7 +177,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     if (Number.isNaN(orgId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid organization id"); }
     const statusId = await getStatusId("active");
     const now = nowUtc();
-    await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_at_utc = ${now} WHERE id = ${orgId}`);
+    await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${orgId}`);
     await logAudit({
       organizationId: orgId,
       userId: authUser.id,

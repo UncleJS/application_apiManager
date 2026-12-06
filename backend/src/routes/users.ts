@@ -50,7 +50,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     if (roleError) { set.status = roleError.status; return roleError.error; }
     const limit = resolveListLimit((context as unknown as ProtectedContext<{ limit?: string }>).query?.limit);
     const rows = await db.execute(
-      sql`SELECT u.id, u.username, u.organization_id, o.name as organization_name, u.role_id, r.name as role_name, u.status_id, s.name as status_name, u.created_at_utc, u.updated_at_utc FROM users u JOIN organizations o ON u.organization_id = o.id JOIN roles r ON u.role_id = r.id JOIN user_statuses s ON u.status_id = s.id WHERE ${authUser.role} = 'global_admin' OR u.organization_id = ${authUser.organizationId} ORDER BY u.id ASC LIMIT ${limit}`
+      sql`SELECT u.id, u.username, u.organization_id, o.name as organization_name, u.role_id, r.name as role_name, u.status_id, s.name as status_name, u.created_UTC AS created_at_utc, u.updated_UTC AS updated_at_utc FROM users u JOIN organizations o ON u.organization_id = o.id JOIN roles r ON u.role_id = r.id JOIN user_statuses s ON u.status_id = s.id WHERE ${authUser.role} = 'global_admin' OR u.organization_id = ${authUser.organizationId} ORDER BY u.id ASC LIMIT ${limit}`
     );
     return serializeUtcFields({ items: rows[0] });
   }, { response: { 200: UserList, ...authErrors } })
@@ -86,7 +86,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       const passwordHash = await hashPassword(body.password);
       try {
         await db.execute(
-          sql`INSERT INTO users (username, password_hash, organization_id, role_id, status_id, created_at_utc, updated_at_utc) VALUES (${body.username}, ${passwordHash}, ${targetOrganizationId}, ${body.roleId}, ${statusId}, ${now}, ${now})`
+          sql`INSERT INTO users (username, password_hash, organization_id, role_id, status_id, created_UTC, updated_UTC) VALUES (${body.username}, ${passwordHash}, ${targetOrganizationId}, ${body.roleId}, ${statusId}, ${now}, ${now})`
         );
       } catch (error) {
         if (isDuplicateEntryError(error)) {
@@ -191,7 +191,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       if (body.roleId !== undefined) { updates.push("role_id = ?"); values.push(body.roleId); }
       if (body.statusId !== undefined) { updates.push("status_id = ?"); values.push(body.statusId); }
       if (updates.length === 0) { set.status = 400; return buildError("INVALID_REQUEST", "No updates provided"); }
-      updates.push("updated_at_utc = ?");
+      updates.push("updated_UTC = ?");
       values.push(nowUtc());
       values.push(userId);
       try {
@@ -248,7 +248,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'archived'`);
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();
-    await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_at_utc = ${now} WHERE id = ${userId}`);
+    await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${userId}`);
     await revokeSessionsForUser(userId);
     await logAudit({
       organizationId: targetOrganizationId,
@@ -277,7 +277,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'active'`);
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();
-    await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_at_utc = ${now} WHERE id = ${userId}`);
+    await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${userId}`);
     await logAudit({
       organizationId: targetOrganizationId,
       userId: authUser.id,

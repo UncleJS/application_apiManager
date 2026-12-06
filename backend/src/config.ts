@@ -50,6 +50,35 @@ function resolveDbPassword(): string {
   return password || "api_manager_password";
 }
 
+export const DEFAULT_ACCESS_WINDOW_TZ = "Africa/Johannesburg";
+
+/**
+ * True for an IANA time zone name the runtime knows (e.g. "Europe/Berlin",
+ * "UTC"). Fixed offsets such as "+02:00" are refused: they have no DST rules
+ * and are not IANA names.
+ */
+export function isValidIanaTimeZone(zone: string): boolean {
+  if (!zone || /^[+-]/.test(zone) || /^\d/.test(zone)) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The runtime's canonical spelling ("europe/berlin" -> "Europe/Berlin"); an
+// invalid name is kept as given, so validateConfig reports it.
+function accessWindowTimeZone(): string {
+  const zone = (process.env.ACCESS_WINDOW_TZ ?? "").trim() || DEFAULT_ACCESS_WINDOW_TZ;
+  if (!isValidIanaTimeZone(zone)) {
+    return zone;
+  }
+  return new Intl.DateTimeFormat("en-GB", { timeZone: zone }).resolvedOptions().timeZone;
+}
+
 function adminOrigin(): string {
   const value = (process.env.CORS_ORIGIN ?? "").trim().replace(/\/+$/, "");
   return value || "https://admin.localhost:1100";
@@ -91,7 +120,10 @@ export const config = {
   sessionTouchIntervalSeconds: Number.parseInt(process.env.SESSION_TOUCH_INTERVAL_SECONDS ?? "60", 10),
   sessionPurgeIntervalSeconds: Number.parseInt(process.env.SESSION_PURGE_INTERVAL_SECONDS ?? "3600", 10),
   // Public gateway origin, refused as a proxy target (loop guard). Optional.
-  gatewayOrigin: (process.env.GATEWAY_ORIGIN ?? "").trim().replace(/\/+$/, "")
+  gatewayOrigin: (process.env.GATEWAY_ORIGIN ?? "").trim().replace(/\/+$/, ""),
+  // IANA zone the access windows (day of week + start/end time, stored without
+  // a zone) are evaluated in. DST follows the zone's own rules.
+  accessWindowTimeZone: accessWindowTimeZone()
 };
 
 export type AppConfig = typeof config;
@@ -135,6 +167,9 @@ export function validateConfig(cfg: AppConfig): string[] {
     cfg.sessionTouchIntervalSeconds * 2 > cfg.sessionIdleSeconds
   ) {
     errors.push("SESSION_TOUCH_INTERVAL_SECONDS must be at most half of SESSION_IDLE_SECONDS");
+  }
+  if (!isValidIanaTimeZone(cfg.accessWindowTimeZone)) {
+    errors.push(`ACCESS_WINDOW_TZ must be an IANA time zone name such as ${DEFAULT_ACCESS_WINDOW_TZ} or Europe/Berlin`);
   }
   for (const [name, value] of [["CORS_ORIGIN", cfg.adminOrigin], ["GATEWAY_ORIGIN", cfg.gatewayOrigin]] as const) {
     if (!value) {

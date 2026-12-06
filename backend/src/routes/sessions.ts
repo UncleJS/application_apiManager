@@ -70,13 +70,13 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const limit = resolveListLimit(query?.limit);
     const where = conditions.join(" AND ");
     const rows = await dbQuery<SessionRow[]>(
-      `SELECT s.id, s.user_id, u.username, u.organization_id, o.name as organization_name, r.name as role, s.created_at_utc, s.last_activity_utc, s.expires_at_utc, s.revoked_at_utc, s.user_agent, s.client_ip
+      `SELECT s.id, s.user_id, u.username, u.organization_id, o.name as organization_name, r.name as role, s.created_UTC AS created_at_utc, s.last_activity_UTC AS last_activity_utc, s.expires_UTC AS expires_at_utc, s.revoked_UTC AS revoked_at_utc, s.user_agent, s.client_ip
        FROM sessions s
        JOIN users u ON s.user_id = u.id
        JOIN organizations o ON u.organization_id = o.id
        JOIN roles r ON u.role_id = r.id
        WHERE ${where}
-       ORDER BY s.last_activity_utc DESC
+       ORDER BY s.last_activity_UTC DESC
        LIMIT ?`,
       [...params, limit]
     );

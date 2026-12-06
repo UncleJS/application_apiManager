@@ -73,7 +73,7 @@ export async function createSession(params: {
   const clientIp = params.clientIp ? truncateChars(params.clientIp, CLIENT_IP_MAX) : null;
 
   await query(
-    "INSERT INTO sessions (session_token_hash, user_id, created_at_utc, last_activity_utc, expires_at_utc, user_agent, client_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO sessions (session_token_hash, user_id, created_UTC, last_activity_UTC, expires_UTC, user_agent, client_ip) VALUES (?, ?, ?, ?, ?, ?, ?)",
     [tokenHash, params.userId, createdAt, lastActivity, expiresAt, userAgent, clientIp]
   );
 
@@ -83,7 +83,7 @@ export async function createSession(params: {
 export async function getSessionUser(token: string): Promise<SessionUser | null> {
   const tokenHash = hashToken(token);
   const rows = await query<SessionUser[]>(
-    "SELECT s.id as session_id, s.user_id, s.last_activity_utc, s.expires_at_utc, s.revoked_at_utc, u.username, u.organization_id, u.must_change_password, r.name as role, us.name as status, os.name as organization_status FROM sessions s JOIN users u ON s.user_id = u.id JOIN roles r ON u.role_id = r.id JOIN user_statuses us ON u.status_id = us.id JOIN organizations o ON u.organization_id = o.id JOIN organization_statuses os ON o.status_id = os.id WHERE s.session_token_hash = ?",
+    "SELECT s.id as session_id, s.user_id, s.last_activity_UTC AS last_activity_utc, s.expires_UTC AS expires_at_utc, s.revoked_UTC AS revoked_at_utc, u.username, u.organization_id, u.must_change_password, r.name as role, us.name as status, os.name as organization_status FROM sessions s JOIN users u ON s.user_id = u.id JOIN roles r ON u.role_id = r.id JOIN user_statuses us ON u.status_id = us.id JOIN organizations o ON u.organization_id = o.id JOIN organization_statuses os ON o.status_id = os.id WHERE s.session_token_hash = ?",
     [tokenHash]
   );
   if (!rows || rows.length === 0) {
@@ -120,7 +120,7 @@ export function shouldTouchSession(session: Pick<SessionUser, "last_activity_utc
 }
 
 export async function touchSession(sessionId: number): Promise<void> {
-  await query("UPDATE sessions SET last_activity_utc = ? WHERE id = ?", [nowUtc(), sessionId]);
+  await query("UPDATE sessions SET last_activity_UTC = ? WHERE id = ?", [nowUtc(), sessionId]);
 }
 
 /** touchSession, throttled by `shouldTouchSession`. */
@@ -131,17 +131,17 @@ export async function touchSessionThrottled(session: SessionUser, intervalSecond
 }
 
 export async function revokeSession(sessionId: number): Promise<void> {
-  await query("UPDATE sessions SET revoked_at_utc = ? WHERE id = ?", [nowUtc(), sessionId]);
+  await query("UPDATE sessions SET revoked_UTC = ? WHERE id = ?", [nowUtc(), sessionId]);
 }
 
 export async function revokeSessionByToken(token: string): Promise<void> {
   const tokenHash = hashToken(token);
-  await query("UPDATE sessions SET revoked_at_utc = ? WHERE session_token_hash = ?", [nowUtc(), tokenHash]);
+  await query("UPDATE sessions SET revoked_UTC = ? WHERE session_token_hash = ?", [nowUtc(), tokenHash]);
 }
 
 export async function revokeSessionsForUser(userId: number): Promise<void> {
   await query(
-    "UPDATE sessions SET revoked_at_utc = ? WHERE user_id = ? AND revoked_at_utc IS NULL",
+    "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND revoked_UTC IS NULL",
     [nowUtc(), userId]
   );
 }
@@ -149,7 +149,7 @@ export async function revokeSessionsForUser(userId: number): Promise<void> {
 /** Revoke every open session of a user except one (the caller's own). */
 export async function revokeOtherSessionsForUser(userId: number, keepSessionId: number): Promise<void> {
   await query(
-    "UPDATE sessions SET revoked_at_utc = ? WHERE user_id = ? AND id <> ? AND revoked_at_utc IS NULL",
+    "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL",
     [nowUtc(), userId, keepSessionId]
   );
 }
@@ -157,7 +157,7 @@ export async function revokeOtherSessionsForUser(userId: number, keepSessionId: 
 /** Revoke every open session of every user in an organization (on archive). */
 export async function revokeSessionsForOrg(organizationId: number): Promise<void> {
   await query(
-    "UPDATE sessions s JOIN users u ON s.user_id = u.id SET s.revoked_at_utc = ? WHERE u.organization_id = ? AND s.revoked_at_utc IS NULL",
+    "UPDATE sessions s JOIN users u ON s.user_id = u.id SET s.revoked_UTC = ? WHERE u.organization_id = ? AND s.revoked_UTC IS NULL",
     [nowUtc(), organizationId]
   );
 }
@@ -169,7 +169,7 @@ export async function revokeSessionsForOrg(organizationId: number): Promise<void
 export async function purgeSessions(now = DateTime.utc()): Promise<number> {
   const cutoff = toUtcSql(now.minus({ seconds: SESSION_RETENTION_SECONDS }));
   const result = await query<{ affectedRows?: number }>(
-    "DELETE FROM sessions WHERE (revoked_at_utc IS NOT NULL AND revoked_at_utc < ?) OR expires_at_utc < ?",
+    "DELETE FROM sessions WHERE (revoked_UTC IS NOT NULL AND revoked_UTC < ?) OR expires_UTC < ?",
     [cutoff, cutoff]
   );
   return Number(result?.affectedRows ?? 0);

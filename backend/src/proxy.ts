@@ -2,7 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import { buildError } from "./utils/errors";
-import { getMatchingApi, getNowSast, isWithinWindows, ApiDefinition, UserRecord } from "./access";
+import { getMatchingApi, windowClock, isWithinWindows, ApiDefinition, UserRecord } from "./access";
 import { logAccess, type AccessLogEntry } from "./logging";
 import { config } from "./config";
 import { nowUtc } from "./utils/datetime";
@@ -471,7 +471,7 @@ async function authorize(
     return { allowed: true, user };
   }
 
-  const now = getNowSast();
+  const now = windowClock();
   if (api.always_on === 0) {
     const inApiWindow = await isWithinWindows("api", api.id, now);
     if (!inApiWindow) {

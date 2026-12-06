@@ -1,4 +1,5 @@
 import { DateTime } from "luxon";
+import { config } from "./config";
 import { query } from "./db/index";
 import {
   basePathCandidates,
@@ -36,10 +37,19 @@ export type AccessDecision = {
   api?: ApiDefinition | null;
 };
 
-export const SAST_TZ = "Africa/Johannesburg";
-
-export function getNowSast(): DateTime {
-  return DateTime.now().setZone(SAST_TZ);
+/**
+ * Wall-clock time in the access-window zone (ACCESS_WINDOW_TZ, default
+ * Africa/Johannesburg). Windows store a day of week and HH:mm without a zone,
+ * so they are always compared with this zone's local time, never the
+ * process's or the server's zone. Luxon resolves the offset per instant from
+ * the IANA rules, so DST changes are followed.
+ */
+export function windowClock(instant: DateTime = DateTime.utc(), timeZone: string = config.accessWindowTimeZone): DateTime {
+  const local = instant.setZone(timeZone);
+  if (!local.isValid) {
+    throw new Error(`invalid access window time zone: ${timeZone}`);
+  }
+  return local;
 }
 
 export type AccessWindowRow = {

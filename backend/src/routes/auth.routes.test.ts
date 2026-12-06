@@ -71,7 +71,7 @@ function run(rawSql: string, params: unknown[]): unknown {
     state.sessions.push({ id, token_hash: String(params[0]), user_id: Number(params[1]), revoked: false });
     return { affectedRows: 1, insertId: id };
   }
-  if (s.startsWith("SELECT s.id as session_id, s.user_id, s.last_activity_utc")) {
+  if (s.startsWith("SELECT s.id as session_id, s.user_id, s.last_activity_UTC AS last_activity_utc")) {
     const sess = state.sessions.find((x) => x.token_hash === params[0]);
     const u = sess && userById(sess.user_id);
     if (!sess || !u) return [];
@@ -82,18 +82,18 @@ function run(rawSql: string, params: unknown[]): unknown {
       organization_status: ORG_STATUS[u.organization_id]
     }];
   }
-  if (s === "UPDATE sessions SET last_activity_utc = ? WHERE id = ?") {
+  if (s === "UPDATE sessions SET last_activity_UTC = ? WHERE id = ?") {
     return { affectedRows: 1 };
   }
-  if (s === "UPDATE sessions SET revoked_at_utc = ? WHERE session_token_hash = ?") {
+  if (s === "UPDATE sessions SET revoked_UTC = ? WHERE session_token_hash = ?") {
     for (const sess of state.sessions) if (sess.token_hash === params[1]) sess.revoked = true;
     return { affectedRows: 1 };
   }
-  if (s === "UPDATE sessions SET revoked_at_utc = ? WHERE id = ?") {
+  if (s === "UPDATE sessions SET revoked_UTC = ? WHERE id = ?") {
     for (const sess of state.sessions) if (sess.id === Number(params[1])) sess.revoked = true;
     return { affectedRows: 1 };
   }
-  if (s === "UPDATE sessions SET revoked_at_utc = ? WHERE user_id = ? AND id <> ? AND revoked_at_utc IS NULL") {
+  if (s === "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL") {
     for (const sess of state.sessions) if (sess.user_id === Number(params[1]) && sess.id !== Number(params[2])) sess.revoked = true;
     return { affectedRows: 1 };
   }
@@ -101,13 +101,13 @@ function run(rawSql: string, params: unknown[]): unknown {
     const u = userById(params[0]);
     return u ? [{ password_hash: u.password_hash }] : [];
   }
-  if (s === "UPDATE users SET password_hash = ?, must_change_password = 0, updated_at_utc = ? WHERE id = ?") {
+  if (s === "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?") {
     const u = userById(params[2])!;
     u.password_hash = String(params[0]);
     u.must_change_password = 0;
     return { affectedRows: 1 };
   }
-  if (s === "UPDATE users SET password_hash = ?, updated_at_utc = ? WHERE id = ? AND password_hash = ?") {
+  if (s === "UPDATE users SET password_hash = ?, updated_UTC = ? WHERE id = ? AND password_hash = ?") {
     state.rehashes += 1;
     const u = userById(params[2]);
     if (!u || u.password_hash !== String(params[3])) {
@@ -256,6 +256,7 @@ describe("must change password", () => {
     const me = await call("GET", "/auth/me", { token: res.token });
     expect(me.status).toBe(200);
     expect(me.body.user.mustChangePassword).toBe(true);
+    expect(me.body.accessWindowTimeZone).toBe("Africa/Johannesburg");
 
     const blocked = await call("GET", "/orgs", { token: res.token });
     expect(blocked.status).toBe(403);

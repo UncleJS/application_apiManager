@@ -148,7 +148,7 @@ function basePathWriteError(error: unknown, set: { status?: number | string }) {
 // Columns every caller may see. target_url is added for admins only: a plain
 // user can call an API through the gateway but must not learn its upstream.
 const API_PUBLIC_COLUMNS =
-  "a.id, a.organization_id, a.name, a.base_path, a.is_public, a.is_enabled, a.always_on, a.created_at_utc, a.updated_at_utc, o.name as organization_name";
+  "a.id, a.organization_id, a.name, a.base_path, a.is_public, a.is_enabled, a.always_on, a.created_UTC AS created_at_utc, a.updated_UTC AS updated_at_utc, o.name as organization_name";
 const API_ADMIN_COLUMNS = `${API_PUBLIC_COLUMNS}, a.target_url`;
 
 function isDuplicateEntryError(error: unknown): boolean {
@@ -248,7 +248,7 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
             return null;
           }
           const [result] = await conn.execute(
-            "INSERT INTO api_definitions (organization_id, name, base_path, target_url, is_public, is_enabled, always_on, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO api_definitions (organization_id, name, base_path, target_url, is_public, is_enabled, always_on, created_UTC, updated_UTC) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [body.organizationId, body.name, body.basePath, body.targetUrl, body.isPublic ? 1 : 0, body.isEnabled === false ? 0 : 1, body.alwaysOn ? 1 : 0, now, now]
           );
           return Number((result as ResultSetHeader).insertId);
@@ -346,7 +346,7 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       if (body.alwaysOn !== undefined) { updates.push("always_on = ?"); values.push(body.alwaysOn ? 1 : 0); }
       if (body.organizationId !== undefined) { updates.push("organization_id = ?"); values.push(body.organizationId); }
       if (updates.length === 0) { set.status = 400; return buildError("INVALID_REQUEST", "No updates provided"); }
-      updates.push("updated_at_utc = ?");
+      updates.push("updated_UTC = ?");
       values.push(nowUtc());
       values.push(apiId);
       const updateSql = `UPDATE api_definitions SET ${updates.join(", ")} WHERE id = ?`;
@@ -409,7 +409,7 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       return buildError("FORBIDDEN", "Cannot archive APIs outside your organization");
     }
     const now = nowUtc();
-    await db.execute(sql`UPDATE api_definitions SET is_enabled = 0, updated_at_utc = ${now} WHERE id = ${apiId}`);
+    await db.execute(sql`UPDATE api_definitions SET is_enabled = 0, updated_UTC = ${now} WHERE id = ${apiId}`);
     await logAudit({
       organizationId: targetOrgId,
       userId: authUser.id,
@@ -435,7 +435,7 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       return buildError("FORBIDDEN", "Cannot unarchive APIs outside your organization");
     }
     const now = nowUtc();
-    await db.execute(sql`UPDATE api_definitions SET is_enabled = 1, updated_at_utc = ${now} WHERE id = ${apiId}`);
+    await db.execute(sql`UPDATE api_definitions SET is_enabled = 1, updated_UTC = ${now} WHERE id = ${apiId}`);
     await logAudit({
       organizationId: targetOrgId,
       userId: authUser.id,

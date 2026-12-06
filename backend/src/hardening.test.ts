@@ -132,7 +132,9 @@ describe("validateConfig", () => {
     ["same ports", { gatewayPort: 3001 }, "must differ"],
     ["tiny body deadline", { proxyBodyTimeoutMs: 10 }, "PROXY_BODY_TIMEOUT_MS"],
     ["touch interval over half the idle time", { sessionIdleSeconds: 100, sessionTouchIntervalSeconds: 51 }, "half of SESSION_IDLE_SECONDS"],
-    ["bad gateway origin", { gatewayOrigin: "not a url" }, "GATEWAY_ORIGIN"]
+    ["bad gateway origin", { gatewayOrigin: "not a url" }, "GATEWAY_ORIGIN"],
+    ["unknown access window zone", { accessWindowTimeZone: "Mars/Olympus_Mons" }, "ACCESS_WINDOW_TZ"],
+    ["fixed-offset access window zone", { accessWindowTimeZone: "+02:00" }, "ACCESS_WINDOW_TZ"]
   ] as [string, Partial<AppConfig>, string][])("rejects %s", (_name, change, fragment) => {
     const errors = validateConfig({ ...valid, ...change });
     expect(errors.some((error) => error.includes(fragment))).toBe(true);

@@ -24,8 +24,8 @@ type ApiRow = {
   is_public: number;
   is_enabled: number;
   always_on: number;
-  created_at_utc: string;
-  updated_at_utc: string;
+  created_UTC: string;
+  updated_UTC: string;
 };
 type LogRow = { organization_id: number; user_id: number };
 
@@ -50,7 +50,7 @@ function api(id: number, organization_id: number, base_path: string, is_enabled 
   return {
     id, organization_id, name: `api-${id}`, base_path,
     target_url: `https://93.184.215.14/upstream/${id}`,
-    is_public: 0, is_enabled, always_on: 0, created_at_utc: TS, updated_at_utc: TS
+    is_public: 0, is_enabled, always_on: 0, created_UTC: TS, updated_UTC: TS
   };
 }
 
@@ -200,7 +200,7 @@ function run(rawSql: string, params: unknown[]): unknown {
     state.accessLogs.push({ organization_id: Number(organization_id), api_id: Number(api_id), status: Number(status), deny_reason_id });
     return { affectedRows: 1 };
   }
-  if ((m = /^SELECT s\.id, s\.user_id, u\.username, .+ FROM sessions s JOIN users u ON s\.user_id = u\.id JOIN organizations o ON u\.organization_id = o\.id JOIN roles r ON u\.role_id = r\.id WHERE (.+) ORDER BY s\.last_activity_utc DESC LIMIT \?$/.exec(s))) {
+  if ((m = /^SELECT s\.id, s\.user_id, u\.username, .+ FROM sessions s JOIN users u ON s\.user_id = u\.id JOIN organizations o ON u\.organization_id = o\.id JOIN roles r ON u\.role_id = r\.id WHERE (.+) ORDER BY s\.last_activity_UTC DESC LIMIT \?$/.exec(s))) {
     // Evaluates the WHERE conditions the route builds, consuming params in order.
     let i = 0;
     const checks = m[1].split(" AND ").map((cond) => {
@@ -246,7 +246,7 @@ function run(rawSql: string, params: unknown[]): unknown {
     state.apis.push({
       id, organization_id: Number(organization_id), name: String(name),
       base_path: String(base_path), target_url: String(target_url), is_public: Number(is_public),
-      is_enabled: Number(is_enabled), always_on: Number(always_on), created_at_utc: TS, updated_at_utc: TS
+      is_enabled: Number(is_enabled), always_on: Number(always_on), created_UTC: TS, updated_UTC: TS
     });
     state.writes.push(s);
     return { affectedRows: 1, insertId: id };
@@ -294,7 +294,7 @@ function run(rawSql: string, params: unknown[]): unknown {
     state.writes.push(s);
     return { affectedRows: 1, insertId: 99 };
   }
-  if ((m = /FROM access_logs l JOIN (organizations o|users u) .*WHERE l\.created_at_utc BETWEEN \? AND \? AND \(\? = 'global_admin' OR (?:l|u)\.organization_id = \?\) AND \(\? IS NULL OR l\.user_id = \?\)/.exec(s))) {
+  if ((m = /FROM access_logs l JOIN (organizations o|users u) .*WHERE l\.created_UTC BETWEEN \? AND \? AND \(\? = 'global_admin' OR (?:l|u)\.organization_id = \?\) AND \(\? IS NULL OR l\.user_id = \?\)/.exec(s))) {
     const [, , role, orgId, ownUser] = params;
     const rows = state.logs.filter((l) => {
       const org = m![1].startsWith("users") ? userById(l.user_id)?.organization_id : l.organization_id;
@@ -553,6 +553,15 @@ describe("API list does not expose target_url to plain users", () => {
       expect(res.status).toBe(200);
       expect(res.body.items[0]).toHaveProperty("target_url");
     }
+  });
+
+  test("the *_UTC columns keep their *_at_utc API keys, as ISO 8601 with Z", async () => {
+    as(U.globalAdmin);
+    const res = await call("GET", "/apis");
+    expect(res.status).toBe(200);
+    expect(res.body.items[0].created_at_utc).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(res.body.items[0].updated_at_utc).toMatch(/Z$/);
+    expect(res.body.items[0]).not.toHaveProperty("created_UTC");
   });
 });
 

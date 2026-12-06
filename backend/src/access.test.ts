@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { DateTime } from "luxon";
-import { evaluateWindows, type AccessWindowRow } from "./access";
-import { SAST_TZ } from "./access";
+import { evaluateWindows, windowClock, type AccessWindowRow } from "./access";
+import { DEFAULT_ACCESS_WINDOW_TZ, isValidIanaTimeZone } from "./config";
+
+const SAST_TZ = DEFAULT_ACCESS_WINDOW_TZ;
 
 // Helper: build a SAST DateTime for a given ISO weekday (1=Mon..7=Sun) + HH:mm.
 function sastAt(weekday: number, hour: number, minute: number): DateTime {
@@ -101,5 +103,64 @@ describe("evaluateWindows", () => {
     ];
     expect(evaluateWindows(rows, sastAt(MON, 14, 30))).toBe(true);
     expect(evaluateWindows(rows, sastAt(MON, 11, 0))).toBe(false);
+  });
+});
+
+// ── ACCESS_WINDOW_TZ: windows are evaluated in a configured IANA zone ─────────
+describe("windowClock (access window time zone)", () => {
+  const BERLIN = "Europe/Berlin";
+  const utc = (iso: string) => DateTime.fromISO(iso, { zone: "utc" });
+  const workday: AccessWindowRow[] = [{ day_of_week: MON, start_time: "09:00", end_time: "17:00", is_active: 1 }];
+
+  test("the default zone is Africa/Johannesburg (UTC+2, no DST)", () => {
+    expect(DEFAULT_ACCESS_WINDOW_TZ).toBe("Africa/Johannesburg");
+    expect(windowClock(utc("2026-01-05T07:30:00Z"), SAST_TZ).toFormat("ccc HH:mm")).toBe("Mon 09:30");
+    expect(windowClock(utc("2026-07-06T07:30:00Z"), SAST_TZ).toFormat("ccc HH:mm")).toBe("Mon 09:30");
+  });
+
+  test("the same UTC instant lands on a different local hour in summer and winter (Berlin)", () => {
+    // 07:30 UTC is 08:30 CET in January (outside 09:00-17:00) but 09:30 CEST in July (inside).
+    expect(evaluateWindows(workday, windowClock(utc("2026-01-05T07:30:00Z"), BERLIN))).toBe(false);
+    expect(evaluateWindows(workday, windowClock(utc("2026-07-06T07:30:00Z"), BERLIN))).toBe(true);
+    // In Johannesburg both are 09:30, so both are inside.
+    expect(evaluateWindows(workday, windowClock(utc("2026-01-05T07:30:00Z"), SAST_TZ))).toBe(true);
+    expect(evaluateWindows(workday, windowClock(utc("2026-07-06T07:30:00Z"), SAST_TZ))).toBe(true);
+  });
+
+  test("spring forward: 2026-03-29 02:00 CET jumps to 03:00 CEST", () => {
+    expect(windowClock(utc("2026-03-29T00:59:00Z"), BERLIN).toFormat("ccc HH:mm ZZ")).toBe("Sun 01:59 +01:00");
+    expect(windowClock(utc("2026-03-29T01:00:00Z"), BERLIN).toFormat("ccc HH:mm ZZ")).toBe("Sun 03:00 +02:00");
+    const early: AccessWindowRow[] = [{ day_of_week: SUN, start_time: "03:00", end_time: "03:30", is_active: 1 }];
+    expect(evaluateWindows(early, windowClock(utc("2026-03-29T00:59:00Z"), BERLIN))).toBe(false);
+    expect(evaluateWindows(early, windowClock(utc("2026-03-29T01:15:00Z"), BERLIN))).toBe(true);
+  });
+
+  test("fall back: 02:30 local happens twice on 2026-10-25 and both are inside a 02:00-03:00 window", () => {
+    const first = windowClock(utc("2026-10-25T00:30:00Z"), BERLIN);
+    const second = windowClock(utc("2026-10-25T01:30:00Z"), BERLIN);
+    expect(first.toFormat("HH:mm ZZ")).toBe("02:30 +02:00");
+    expect(second.toFormat("HH:mm ZZ")).toBe("02:30 +01:00");
+    const night: AccessWindowRow[] = [{ day_of_week: SUN, start_time: "02:00", end_time: "03:00", is_active: 1 }];
+    expect(evaluateWindows(night, first)).toBe(true);
+    expect(evaluateWindows(night, second)).toBe(true);
+    expect(evaluateWindows(night, windowClock(utc("2026-10-25T02:30:00Z"), BERLIN))).toBe(false); // 03:30 CET
+  });
+
+  test("the result does not depend on the instant's own zone", () => {
+    const instant = DateTime.fromISO("2026-07-06T09:30:00", { zone: "America/New_York" });
+    expect(windowClock(instant, BERLIN).toFormat("ccc HH:mm")).toBe("Mon 15:30");
+  });
+
+  test("an invalid zone throws instead of silently using another zone", () => {
+    expect(() => windowClock(utc("2026-07-06T07:30:00Z"), "Mars/Olympus_Mons")).toThrow();
+  });
+});
+
+describe("isValidIanaTimeZone", () => {
+  test.each(["Africa/Johannesburg", "Europe/Berlin", "America/New_York", "UTC"])("accepts %s", (zone) => {
+    expect(isValidIanaTimeZone(zone)).toBe(true);
+  });
+  test.each(["", "Mars/Olympus_Mons", "+02:00", "-05:00", "2", "not a zone"])("refuses %p", (zone) => {
+    expect(isValidIanaTimeZone(zone)).toBe(false);
   });
 });

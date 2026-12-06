@@ -194,7 +194,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
           // Only if the hash is still the one just verified, so a password
           // changed meanwhile is never overwritten with the old one.
           await db.execute(
-            sql`UPDATE users SET password_hash = ${upgraded}, updated_at_utc = ${nowUtc()} WHERE id = ${user.id} AND password_hash = ${user.password_hash}`
+            sql`UPDATE users SET password_hash = ${upgraded}, updated_UTC = ${nowUtc()} WHERE id = ${user.id} AND password_hash = ${user.password_hash}`
           );
         } catch (error) {
           console.warn("password rehash failed:", error instanceof Error ? error.message : error);
@@ -248,7 +248,10 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         organizationId: authUser.organizationId,
         username: authUser.username,
         mustChangePassword: Boolean(authUser.mustChangePassword)
-      }
+      },
+      // IANA zone access windows are evaluated in (ACCESS_WINDOW_TZ), so the UI
+      // can label window times with it.
+      accessWindowTimeZone: config.accessWindowTimeZone
     };
   }, { response: { 200: MeResponse, 401: ErrorResponse, 403: ErrorResponse } })
   .post(
@@ -310,7 +313,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
 
       const newHash = await hashPassword(body.newPassword);
       await db.execute(
-        sql`UPDATE users SET password_hash = ${newHash}, must_change_password = 0, updated_at_utc = ${nowUtc()} WHERE id = ${authUser.id}`
+        sql`UPDATE users SET password_hash = ${newHash}, must_change_password = 0, updated_UTC = ${nowUtc()} WHERE id = ${authUser.id}`
       );
       // Every other session is signed out; the caller's own stays valid.
       if (authUser.sessionId) {
