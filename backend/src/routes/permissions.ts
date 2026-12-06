@@ -5,6 +5,7 @@ import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
 import { nowUtc } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
+import { checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { PermissionList, OkResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -62,12 +63,11 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       if (roleError) { set.status = roleError.status; return roleError.error; }
       const sameOrg = await ensureSameOrg(body.userId, body.apiId);
       if (!sameOrg) { set.status = 403; return buildError("FORBIDDEN", "Cannot assign across organizations"); }
-      const userOrgId = await getUserOrganizationId(body.userId);
-      if (!userOrgId) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
-      if (authUser.role === "org_admin" && userOrgId !== authUser.organizationId) {
-        set.status = 403;
-        return buildError("FORBIDDEN", "Cannot assign permissions outside your organization");
-      }
+      const target = await loadTargetUser(body.userId);
+      if (!target) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
+      const manageError = checkUserManagement(authUser, target);
+      if (manageError) { set.status = manageError.status; return manageError.error; }
+      const userOrgId = target.organization_id;
       const now = nowUtc();
       await db.execute(
         sql`INSERT IGNORE INTO user_api_permissions (user_id, api_id, created_at_utc) VALUES (${body.userId}, ${body.apiId}, ${now})`
@@ -97,12 +97,11 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       if (roleError) { set.status = roleError.status; return roleError.error; }
       const sameOrg = await ensureSameOrg(body.userId, body.apiId);
       if (!sameOrg) { set.status = 403; return buildError("FORBIDDEN", "Cannot unassign across organizations"); }
-      const userOrgId = await getUserOrganizationId(body.userId);
-      if (!userOrgId) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
-      if (authUser.role === "org_admin" && userOrgId !== authUser.organizationId) {
-        set.status = 403;
-        return buildError("FORBIDDEN", "Cannot unassign permissions outside your organization");
-      }
+      const target = await loadTargetUser(body.userId);
+      if (!target) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
+      const manageError = checkUserManagement(authUser, target);
+      if (manageError) { set.status = manageError.status; return manageError.error; }
+      const userOrgId = target.organization_id;
       await db.execute(
         sql`DELETE FROM user_api_permissions WHERE user_id = ${body.userId} AND api_id = ${body.apiId}`
       );

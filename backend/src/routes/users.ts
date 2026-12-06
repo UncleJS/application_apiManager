@@ -10,6 +10,7 @@ import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
 import { query, type QueryValue } from "../db/index";
+import { checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { UserList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -36,15 +37,6 @@ async function getRoleName(roleId: number): Promise<string> {
 
 function isDuplicateEntryError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
-}
-
-async function getUserOrgId(userId: number): Promise<number | null> {
-  const rows = await db.execute(sql`SELECT organization_id FROM users WHERE id = ${userId}`);
-  const data = rows[0] as unknown as { organization_id: number }[];
-  if (!data || data.length === 0) {
-    return null;
-  }
-  return data[0].organization_id;
 }
 
 export const usersPlugin = new Elysia({ prefix: "/users" })
@@ -135,19 +127,19 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       const userId = Number.parseInt(params.id, 10);
       if (Number.isNaN(userId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid user id"); }
 
-      if (authUser.role === "org_admin") {
-        const targetOrgId = await getUserOrgId(userId);
-        if (!targetOrgId || targetOrgId !== authUser.organizationId) {
-          set.status = 403;
-          return buildError("FORBIDDEN", "Cannot edit users outside your organization");
-        }
+      const target = await loadTargetUser(userId);
+      if (!target) {
+        // org_admins get 403 rather than 404 so they can't probe other orgs' ids.
+        set.status = authUser.role === "org_admin" ? 403 : 404;
+        return authUser.role === "org_admin"
+          ? buildError("FORBIDDEN", "Cannot manage users outside your organization")
+          : buildError("NOT_FOUND", "User not found");
       }
+      // Covers every field below, including password, role and status changes.
+      const manageError = checkUserManagement(authUser, target);
+      if (manageError) { set.status = manageError.status; return manageError.error; }
 
-      const targetOrganizationId = body.organizationId ?? await getUserOrgId(userId);
-      if (!targetOrganizationId) {
-        set.status = 404;
-        return buildError("NOT_FOUND", "User not found");
-      }
+      const targetOrganizationId = body.organizationId ?? target.organization_id;
 
       if (authUser.role === "org_admin" && body.organizationId !== undefined) {
         set.status = 403;
@@ -221,15 +213,11 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const userId = Number.parseInt(params.id, 10);
     if (Number.isNaN(userId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid user id"); }
 
-    const targetOrganizationId = await getUserOrgId(userId);
-    if (!targetOrganizationId) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
-
-    if (authUser.role === "org_admin") {
-      if (targetOrganizationId !== authUser.organizationId) {
-        set.status = 403;
-        return buildError("FORBIDDEN", "Cannot archive users outside your organization");
-      }
-    }
+    const target = await loadTargetUser(userId);
+    if (!target) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
+    const manageError = checkUserManagement(authUser, target);
+    if (manageError) { set.status = manageError.status; return manageError.error; }
+    const targetOrganizationId = target.organization_id;
     const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'archived'`);
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();
@@ -253,13 +241,11 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const userId = Number.parseInt(params.id, 10);
     if (Number.isNaN(userId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid user id"); }
 
-    const targetOrganizationId = await getUserOrgId(userId);
-    if (!targetOrganizationId) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
-
-    if (authUser.role === "org_admin" && targetOrganizationId !== authUser.organizationId) {
-      set.status = 403;
-      return buildError("FORBIDDEN", "Cannot unarchive users outside your organization");
-    }
+    const target = await loadTargetUser(userId);
+    if (!target) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
+    const manageError = checkUserManagement(authUser, target);
+    if (manageError) { set.status = manageError.status; return manageError.error; }
+    const targetOrganizationId = target.organization_id;
     const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'active'`);
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();

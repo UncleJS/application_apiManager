@@ -1,0 +1,52 @@
+import { query } from "./db/index";
+import { buildError } from "./utils/errors";
+import { normalizeRole, type AuthUser } from "./middleware/authenticate";
+
+/**
+ * Who may act on which user account.
+ *
+ * - global_admin: any user.
+ * - org_admin: plain users in their own organization, and their own account.
+ *   Never a global_admin, never another org_admin (peer), never another org.
+ * - user: nobody (the admin routes already reject plain users).
+ *
+ * "Act on" covers every write that targets a user: edit (including password,
+ * role and status changes), archive/unarchive, session revoke, API permission
+ * assign/unassign, and user access windows.
+ */
+
+export type TargetUser = {
+  id: number;
+  organization_id: number;
+  role: string;
+};
+
+export type AuthzError = { status: number; error: ReturnType<typeof buildError> };
+
+export function checkUserManagement(actor: AuthUser, target: TargetUser): AuthzError | null {
+  if (actor.role === "global_admin") {
+    return null;
+  }
+  if (actor.role !== "org_admin") {
+    return { status: 403, error: buildError("FORBIDDEN", "Insufficient permissions") };
+  }
+  if (Number(target.organization_id) !== Number(actor.organizationId)) {
+    return { status: 403, error: buildError("FORBIDDEN", "Cannot manage users outside your organization") };
+  }
+  const targetRole = normalizeRole(target.role);
+  if (targetRole === "global_admin") {
+    return { status: 403, error: buildError("FORBIDDEN", "Cannot manage a global admin") };
+  }
+  if (targetRole === "org_admin" && Number(target.id) !== Number(actor.id)) {
+    return { status: 403, error: buildError("FORBIDDEN", "Cannot manage another org admin") };
+  }
+  return null;
+}
+
+export async function loadTargetUser(userId: number): Promise<TargetUser | null> {
+  const rows = await query<TargetUser[]>(
+    "SELECT u.id, u.organization_id, r.name AS role FROM users u JOIN roles r ON u.role_id = r.id WHERE u.id = ?",
+    [userId]
+  );
+  return rows?.[0] ?? null;
+}

@@ -1,6 +1,5 @@
 import { Elysia } from "elysia";
-import { db } from "../db/client";
-import { sql } from "drizzle-orm";
+import { checkUserManagement, type TargetUser } from "../authz";
 import { buildError } from "../utils/errors";
 import { revokeSession } from "../sessions";
 import { requireRole } from "../middleware/requireRole";
@@ -93,17 +92,17 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const sessionId = Number.parseInt(params.id, 10);
     if (Number.isNaN(sessionId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid session id"); }
 
-    const rows = await db.execute(
-      sql`SELECT u.organization_id FROM sessions s JOIN users u ON s.user_id = u.id WHERE s.id = ${sessionId}`
+    const data = await dbQuery<TargetUser[]>(
+      "SELECT u.id, u.organization_id, r.name AS role FROM sessions s JOIN users u ON s.user_id = u.id JOIN roles r ON u.role_id = r.id WHERE s.id = ?",
+      [sessionId]
     );
-    const data = rows[0] as unknown as { organization_id: number }[];
 
     if (!data || data.length === 0) { set.status = 404; return buildError("NOT_FOUND", "Session not found"); }
 
-    if (authUser.role !== "global_admin" && data[0].organization_id !== authUser.organizationId) {
-      set.status = 403;
-      return buildError("FORBIDDEN", "Cannot revoke sessions outside your organization");
-    }
+    // Same rule as editing the session's owner: an org_admin can't log out a
+    // global_admin or a peer org_admin.
+    const manageError = checkUserManagement(authUser, data[0]);
+    if (manageError) { set.status = manageError.status; return manageError.error; }
 
     await revokeSession(sessionId);
     return { ok: true };

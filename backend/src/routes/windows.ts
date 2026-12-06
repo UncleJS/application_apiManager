@@ -7,6 +7,7 @@ import { logAudit } from "../logging";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
+import { checkUserManagement, loadTargetUser } from "../authz";
 import type { ResultSetHeader } from "mysql2/promise";
 import type { AuthUser } from "../middleware/authenticate";
 import { query, type QueryValue } from "../db/index";
@@ -45,16 +46,36 @@ async function getSubjectOrganizationId(subjectType: "user" | "api", subjectId: 
   return data[0]?.organization_id ?? null;
 }
 
-async function getWindowScope(windowId: number): Promise<{ organizationId: number } | null> {
+type WindowScope = { organizationId: number; subjectType: "user" | "api"; subjectId: number };
+
+async function getWindowScope(windowId: number): Promise<WindowScope | null> {
   const rows = await db.execute(
-    sql`SELECT COALESCE(u.organization_id, a.organization_id) as organization_id
+    sql`SELECT COALESCE(u.organization_id, a.organization_id) as organization_id, w.subject_type, w.subject_id
         FROM access_windows w
         LEFT JOIN users u ON w.subject_type = 'user' AND u.id = w.subject_id
         LEFT JOIN api_definitions a ON w.subject_type = 'api' AND a.id = w.subject_id
         WHERE w.id = ${windowId}`
   );
-  const data = rows[0] as unknown as { organization_id: number }[];
-  return data[0]?.organization_id ? { organizationId: data[0].organization_id } : null;
+  const data = rows[0] as unknown as { organization_id: number; subject_type: "user" | "api"; subject_id: number }[];
+  return data[0]?.organization_id
+    ? { organizationId: data[0].organization_id, subjectType: data[0].subject_type, subjectId: Number(data[0].subject_id) }
+    : null;
+}
+
+/**
+ * Changing a USER's windows changes when that user may call APIs, so it follows
+ * the same rule as editing the user (see authz.ts): an org_admin can't change a
+ * global_admin's or a peer org_admin's windows. API windows only need the org check.
+ */
+async function ensureWindowSubjectAccess(authUser: AuthUser, subjectType: "user" | "api", subjectId: number) {
+  if (subjectType !== "user") {
+    return null;
+  }
+  const target = await loadTargetUser(subjectId);
+  if (!target) {
+    return { error: buildError("NOT_FOUND", "Subject not found"), status: 404 };
+  }
+  return checkUserManagement(authUser, target);
 }
 
 function ensureWindowAccess(authUser: AuthUser, organizationId: number) {
@@ -117,6 +138,8 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       if (!organizationId) { set.status = 404; return buildError("NOT_FOUND", "Subject not found"); }
       const accessError = ensureWindowAccess(authUser, organizationId);
       if (accessError) { set.status = accessError.status; return accessError.error; }
+      const subjectError = await ensureWindowSubjectAccess(authUser, body.subjectType, body.subjectId);
+      if (subjectError) { set.status = subjectError.status; return subjectError.error; }
       const timeError = validateTimes(body.startTime, body.endTime);
       if (timeError) { set.status = 400; return buildError("INVALID_TIME", timeError); }
       const now = nowUtc();
@@ -159,6 +182,8 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       if (!scope) { set.status = 404; return buildError("NOT_FOUND", "Window not found"); }
       const accessError = ensureWindowAccess(authUser, scope.organizationId);
       if (accessError) { set.status = accessError.status; return accessError.error; }
+      const subjectError = await ensureWindowSubjectAccess(authUser, scope.subjectType, scope.subjectId);
+      if (subjectError) { set.status = subjectError.status; return subjectError.error; }
       const timeError = validateTimes(body.startTime, body.endTime);
       if (timeError) { set.status = 400; return buildError("INVALID_TIME", timeError); }
 
@@ -203,6 +228,8 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     if (!scope) { set.status = 404; return buildError("NOT_FOUND", "Window not found"); }
     const accessError = ensureWindowAccess(authUser, scope.organizationId);
     if (accessError) { set.status = accessError.status; return accessError.error; }
+    const subjectError = await ensureWindowSubjectAccess(authUser, scope.subjectType, scope.subjectId);
+    if (subjectError) { set.status = subjectError.status; return subjectError.error; }
     await db.execute(sql`UPDATE access_windows SET is_active = 0 WHERE id = ${windowId}`);
     await logAudit({
       organizationId: scope.organizationId,
@@ -224,6 +251,8 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     if (!scope) { set.status = 404; return buildError("NOT_FOUND", "Window not found"); }
     const accessError = ensureWindowAccess(authUser, scope.organizationId);
     if (accessError) { set.status = accessError.status; return accessError.error; }
+    const subjectError = await ensureWindowSubjectAccess(authUser, scope.subjectType, scope.subjectId);
+    if (subjectError) { set.status = subjectError.status; return subjectError.error; }
     await db.execute(sql`UPDATE access_windows SET is_active = 1 WHERE id = ${windowId}`);
     await logAudit({
       organizationId: scope.organizationId,
