@@ -3,6 +3,10 @@
 ALTER TABLE users
   ADD COLUMN IF NOT EXISTS must_change_password TINYINT(1) NOT NULL DEFAULT 0;
 --> statement-breakpoint
+-- An existing bootstrap admin may still use the password from the env file, so
+-- it must pick a new one at its next login. Runs once, with this migration.
+UPDATE users SET must_change_password = 1 WHERE username = 'global-admin';
+--> statement-breakpoint
 -- Auth events (failed logins for unknown usernames, rate-limit hits) have no
 -- acting user, and sometimes no organization.
 ALTER TABLE audit_logs

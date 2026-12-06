@@ -1,4 +1,4 @@
-import { config } from "./config";
+import { bootstrapPasswordProblem, config } from "./config";
 import { hashPassword } from "./auth";
 import { query, type QueryValue } from "./db/index";
 import { SAST_TZ, reportBasePathOverlaps } from "./access";
@@ -108,7 +108,12 @@ export async function ensureBootstrapAdmin(
     throw new Error("Missing global_admin role or active user status");
   }
 
-  const passwordHash = await deps.hashPassword(options.password ?? config.bootstrapPassword);
+  const bootstrapPassword = options.password ?? config.bootstrapPassword;
+  const problem = bootstrapPasswordProblem(bootstrapPassword);
+  if (problem) {
+    throw new Error(`Cannot create '${BOOTSTRAP_USERNAME}': ${problem}`);
+  }
+  const passwordHash = await deps.hashPassword(bootstrapPassword);
   const now = nowUtc();
   await deps.query(
     "INSERT INTO users (username, password_hash, organization_id, role_id, status_id, must_change_password, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
@@ -122,7 +127,8 @@ export async function ensureBootstrapAdmin(
     actionCode: "BOOTSTRAP_ADMIN_CREATE",
     entityName: "user",
     entityId: userId,
-    metadata: { username: BOOTSTRAP_USERNAME, mustChangePassword: true }
+    // Not "mustChangePassword": keys containing "password" are redacted.
+    metadata: { username: BOOTSTRAP_USERNAME, forcedChange: true }
   });
   console.log(`Created bootstrap user '${BOOTSTRAP_USERNAME}'; it must change its password at first login.`);
   return "created";

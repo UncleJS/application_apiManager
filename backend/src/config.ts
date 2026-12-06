@@ -85,7 +85,9 @@ export const config = {
   docsEnabled: process.env.DOCS_ENABLED === "true",
   // ── Phase 2 hardening limits (checked by validateConfig below) ──────────────
   adminMaxRequestBytes: Number.parseInt(process.env.ADMIN_MAX_REQUEST_BYTES ?? "1048576", 10),
-  proxyMaxConcurrency: Number.parseInt(process.env.PROXY_MAX_CONCURRENCY ?? "16", 10),
+  proxyMaxConcurrency: Number.parseInt(process.env.PROXY_MAX_CONCURRENCY ?? "64", 10),
+  // Whole-body deadline for a proxied request body; slower uploads get 408.
+  proxyBodyTimeoutMs: Number.parseInt(process.env.PROXY_BODY_TIMEOUT_MS ?? "15000", 10),
   sessionTouchIntervalSeconds: Number.parseInt(process.env.SESSION_TOUCH_INTERVAL_SECONDS ?? "60", 10),
   sessionPurgeIntervalSeconds: Number.parseInt(process.env.SESSION_PURGE_INTERVAL_SECONDS ?? "3600", 10),
   // Public gateway origin, refused as a proxy target (loop guard). Optional.
@@ -115,6 +117,7 @@ export function validateConfig(cfg: AppConfig): string[] {
     ["PROXY_TIMEOUT_MS", cfg.proxyTimeoutMs, 100, 600_000],
     ["ADMIN_MAX_REQUEST_BYTES", cfg.adminMaxRequestBytes, 1024, 104_857_600],
     ["PROXY_MAX_CONCURRENCY", cfg.proxyMaxConcurrency, 1, 10_000],
+    ["PROXY_BODY_TIMEOUT_MS", cfg.proxyBodyTimeoutMs, 100, 600_000],
     ["SESSION_TOUCH_INTERVAL_SECONDS", cfg.sessionTouchIntervalSeconds, 0, 3600],
     ["SESSION_PURGE_INTERVAL_SECONDS", cfg.sessionPurgeIntervalSeconds, 60, 604_800]
   ];
@@ -126,11 +129,12 @@ export function validateConfig(cfg: AppConfig): string[] {
   if (Number.isInteger(cfg.port) && cfg.port === cfg.gatewayPort) {
     errors.push("PORT and GATEWAY_PORT must differ");
   }
-  if (cfg.bootstrapAdmin && cfg.bootstrapPassword.length < MIN_BOOTSTRAP_PASSWORD_LENGTH) {
-    errors.push(`BOOTSTRAP_ADMIN_PASSWORD must be at least ${MIN_BOOTSTRAP_PASSWORD_LENGTH} characters`);
-  }
-  if (cfg.bootstrapAdmin && Buffer.byteLength(cfg.bootstrapPassword, "utf8") > 72) {
-    errors.push("BOOTSTRAP_ADMIN_PASSWORD must be at most 72 bytes (the bcrypt limit)");
+  if (
+    Number.isInteger(cfg.sessionTouchIntervalSeconds) &&
+    Number.isInteger(cfg.sessionIdleSeconds) &&
+    cfg.sessionTouchIntervalSeconds * 2 > cfg.sessionIdleSeconds
+  ) {
+    errors.push("SESSION_TOUCH_INTERVAL_SECONDS must be at most half of SESSION_IDLE_SECONDS");
   }
   for (const [name, value] of [["CORS_ORIGIN", cfg.adminOrigin], ["GATEWAY_ORIGIN", cfg.gatewayOrigin]] as const) {
     if (!value) {
@@ -145,9 +149,37 @@ export function validateConfig(cfg: AppConfig): string[] {
   return errors;
 }
 
+/**
+ * Problems with the bootstrap password, or null. Enforced only when bootstrap
+ * actually creates the account; at startup a bad value is just a warning,
+ * because an install that already has an admin never uses it.
+ */
+export function bootstrapPasswordProblem(password: string): string | null {
+  if (password.length < MIN_BOOTSTRAP_PASSWORD_LENGTH) {
+    return `BOOTSTRAP_ADMIN_PASSWORD must be at least ${MIN_BOOTSTRAP_PASSWORD_LENGTH} characters`;
+  }
+  if (Buffer.byteLength(password, "utf8") > 72) {
+    return "BOOTSTRAP_ADMIN_PASSWORD must be at most 72 bytes (the bcrypt limit)";
+  }
+  return null;
+}
+
+/** Non-fatal startup warnings. */
+export function configWarnings(cfg: AppConfig): string[] {
+  const warnings: string[] = [];
+  const problem = cfg.bootstrapAdmin ? bootstrapPasswordProblem(cfg.bootstrapPassword) : null;
+  if (problem) {
+    warnings.push(`${problem}; bootstrap will refuse to create global-admin with it`);
+  }
+  return warnings;
+}
+
 export function assertValidConfig(cfg: AppConfig = config): void {
   const errors = validateConfig(cfg);
   if (errors.length > 0) {
     throw new Error(`Invalid configuration:\n- ${errors.join("\n- ")}`);
+  }
+  for (const warning of configWarnings(cfg)) {
+    console.warn(`WARN ${warning}`);
   }
 }
