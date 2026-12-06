@@ -19,6 +19,7 @@
 - [Environment variables](#environment-variables)
 - [Ports](#ports)
 - [Reverse proxy usage](#reverse-proxy-usage)
+- [Base path ownership](#base-path-ownership)
 - [Reports date range](#reports-date-range)
 - [Access windows schema note](#access-windows-schema-note)
 - [TLS](#tls)
@@ -214,6 +215,37 @@ Example 4 (restricted API):
 Notes:
 - The API must be enabled and within its allowed hours (unless global admin).
 - Users can only access APIs in their org that are assigned to them.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Base path ownership
+A base path belongs to one organisation. Matching is exact and case-sensitive: a request path matches `base_path` only when it equals it or continues with `/`, and the longest match wins.
+
+Rules enforced on API create and update:
+- A base path may not equal, contain, or sit inside a base path of **another** organisation. This comparison ignores case, so `/ACME/orders` is refused next to `/acme/orders`. The 409 response never names the other API.
+- Nesting inside the **same** organisation is allowed (`/acme/orders` and `/acme/orders/v2`).
+- Archived APIs keep their paths.
+- The check only runs when the base path or the owning organisation actually changes. The check and the write run under the MariaDB named lock `api_base_path`, so concurrent requests cannot both pass it. If the lock can't be taken within 5 seconds, the API returns 503 and the change can be retried.
+
+Overlaps that already exist (created before these checks, or written straight to the database):
+- At startup the backend logs one `WARN base-path overlap across orgs` line per pair, with both API ids and organisations.
+- The gateway refuses a request whose longest match belongs to a different organisation than a shorter matching base path. It answers 403 `BASE_PATH_OWNERSHIP_CONFLICT`, records the request against the outer (namespace-owning) API, and logs a `WARN base-path ownership conflict` line.
+- To fix an overlap, a global admin changes the base path of one of the two APIs, or archives and renames it.
+
+To list the overlapping pairs by hand (`JOB` installs use the `-<slug>` container suffix):
+
+```bash
+podman exec -i api-manager-mariadb sh -c 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" api_manager' <<'SQL'
+SELECT a.id AS outer_api_id, a.organization_id AS outer_org_id, a.base_path AS outer_path,
+       b.id AS inner_api_id, b.organization_id AS inner_org_id, b.base_path AS inner_path
+FROM api_definitions a
+JOIN api_definitions b
+  ON a.organization_id <> b.organization_id
+ AND ((LOWER(a.base_path) = LOWER(b.base_path) AND a.id < b.id)
+      OR LEFT(LOWER(b.base_path), CHAR_LENGTH(a.base_path) + 1) = CONCAT(LOWER(a.base_path), '/'))
+ORDER BY a.id, b.id;
+SQL
+```
 
 [↑ Back to TOC](#table-of-contents)
 

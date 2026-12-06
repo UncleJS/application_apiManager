@@ -368,6 +368,9 @@ async function authorize(
   reason?: { code: string; status: number; message: string; details?: Record<string, unknown> };
   user: UserRecord | null;
 }> {
+  if (api.ownership_conflict) {
+    return { allowed: false, reason: { code: "BASE_PATH_OWNERSHIP_CONFLICT", status: 403, message: "API path ownership conflict" }, user: null };
+  }
   let user: UserRecord | null = null;
   // Gateway auth is bearer-only. The admin session cookie is host-only to the
   // admin origin and is deliberately never accepted here, so a browser visiting

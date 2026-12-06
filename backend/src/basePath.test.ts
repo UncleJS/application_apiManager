@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   basePathCandidates,
   basePathsOverlap,
+  findCrossOrgOverlaps,
   hasCrossOrgConflict,
+  selectGatewayMatch,
   pathMatchesBasePath,
   pickLongestMatch
 } from "./basePath";
@@ -98,5 +100,45 @@ describe("cross-org ownership", () => {
 
   test("the API being updated is excluded from its own check", () => {
     expect(hasCrossOrgConflict("/acme/orders", 20, existing, 1)).toBe(false);
+  });
+});
+
+describe("findCrossOrgOverlaps", () => {
+  test("lists each cross-org pair once, shorter path as outer", () => {
+    const rows = [
+      { id: 1, organization_id: 10, base_path: "/acme/orders/v1" },
+      { id: 2, organization_id: 20, base_path: "/acme/orders" },
+      { id: 3, organization_id: 10, base_path: "/acme/orders/v2" },
+      { id: 4, organization_id: 30, base_path: "/Acme/Orders" },
+      { id: 5, organization_id: 10, base_path: "/acme/other" }
+    ];
+    const pairs = findCrossOrgOverlaps(rows).map((p) => [p.outer.id, p.inner.id]);
+    expect(pairs).toEqual([[2, 1], [4, 1], [2, 3], [2, 4], [4, 3]]);
+  });
+
+  test("same-org nesting is not reported", () => {
+    expect(
+      findCrossOrgOverlaps([
+        { id: 1, organization_id: 10, base_path: "/acme" },
+        { id: 2, organization_id: 10, base_path: "/acme/orders" }
+      ])
+    ).toEqual([]);
+  });
+});
+
+describe("selectGatewayMatch", () => {
+  const rows = [
+    { id: 1, organization_id: 10, base_path: "/acme" },
+    { id: 2, organization_id: 10, base_path: "/acme/orders" },
+    { id: 3, organization_id: 20, base_path: "/acme/orders/v1" }
+  ];
+
+  test("longest match, no conflict when every matching ancestor shares its org", () => {
+    expect(selectGatewayMatch("/acme/orders/2", rows)).toEqual({ match: rows[1], conflict: null });
+    expect(selectGatewayMatch("/nope", rows)).toEqual({ match: null, conflict: null });
+  });
+
+  test("a foreign longest match under another org's ancestor is a conflict, outermost owner reported", () => {
+    expect(selectGatewayMatch("/acme/orders/v1/x", rows)).toEqual({ match: rows[2], conflict: rows[0] });
   });
 });

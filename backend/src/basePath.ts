@@ -15,6 +15,10 @@
  *   `/acme/orders/v2`); the longest match routes the request.
  * - Archived (disabled) APIs keep their ownership: unarchiving must not create an
  *   overlap, and an org keeps its namespace while an API is temporarily off.
+ * - Overlaps that predate these checks (or were written straight to the DB) are
+ *   reported at startup (findCrossOrgOverlaps), and the gateway refuses a request
+ *   whose longest match belongs to a different org than a shorter matching
+ *   ancestor instead of routing it to the nested foreign API (selectGatewayMatch).
  */
 
 /** Matches the `base_path VARCHAR(200)` column. Longer prefixes can't be stored. */
@@ -85,4 +89,48 @@ export function hasCrossOrgConflict(
       Number(row.organization_id) !== Number(organizationId) &&
       basePathsOverlap(basePath, row.base_path)
   );
+}
+
+/** One cross-org overlapping pair, `outer` being the shorter (or equal) path. */
+export type BasePathOverlap<T extends BasePathOwner = BasePathOwner> = { outer: T; inner: T };
+
+/**
+ * Every pair of base paths owned by different organizations that overlap
+ * (equal or nested, ignoring case). Used to report overlaps that already exist.
+ */
+export function findCrossOrgOverlaps<T extends BasePathOwner>(rows: T[]): BasePathOverlap<T>[] {
+  const pairs: BasePathOverlap<T>[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    for (let j = i + 1; j < rows.length; j += 1) {
+      const a = rows[i];
+      const b = rows[j];
+      if (Number(a.organization_id) === Number(b.organization_id) || !basePathsOverlap(a.base_path, b.base_path)) {
+        continue;
+      }
+      pairs.push(a.base_path.length <= b.base_path.length ? { outer: a, inner: b } : { outer: b, inner: a });
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Gateway routing decision for `pathname`.
+ * - `match`: the longest exact match, or null.
+ * - `conflict`: set when a shorter matching ancestor belongs to a different org
+ *   than `match`; it is the outermost such ancestor (the namespace owner). The
+ *   request must then be refused rather than routed to `match`.
+ */
+export function selectGatewayMatch<T extends { organization_id: number; base_path: string }>(
+  pathname: string,
+  rows: T[]
+): { match: T | null; conflict: T | null } {
+  const matches = rows
+    .filter((row) => pathMatchesBasePath(pathname, row.base_path))
+    .sort((a, b) => a.base_path.length - b.base_path.length);
+  if (matches.length === 0) {
+    return { match: null, conflict: null };
+  }
+  const match = matches[matches.length - 1];
+  const conflict = matches.find((row) => Number(row.organization_id) !== Number(match.organization_id)) ?? null;
+  return { match, conflict };
 }

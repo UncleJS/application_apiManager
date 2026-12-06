@@ -1,6 +1,12 @@
 import { DateTime } from "luxon";
 import { query } from "./db/index";
-import { basePathCandidates, pickLongestMatch } from "./basePath";
+import {
+  basePathCandidates,
+  findCrossOrgOverlaps,
+  selectGatewayMatch,
+  type BasePathOverlap,
+  type BasePathOwner
+} from "./basePath";
 
 export type ApiDefinition = {
   id: number;
@@ -11,6 +17,8 @@ export type ApiDefinition = {
   is_public: number;
   is_enabled: number;
   always_on: number;
+  /** Set by getMatchingApi when the path crosses a cross-org overlap; the request must be refused. */
+  ownership_conflict?: boolean;
 };
 
 export type UserRecord = {
@@ -114,5 +122,34 @@ export async function getMatchingApi(pathname: string): Promise<ApiDefinition | 
      WHERE base_path IN (${placeholders})`,
     candidates
   );
-  return pickLongestMatch(pathname, rows ?? []);
+  const { match, conflict } = selectGatewayMatch(pathname, rows ?? []);
+  if (match && conflict) {
+    // A pre-existing cross-org overlap: never route the outer org's traffic to a
+    // nested API of another org. Return the namespace owner flagged so the proxy
+    // denies with BASE_PATH_OWNERSHIP_CONFLICT (logged against the owner).
+    console.warn(
+      `WARN base-path ownership conflict: request ${JSON.stringify(pathname)} matched api ${match.id} (org ${match.organization_id}) ` +
+        `inside api ${conflict.id} (org ${conflict.organization_id}); request refused`
+    );
+    return { ...conflict, ownership_conflict: true };
+  }
+  return match;
+}
+
+/**
+ * Cross-org base-path overlaps already in the database (equal or nested,
+ * ignoring case; archived APIs included). Create/update refuse new ones, but
+ * rows from before that check, or written straight to the DB, can remain.
+ * Each pair is logged as a WARN. Same query as in docs/operations.md.
+ */
+export async function reportBasePathOverlaps(): Promise<BasePathOverlap[]> {
+  const rows = await query<BasePathOwner[]>("SELECT id, organization_id, base_path FROM api_definitions ORDER BY id");
+  const overlaps = findCrossOrgOverlaps(rows ?? []);
+  for (const { outer, inner } of overlaps) {
+    console.warn(
+      `WARN base-path overlap across orgs: api ${outer.id} (org ${outer.organization_id}, ${JSON.stringify(outer.base_path)}) ` +
+        `and api ${inner.id} (org ${inner.organization_id}, ${JSON.stringify(inner.base_path)})`
+    );
+  }
+  return overlaps;
 }

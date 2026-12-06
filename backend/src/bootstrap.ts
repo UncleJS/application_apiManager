@@ -1,7 +1,7 @@
 import { config } from "./config";
 import { hashPassword } from "./auth";
 import { query, type QueryValue } from "./db/index";
-import { SAST_TZ } from "./access";
+import { SAST_TZ, reportBasePathOverlaps } from "./access";
 import { nowUtc } from "./utils/datetime";
 import { assertSeedPassword } from "./utils/seedGuard";
 
@@ -116,5 +116,16 @@ export async function runBootstrap(): Promise<void> {
   if (seedRequested && seedAllowed && config.seedAccessLogs) {
     const { seedAccessLogs } = await import("./scripts/seed");
     await seedAccessLogs(SAST_TZ);
+  }
+
+  // Report cross-org base-path overlaps left over from before ownership checks.
+  // Detection only: it never blocks startup, and the gateway refuses affected requests.
+  try {
+    const overlaps = await reportBasePathOverlaps();
+    if (overlaps.length > 0) {
+      console.warn(`WARN ${overlaps.length} cross-org base-path overlap(s) found; see docs/operations.md`);
+    }
+  } catch (error) {
+    console.warn("WARN base-path overlap check failed:", error instanceof Error ? error.message : error);
   }
 }
