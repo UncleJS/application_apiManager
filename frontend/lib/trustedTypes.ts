@@ -56,14 +56,18 @@ export function trustedTypesDirectives(): string[] {
  * The script is inlined in an HTML <script>, so it must never contain
  * "</script" or "<!--" itself (hence "<\/script>" in the JS string).
  */
-export function trustedTypesPolicyScript(mode: TrustedTypesMode = TRUSTED_TYPES_MODE): string {
+export function trustedTypesPolicyScript(
+  mode: TrustedTypesMode = TRUSTED_TYPES_MODE,
+  dev: boolean = process.env.NODE_ENV === "development"
+): string {
   if (mode === "off") return "";
   return (
     `try{if(window.trustedTypes&&trustedTypes.createPolicy){` +
     `var s=document.currentScript,own=s&&s.text||"";` +
     `trustedTypes.createPolicy("default",{` +
     `createHTML:function(h){return h==="<script><\\/script>"||(own!==""&&h===own)?h:null},` +
-    `createScript:function(){return null},` +
+    // Dev only: Turbopack/React refresh run eval()-ed module code.
+    `createScript:`+(dev?"function(s){return s}":"function(){return null}")+`,` +
     `createScriptURL:function(u){var x;try{x=new URL(u,location.href)}catch(e){return null}` +
     `return x.origin===location.origin&&x.pathname.indexOf("/_next/static/")===0?u:null}})}}catch(e){}`
   );

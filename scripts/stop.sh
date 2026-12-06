@@ -11,6 +11,6 @@ case "${1:-}" in
 esac
 
 step "Stopping api-manager$SFX services..."
-systemctl --user stop "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)" "$(svc dev)" || true
+systemctl --user stop "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)" "$(svc dev)" "$(svc dev-ui)" || true
 systemctl --user stop "$POD_SERVICE" || true
 green "Stopped."

@@ -18,11 +18,19 @@ function newNonce(): string {
  * scripts when it finds it in the request's CSP header. Trusted Types are part
  * of it unless lib/trustedTypes.ts switches them to report-only or off.
  */
-export function buildCsp(nonce: string, ttMode: TrustedTypesMode = TRUSTED_TYPES_MODE): string {
+export function buildCsp(
+  nonce: string,
+  ttMode: TrustedTypesMode = TRUSTED_TYPES_MODE,
+  dev: boolean = process.env.NODE_ENV === "development"
+): string {
   return [
     "default-src 'self'",
-    `script-src 'nonce-${nonce}' 'strict-dynamic' 'report-sample'`,
+    `script-src 'nonce-${nonce}' 'strict-dynamic' 'report-sample'${dev ? " 'unsafe-eval'" : ""}`,
     `style-src 'self' 'nonce-${nonce}' 'report-sample'`,
+    // `next dev` only (scripts/dev.sh --ui): eval for Turbopack module code, and the dev
+    // indicator and error overlay inject <style> elements and style
+    // attributes. Production (NODE_ENV=production) gets none of these.
+    ...(dev ? ["style-src-attr 'unsafe-inline'", "style-src-elem 'self' 'unsafe-inline'"] : []),
     "img-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self'",

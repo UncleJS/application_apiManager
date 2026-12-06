@@ -43,6 +43,7 @@
 - [Access windows schema note](#access-windows-schema-note)
 - [TLS and Caddy settings](#tls-and-caddy-settings)
 - [Admin UI security headers](#admin-ui-security-headers)
+- [Dev UI (next dev)](#dev-ui-next-dev)
 
 ## Quickstart (Podman Quadlet)
 1. Copy `.env.example` to `.env`.
@@ -166,7 +167,7 @@ flowchart BT
   be -.->|"Wants + After"| db
   pma -.->|"Wants + After"| db
   fe -.->|"Wants + After"| be
-  edge -.->|"Wants + After"| fe
+  edge -.->|"After only"| fe
   edge -.->|"Wants + After"| be
   db -->|"Requires + After"| dbvol
   edge -->|"Requires + After"| caddyvol
@@ -180,7 +181,7 @@ Thick arrows carry a stop or restart from the pod to the containers. Dotted arro
 | MariaDB | `Requires=` + `After=` pod; `BindsTo=` + `After=` pod (Quadlet) | `BindsTo=` + `After=` pod (Quadlet) only |
 | Backend | `Requires=` + `After=` MariaDB; `BindsTo=` pod | `Wants=` + `After=` MariaDB; `BindsTo=` pod; `StartWithPod=false` |
 | Frontend | `Requires=` + `After=` backend; `BindsTo=` pod | `Wants=` + `After=` backend; `BindsTo=` pod; `StartWithPod=false` |
-| Edge | `Requires=` + `After=` frontend; `BindsTo=` pod | `Wants=` + `After=` frontend and backend; `BindsTo=` pod; `StartWithPod=false` |
+| Edge | `Requires=` + `After=` frontend; `BindsTo=` pod | `Wants=` + `After=` backend, `After=` only frontend (so starting it never ends a dev UI); `BindsTo=` pod; `StartWithPod=false` |
 | phpMyAdmin | `Requires=` + `After=` MariaDB; `BindsTo=` pod | `Wants=` + `After=` MariaDB; `BindsTo=` pod; `StartWithPod=false` |
 
 Before, `Requires=` passed every stop and restart down the chain MariaDB → backend → frontend → edge. Restarting MariaDB restarted the whole app, and restarting the backend restarted the frontend and the edge.
@@ -759,6 +760,25 @@ A window is a day of week plus `start_time` and `end_time`, in the wall-clock ti
 - **Sign-out.** A successful `POST /api/auth/logout` also gets `Clear-Site-Data: "cache"`, which drops this origin's HTTP cache. It does not send `"cookies"` (that clears cookies for the whole registrable domain; the backend already expires its own session cookie) or `"storage"` (that would wipe the saved theme).
 - **Other headers** on the admin host: `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin` and a `Permissions-Policy` that turns off unused browser features, on top of `nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY` on every site.
 - **Error pages.** The app has its own `not-found` and `global-error` pages styled with classes, because Next's built-in ones use inline style attributes that the CSP blocks.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Dev UI (next dev)
+`scripts/dev.sh --ui` runs `next dev` for the admin UI against the installed, running stack:
+
+```mermaid
+flowchart LR
+  B[Browser] -->|https admin.localhost:1100| C[Caddy edge]
+  C -->|/api/*| K[backend :3001]
+  C -->|everything else| D["dev UI :3000 (next dev)"]
+  F[production frontend :3000] -. stopped while dev UI runs .- D
+```
+
+- **How.** `quadlet/api-manager-dev-ui.container` joins the app pod, listens on 3000 (the frontend's port) and has `Conflicts=` the frontend unit, so starting one stops the other. It runs the dev image (`Containerfile.dev`, non-root, all capabilities dropped, no `.env`, no secrets). `scripts/dev.sh --ui` installs the unit, rebuilds the image and starts it. Anything that starts the production frontend ends the dev UI: `scripts/dev.sh --ui-stop`, `scripts/start.sh`, `scripts/restart.sh` (no arguments, and `frontend`), `scripts/rebuild.sh frontend` and `scripts/install.sh` (which lists the stop in its summary). Starting or restarting the edge does not (it only has `After=` the frontend). The unit is installed by `dev.sh --ui` only, never by `install.sh`; `uninstall.sh`, `stop.sh` and `logs.sh dev-ui` know it.
+- **Why behind Caddy, not a rewrite.** The backend's CSRF check wants `Origin` to equal the admin origin, and the session cookie is a `Secure`, host-only `__Host-` cookie of the admin host. Serving `next dev` at its own port with `/api` rewrites would change both. Behind Caddy the browser uses `https://admin.localhost:<web port>`, so API paths, cookies and `Origin` are identical to production, and the production build contains no dev rewrite or proxy code.
+- **Edits.** Sources are copied into the image (no bind mounts); rerun `scripts/dev.sh --ui` after a change. HMR works between a browser and edits made inside the container only. `next.config.mjs` sets `allowedDevOrigins: ["admin.localhost"]`, which only `next dev` reads.
+- **What dev relaxes (and only in dev).** When `NODE_ENV=development` (set by `next dev`, never in a `next build`/`next start` production image), `frontend/proxy.ts` adds `'unsafe-eval'` to `script-src` plus `style-src-attr 'unsafe-inline'` and `style-src-elem 'self' 'unsafe-inline'`, and `frontend/lib/trustedTypes.ts` makes the `default` policy's `createScript` pass its input. Reason: Turbopack's dev runtime wraps modules in `eval()`, and the dev indicator and error overlay inject `<style>` elements and style attributes without the nonce. Trusted Types stay enforced in dev for script URLs and HTML, so app code that breaks them is still caught. The production CSP and policy are unchanged; `frontend/lib/trustedTypes.test.ts` checks that they contain no `unsafe-*` and refuse script text.
+- **Known dev noise.** The HMR WebSocket may be refused by a headless Chromium in a container with `ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`; in that case pages still work but do not hot-reload.
 
 [↑ Back to TOC](#table-of-contents)
 

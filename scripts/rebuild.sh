@@ -24,6 +24,10 @@ rebuild() {
   # Starting the pod (if it is down) brings up MariaDB only; the app units
   # start on their own (StartWithPod=false).
   systemctl --user start "$POD_SERVICE"
+  if [ "$what" = "frontend" ] \
+     && [ "$(systemctl --user is-active "$(svc dev-ui)" 2>/dev/null || true)" = "active" ]; then
+    yellow "  $(svc dev-ui) stopped, production frontend back"
+  fi
   systemctl --user restart "$(svc "$what")"
   wait_healthy "$ctr"
   green "  ${what^} rebuilt and restarted"

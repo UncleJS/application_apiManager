@@ -18,6 +18,7 @@ API gateway and admin console for managing proxied APIs with org-level access co
 - [Quickstart](#quickstart)
 - [Scripts](#scripts)
 - [Local Development](#local-development)
+  - [Dev UI (next dev)](#dev-ui-next-dev)
 - [Environment Variables](#environment-variables)
 - [Ports](#ports)
 - [Authentication](#authentication)
@@ -112,7 +113,7 @@ All lifecycle and helper scripts live in `scripts/`. They drive only `podman` an
 | `scripts/restart.sh [service...]` | Stop, then start everything; or restart only the named services (`mariadb`, `backend`, `frontend`, `edge`, `phpmyadmin`) |
 | `scripts/rebuild.sh [backend\|frontend]` | Rebuild images and restart only those services |
 | `scripts/uninstall.sh` | Remove services, containers, pod, repo-built images and build layers, unused base images and leftover state. Keeps volumes and Quadlet units unless `--purge` (asks you to type `YES` unless `JOB` is set) or `--remove-quadlets` is given. It ends with a leftover check and exits non-zero if anything that should be gone remains; with both flags nothing from the install is left. `JOB=<slug> PORT_OFFSET=<n>` targets a parallel job install |
-| `scripts/dev.sh` | Build the isolated dev container image and restart the dev unit |
+| `scripts/dev.sh [--ui\|--ui-stop]` | Build the isolated dev container image and restart the dev unit. `--ui` also runs `next dev` in the pod in place of the production frontend (see [Dev UI](#dev-ui-next-dev)); `--ui-stop` puts the frontend back |
 | `scripts/logs.sh [service]` | Follow service logs |
 | `scripts/seed.sh` | Run the one-shot seed |
 | `scripts/backup.sh` | Dump the database and archive Caddy's data into the backups volume (`--list` shows them) |
@@ -158,6 +159,14 @@ JOB=e2e PORT_OFFSET=3000 scripts/uninstall.sh --purge --remove-quadlets
 ```
 
 The suite changes the bootstrap admin's password to `E2E_ADMIN_NEW_PASSWORD` (12 characters to 64 bytes). If that is not set, `e2e/run.sh` generates one, saves it to `e2e/.last-admin-password` (mode 600, gitignored) and prints only that path, so the admin can still sign in after the run. It never replaces an existing file: if one is there, the run stops and asks you to reuse it with `E2E_ADMIN_NEW_PASSWORD="$(cat e2e/.last-admin-password)" JOB=e2e PORT_OFFSET=3000 e2e/run.sh`. The run fails on any CSP or Trusted Types violation or uncaught page error, seen in the page or reported to `/csp-report` in the frontend log, and also when the frontend log cannot be read. `uninstall.sh --purge` deletes `e2e/.last-admin-password` together with the database it belongs to; without `--purge` it is kept.
+
+### Dev UI (next dev)
+To work on the admin UI with `next dev` against the real backend, install and start the stack as usual, then:
+```bash
+scripts/dev.sh --ui        # builds the dev image, runs `next dev` in the pod instead of the production frontend
+scripts/dev.sh --ui-stop   # production frontend back
+```
+The dev UI is served at the usual admin URL (`https://admin.localhost:1100`), through the same Caddy as in production: `/api/*` goes to the backend, everything else to `next dev`. So the paths, the `__Host-` session cookie and the CSRF `Origin` check behave exactly as in production, and no rewrite or extra config exists in the production build. The sources are baked into the image (no bind mounts), so rerun `scripts/dev.sh --ui` after editing; HMR only reloads changes made inside the container. Details, and what dev relaxes in the CSP: [docs/operations.md](docs/operations.md#dev-ui-next-dev).
 
 [↑ Back to TOC](#table-of-contents)
 

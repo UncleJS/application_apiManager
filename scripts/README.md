@@ -330,15 +330,20 @@ Build the dev container image and restart the dev unit. Run this after any sourc
 2. Runs `systemctl --user daemon-reload`
 3. Builds `api-manager-dev:latest` from `Containerfile.dev` (`oven/bun:1.4.5-alpine`, `bun install --frozen-lockfile`)
 4. Restarts `api-manager-dev.service`
+5. With `--ui`: also installs and starts `api-manager-dev-ui.service` (see below)
 
 The dev container is isolated: it is not in the app pod (no MariaDB, no app ports), gets no `.env` and no secrets, and runs as the non-root `bun` user with all capabilities dropped, `NoNewPrivileges` and a 2 GiB memory limit. It sets `NODE_ENV=test` and `BOOTSTRAP_ADMIN=false` so the backend config loads without a password. It is for tests, type checks and tools.
 
 **Usage:**
 ```bash
-scripts/dev.sh
+scripts/dev.sh            # dev container only
+scripts/dev.sh --ui       # also run `next dev` in the app pod, replacing the production frontend
+scripts/dev.sh --ui-stop  # stop the dev UI, start the production frontend again
 ```
 
-**No options or arguments.**
+**Options:**
+- `--ui`: needs the stack installed and started (the pod must exist). Also copies `quadlet/api-manager-dev-ui.container` (`api-manager-dev-ui.service`, container `api-manager-dev-ui`) into the unit directory, and after the rebuild starts it. It joins the pod on port 3000 with `Conflicts=` the frontend unit, so the frontend stops. Caddy keeps routing `/api/*` to the backend and the rest to `next dev`, so the browser uses the usual admin URL with production's paths, cookies and CSRF `Origin`. `install.sh` never installs this unit; `stop.sh`, `uninstall.sh` and `logs.sh dev-ui` handle it. See [Dev UI](../docs/operations.md#dev-ui-next-dev).
+- `--ui-stop`: stops the dev UI and starts the production frontend (no rebuild).
 
 After the dev container is running, use `podman exec` to work inside it:
 
@@ -370,6 +375,7 @@ scripts/logs.sh mariadb          # tail mariadb only
 scripts/logs.sh edge             # tail Caddy (edge) only
 scripts/logs.sh phpmyadmin       # tail phpMyAdmin only
 scripts/logs.sh dev              # tail dev container only
+scripts/logs.sh dev-ui           # tail the next dev UI
 ```
 
 | Argument      | systemd unit                        |
@@ -381,6 +387,7 @@ scripts/logs.sh dev              # tail dev container only
 | `edge`        | `api-manager-edge.service`          |
 | `phpmyadmin`  | `api-manager-phpmyadmin.service`    |
 | `dev`         | `api-manager-dev.service`           |
+| `dev-ui`      | `api-manager-dev-ui.service`        |
 
 [↑ Back to TOC](#table-of-contents)
 

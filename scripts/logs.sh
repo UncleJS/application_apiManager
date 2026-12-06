@@ -17,7 +17,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 SERVICE="${1:-}"
 
 case "$SERVICE" in
-  backend|frontend|mariadb|edge|phpmyadmin|dev)
+  backend|frontend|mariadb|edge|phpmyadmin|dev|dev-ui)
     exec journalctl --user -u "$(svc "$SERVICE")" -f --no-hostname
     ;;
   "")
@@ -28,11 +28,11 @@ case "$SERVICE" in
       -f --no-hostname
     ;;
   -h|--help)
-    printf 'Usage: %s [backend|frontend|mariadb|edge|phpmyadmin|dev]\n' "$0"
+    printf 'Usage: %s [backend|frontend|mariadb|edge|phpmyadmin|dev|dev-ui]\n' "$0"
     exit 0
     ;;
   *)
-    printf 'Usage: %s [backend|frontend|mariadb|edge|phpmyadmin|dev]\n' "$0" >&2
+    printf 'Usage: %s [backend|frontend|mariadb|edge|phpmyadmin|dev|dev-ui]\n' "$0" >&2
     exit 1
     ;;
 esac

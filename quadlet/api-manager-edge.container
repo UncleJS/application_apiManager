@@ -2,10 +2,13 @@
 # Copyright (C) 2026 UncleJS
 [Unit]
 Description=API Manager - Caddy Edge Proxy
-# Ordering only (Wants= + After=): Caddy starts after the services it proxies,
-# but restarting either of them leaves it running (it answers 502 meanwhile).
+# Ordering: Caddy starts after the services it proxies, but restarting either of
+# them leaves it running (it answers 502 meanwhile). Only the backend is Wants=;
+# the frontend is After= only, so starting the edge never starts the frontend
+# and so never stops a dev UI (which Conflicts= with it). start.sh and install.sh
+# start the frontend explicitly; boot does via its WantedBy=default.target.
 # Pod= adds the only hard dependency (BindsTo= the pod service).
-Wants=api-manager-frontend.service api-manager-backend.service
+Wants=api-manager-backend.service
 After=api-manager-frontend.service api-manager-backend.service
 
 [Container]

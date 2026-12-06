@@ -324,7 +324,7 @@ else
 fi
 
 # Units older installs wrote that no longer exist in quadlet/.
-for stale in "api-manager-dev$SFX.container" "api-manager-dev$SFX.volume" \
+for stale in "api-manager-dev$SFX.volume" \
              "api-manager-tls$SFX.volume" "api-manager-jwt$SFX.volume"; do
   if [ -f "$SYSTEMD_DIR/$stale" ]; then
     rm -f "$SYSTEMD_DIR/$stale"
@@ -525,6 +525,10 @@ fi
 
 # ── app ───────────────────────────────────────────────────────────────────────
 step "Starting backend, frontend and edge"
+# Starting the frontend stops a running dev UI (Conflicts=): say so.
+if [ "$(systemctl --user is-active "$(svc dev-ui)" 2>/dev/null || true)" = "active" ]; then
+  RESTARTED+=("$(svc dev-ui) (stopped, production frontend back)")
+fi
 systemctl --user start "$(svc backend)" "$(svc frontend)" "$(svc edge)"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
   systemctl --user start "$(svc phpmyadmin)"

@@ -62,6 +62,7 @@ BASE_NAMES=(
   api-manager-edge
   api-manager-phpmyadmin
   api-manager-dev
+  api-manager-dev-ui
   api-manager-db
   api-manager-backups
   api-manager-caddy-config
@@ -80,6 +81,7 @@ CTR_FRONTEND="api-manager-frontend$SFX"
 CTR_EDGE="api-manager-edge$SFX"
 CTR_PHPMYADMIN="api-manager-phpmyadmin$SFX"
 CTR_DEV="api-manager-dev$SFX"
+CTR_DEV_UI="api-manager-dev-ui$SFX"
 # One-shot containers the scripts run (podman run --rm, named so a leftover
 # from an interrupted run is found and removed).
 CTR_MIGRATE="api-manager-migrate$SFX"
@@ -160,7 +162,7 @@ RUNTIME_ENV_FILE="$ROOT_DIR/.env.runtime"
 DEFAULT_ACCESS_WINDOW_TZ="Africa/Johannesburg"
 # Every container this install's units and scripts name (incl. the pod infra).
 all_containers() {
-  printf '%s\n' "$CTR_EDGE" "$CTR_FRONTEND" "$CTR_BACKEND" "$CTR_PHPMYADMIN" "$CTR_MARIADB" "$CTR_DEV" \
+  printf '%s\n' "$CTR_EDGE" "$CTR_FRONTEND" "$CTR_BACKEND" "$CTR_PHPMYADMIN" "$CTR_MARIADB" "$CTR_DEV" "$CTR_DEV_UI" \
     "$CTR_MIGRATE" "$CTR_SEED" "$CTR_BACKUP" "$CTR_SCAN" "$POD_NAME-infra"
 }
 
@@ -217,7 +219,7 @@ svc() { printf 'api-manager-%s%s.service\n' "$1" "$SFX"; }
 # Every systemd service this install's units generate (exact names).
 all_services() {
   local s v
-  for s in edge frontend backend phpmyadmin mariadb dev; do svc "$s"; done
+  for s in edge frontend backend phpmyadmin mariadb dev dev-ui; do svc "$s"; done
   printf '%s\n' "$POD_SERVICE"
   for v in "${VOLUMES[@]}"; do printf '%s-volume.service\n' "$v"; done
 }

@@ -7,7 +7,7 @@ import { TRUSTED_TYPES_MODE, trustedTypesDirectives, trustedTypesPolicyScript, t
 type Policy = { createHTML: (s: string) => unknown; createScript: (s: string) => unknown; createScriptURL: (s: string) => unknown };
 
 /** Run the inline policy script against a stub trustedTypes and return the policy it created. */
-function loadPolicy(mode: TrustedTypesMode, inlineText?: string): { name?: string; policy?: Policy } {
+function loadPolicy(mode: TrustedTypesMode, inlineText?: string, dev = false): { name?: string; policy?: Policy } {
   const created: { name?: string; policy?: Policy } = {};
   const trustedTypes = {
     createPolicy(name: string, policy: Policy) {
@@ -15,7 +15,7 @@ function loadPolicy(mode: TrustedTypesMode, inlineText?: string): { name?: strin
       created.policy = policy;
     },
   };
-  const script = trustedTypesPolicyScript(mode);
+  const script = trustedTypesPolicyScript(mode, dev);
   const window = { trustedTypes };
   const location = { href: "https://admin.localhost:1100/users", origin: "https://admin.localhost:1100" };
   const document = { currentScript: { text: inlineText ?? script } };
@@ -83,7 +83,30 @@ describe("Trusted Types", () => {
   });
 });
 
+describe("dev relaxations (next dev only)", () => {
+  test("production policy refuses script text; dev lets eval()-ed module code through", () => {
+    expect(loadPolicy("enforce").policy!.createScript("1+1")).toBeNull();
+    expect(loadPolicy("enforce", undefined, true).policy!.createScript("1+1")).toBe("1+1");
+    // other sinks stay strict in dev
+    expect(loadPolicy("enforce", undefined, true).policy!.createHTML("<img onerror=1>")).toBeNull();
+  });
+
+  test("production CSP has no eval or inline-style relaxations", () => {
+    const prod = buildCsp("abc", "enforce", false);
+    expect(prod).not.toMatch(/unsafe-/);
+    const dev = buildCsp("abc", "enforce", true);
+    expect(dev).toContain("'unsafe-eval'");
+    expect(dev).toContain("style-src-elem 'self' 'unsafe-inline'");
+  });
+});
+
 describe("proxy CSP", () => {
+  test("style-src-attr is dev-only; the production policy has none", () => {
+    expect(buildCsp("abc", "enforce", false)).not.toContain("style-src-attr");
+    expect(buildCsp("abc")).not.toContain("style-src-attr");
+    expect(buildCsp("abc", "enforce", true)).toContain("; style-src-attr 'unsafe-inline';");
+  });
+
   test("enforce: Trusted Types in the enforced header, no report-only header", () => {
     const csp = buildCsp("abc");
     expect(csp).toContain("; require-trusted-types-for 'script'; trusted-types default;");
