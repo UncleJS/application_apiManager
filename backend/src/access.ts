@@ -1,5 +1,6 @@
 import { DateTime } from "luxon";
 import { query } from "./db/index";
+import { basePathCandidates, pickLongestMatch } from "./basePath";
 
 export type ApiDefinition = {
   id: number;
@@ -99,17 +100,19 @@ export async function isWithinWindows(subjectType: "user" | "api", subjectId: nu
 }
 
 export async function getMatchingApi(pathname: string): Promise<ApiDefinition | null> {
-  const rows = await query<ApiDefinition[]>(
-    `SELECT *
-     FROM api_definitions
-     WHERE ? = base_path
-       OR ? LIKE CONCAT(base_path, '/%')
-     ORDER BY LENGTH(base_path) DESC
-     LIMIT 1`,
-    [pathname, pathname]
-  );
-  if (!rows || rows.length === 0) {
+  // Load only rows whose base_path is one of the path's prefixes (parameterised
+  // IN list, no LIKE wildcards), then pick the longest exact, case-sensitive
+  // match in code, so neither `_`/`%` nor the column collation can widen a match.
+  const candidates = basePathCandidates(pathname);
+  if (candidates.length === 0) {
     return null;
   }
-  return rows[0];
+  const placeholders = candidates.map(() => "?").join(", ");
+  const rows = await query<ApiDefinition[]>(
+    `SELECT id, organization_id, name, base_path, target_url, is_public, is_enabled, always_on
+     FROM api_definitions
+     WHERE base_path IN (${placeholders})`,
+    candidates
+  );
+  return pickLongestMatch(pathname, rows ?? []);
 }

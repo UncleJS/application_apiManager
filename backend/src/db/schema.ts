@@ -10,8 +10,17 @@ import {
   text,
   index,
   uniqueIndex,
-  foreignKey
+  foreignKey,
+  customType
 } from "drizzle-orm/mysql-core";
+
+// VARCHAR(200) with a binary collation: exact, case-sensitive comparisons and
+// unique index (migration 0003). Drizzle's varchar() has no collation option.
+const binaryVarchar200 = customType<{ data: string }>({
+  dataType() {
+    return "varchar(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";
+  }
+});
 
 // ── lookup tables ─────────────────────────────────────────────────────────────
 
@@ -134,7 +143,7 @@ export const apiDefinitions = mysqlTable(
     id: int("id").autoincrement().primaryKey(),
     organizationId: int("organization_id").notNull(),
     name: varchar("name", { length: 120 }).notNull(),
-    basePath: varchar("base_path", { length: 200 }).notNull(),
+    basePath: binaryVarchar200("base_path").notNull(),
     targetUrl: varchar("target_url", { length: 500 }).notNull(),
     isPublic: tinyint("is_public").notNull().default(0),
     isEnabled: tinyint("is_enabled").notNull().default(1),

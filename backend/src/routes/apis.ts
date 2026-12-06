@@ -9,6 +9,7 @@ import { requireRole } from "../middleware/requireRole";
 import { assertSafeTargetUrl } from "../utils/network";
 import { query, type QueryValue } from "../db/index";
 import { resolveListLimit } from "../utils/listLimit";
+import { hasCrossOrgConflict, type BasePathOwner } from "../basePath";
 import type { ProtectedContext } from "../types/http";
 import { ApiList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -59,6 +60,35 @@ async function getApiOrganizationId(apiId: number): Promise<number | null> {
   return data[0]?.organization_id ?? null;
 }
 
+async function getApiBasePath(apiId: number): Promise<string | null> {
+  const rows = await query<{ base_path: string }[]>("SELECT base_path FROM api_definitions WHERE id = ?", [apiId]);
+  return rows?.[0]?.base_path ?? null;
+}
+
+// One message for every ownership conflict, so a 409 never reveals which base
+// paths other organizations use.
+const BASE_PATH_CONFLICT_MESSAGE = "Base path conflicts with an existing API";
+
+/**
+ * True when `basePath` for `organizationId` would equal, contain or sit inside a
+ * base path owned by another organization (archived APIs included). See
+ * basePath.ts for the rules. The API table is small (admin-managed), so other
+ * orgs' paths are loaded and compared in code rather than with SQL LIKE.
+ */
+async function basePathConflicts(basePath: string, organizationId: number, excludeApiId?: number): Promise<boolean> {
+  const rows = await query<BasePathOwner[]>(
+    "SELECT id, organization_id, base_path FROM api_definitions WHERE organization_id <> ?",
+    [organizationId]
+  );
+  return hasCrossOrgConflict(basePath, organizationId, rows ?? [], excludeApiId);
+}
+
+// Columns every caller may see. target_url is added for admins only: a plain
+// user can call an API through the gateway but must not learn its upstream.
+const API_PUBLIC_COLUMNS =
+  "a.id, a.organization_id, a.name, a.base_path, a.is_public, a.is_enabled, a.always_on, a.created_at_utc, a.updated_at_utc, o.name as organization_name";
+const API_ADMIN_COLUMNS = `${API_PUBLIC_COLUMNS}, a.target_url`;
+
 function isDuplicateEntryError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
 }
@@ -104,21 +134,26 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
     if (!authUser) { set.status = 401; return _authError; }
     const limit = resolveListLimit((context as unknown as ProtectedContext<{ limit?: string }>).query?.limit);
     if (authUser.role === "global_admin") {
-      const rows = await db.execute(
-        sql`SELECT a.*, o.name as organization_name FROM api_definitions a JOIN organizations o ON a.organization_id = o.id ORDER BY a.id ASC LIMIT ${limit}`
+      const rows = await query(
+        `SELECT ${API_ADMIN_COLUMNS} FROM api_definitions a JOIN organizations o ON a.organization_id = o.id ORDER BY a.id ASC LIMIT ?`,
+        [limit]
       );
-      return serializeUtcFields({ items: rows[0] });
+      return serializeUtcFields({ items: rows });
     }
     if (authUser.role === "org_admin") {
-      const rows = await db.execute(
-        sql`SELECT a.*, o.name as organization_name FROM api_definitions a JOIN organizations o ON a.organization_id = o.id WHERE a.organization_id = ${authUser.organizationId} ORDER BY a.id ASC LIMIT ${limit}`
+      const rows = await query(
+        `SELECT ${API_ADMIN_COLUMNS} FROM api_definitions a JOIN organizations o ON a.organization_id = o.id WHERE a.organization_id = ? ORDER BY a.id ASC LIMIT ?`,
+        [authUser.organizationId, limit]
       );
-      return serializeUtcFields({ items: rows[0] });
+      return serializeUtcFields({ items: rows });
     }
-    const rows = await db.execute(
-      sql`SELECT DISTINCT a.*, o.name as organization_name FROM api_definitions a JOIN organizations o ON a.organization_id = o.id LEFT JOIN user_api_permissions p ON a.id = p.api_id WHERE a.organization_id = ${authUser.organizationId} AND (a.is_public = 1 OR p.user_id = ${authUser.id}) ORDER BY a.id ASC LIMIT ${limit}`
+    // Plain users: only their org's public APIs and the ones assigned to them,
+    // and never the upstream target_url.
+    const rows = await query(
+      `SELECT DISTINCT ${API_PUBLIC_COLUMNS} FROM api_definitions a JOIN organizations o ON a.organization_id = o.id LEFT JOIN user_api_permissions p ON a.id = p.api_id AND p.user_id = ? WHERE a.organization_id = ? AND (a.is_public = 1 OR p.user_id IS NOT NULL) ORDER BY a.id ASC LIMIT ?`,
+      [authUser.id, authUser.organizationId, limit]
     );
-    return serializeUtcFields({ items: rows[0] });
+    return serializeUtcFields({ items: rows });
   }, { response: { 200: ApiList, ...authErrors } })
   .post(
     "/",
@@ -136,6 +171,10 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
         set.status = 400;
         return buildError("INVALID_REQUEST", basePathError);
       }
+      if (await basePathConflicts(body.basePath, body.organizationId)) {
+        set.status = 409;
+        return buildError("CONFLICT", BASE_PATH_CONFLICT_MESSAGE);
+      }
       const safeTarget = await assertSafeTargetUrl(body.targetUrl);
       if (!safeTarget.ok) {
         set.status = 400;
@@ -149,7 +188,7 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       } catch (error) {
         if (isDuplicateEntryError(error)) {
           set.status = 409;
-          return buildError("CONFLICT", "Base path already exists");
+          return buildError("CONFLICT", BASE_PATH_CONFLICT_MESSAGE);
         }
         throw error;
       }
@@ -217,6 +256,16 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
         }
       }
 
+      if (body.basePath !== undefined || body.organizationId !== undefined) {
+        // Re-check ownership whenever the path or the owning org changes.
+        const effectivePath = body.basePath ?? (await getApiBasePath(apiId));
+        const effectiveOrgId = body.organizationId ?? targetOrgId;
+        if (effectivePath && (await basePathConflicts(effectivePath, effectiveOrgId, apiId))) {
+          set.status = 409;
+          return buildError("CONFLICT", BASE_PATH_CONFLICT_MESSAGE);
+        }
+      }
+
       if (body.targetUrl !== undefined) {
         const safeTarget = await assertSafeTargetUrl(body.targetUrl);
         if (!safeTarget.ok) {
@@ -243,7 +292,7 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       } catch (error) {
         if (isDuplicateEntryError(error)) {
           set.status = 409;
-          return buildError("CONFLICT", "Base path already exists");
+          return buildError("CONFLICT", BASE_PATH_CONFLICT_MESSAGE);
         }
         throw error;
       }

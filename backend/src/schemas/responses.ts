@@ -81,7 +81,7 @@ export const ApiItem = obj({
   organization_id: Num,
   name: Str,
   base_path: Str,
-  target_url: Str,
+  target_url: t.Optional(Str), // admins only; omitted for plain users
   is_public: Flag,
   is_enabled: Flag,
   always_on: Flag,
