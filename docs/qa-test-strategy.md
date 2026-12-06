@@ -69,7 +69,7 @@ The most critical code path. Incorrectly granting proxy access = security breach
 
 | Risk | Source |
 |---|---|
-| `isSessionExpired`: `revoked_at_utc` stored in DB as raw string; comparison done by Luxon `fromSQL` — timezone assumption baked in | `sessions.ts:67-75` |
+| `isSessionExpired`: `revoked_UTC` stored in DB as raw string; comparison done by Luxon `fromSQL` — timezone assumption baked in | `sessions.ts:67-75` |
 | `touchSession` called BEFORE expiry check in `authenticate.ts` — no, actually after — verify order carefully | `authenticate.ts:52-57` |
 | Token is SHA-256 hash of 256-bit random — strong, but never rotated after use | `sessions.ts:14-17` |
 | Cookie is `SameSite=Strict; Secure` — HTTPS is still required for browser cookie flows | `authenticate.ts:55-62` |
@@ -124,9 +124,9 @@ The most critical code path. Incorrectly granting proxy access = security breach
 
 | Risk | Source |
 |---|---|
-| DB stores UTC; `REPORT_TZ = "Africa/Johannesburg"` (SAST = UTC+2, no DST) — but `parseDate` uses Luxon `fromISO` in REPORT_TZ then `toUTC()` for SQL | `reports.ts:22,toUtcSql` |
-| `getNowSast()` in `access.ts` and window evaluation uses wall-clock in SAST — server time zone drift would silently widen/shrink access windows | `access.ts:30` |
-| `isSessionExpired` compares `DateTime.utc()` vs `fromSQL(last_activity_utc, {zone: "utc"})` — assumes DB string is UTC. Any manual DB edit in local time would grant extra idle time | `sessions.ts:67-75` |
+| DB stores UTC in `*_UTC` columns; report `from`/`to` are UTC days (`yyyy-MM-dd`) or instants with `Z`/offset, and zone-less date-times are refused (`parseReportBound`, covered by `reports.test.ts`) | `reports.ts:parseReportBound` |
+| Window evaluation uses wall-clock time in `ACCESS_WINDOW_TZ` (`windowClock()`, validated at startup, DST covered by `access.test.ts`) — a wrong zone setting would shift every window | `access.ts:windowClock` |
+| `isSessionExpired` compares `DateTime.utc()` vs `fromSQL(last_activity_UTC, {zone: "utc"})` — assumes DB string is UTC. Any manual DB edit in local time would grant extra idle time | `sessions.ts:67-75` |
 
 [↑ Back to TOC](#table-of-contents)
 

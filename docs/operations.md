@@ -30,6 +30,7 @@
 - [Reverse proxy usage](#reverse-proxy-usage)
 - [Base path ownership](#base-path-ownership)
 - [Reports date range](#reports-date-range)
+- [Timestamps and UTC columns](#timestamps-and-utc-columns)
 - [Access windows schema note](#access-windows-schema-note)
 - [TLS and Caddy settings](#tls-and-caddy-settings)
 - [Admin UI security headers](#admin-ui-security-headers)
@@ -306,6 +307,7 @@ Backend:
 - `DB_WAIT_DELAY_MS` (default `2000`)
 - `SESSION_IDLE_SECONDS` (default `3600`)
 - `SESSION_HARD_MAX_SECONDS` (default `10800`)
+- `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`): the IANA time zone access windows are evaluated in (see [Access windows schema note](#access-windows-schema-note)). The backend refuses to start on an unknown name; fixed offsets such as `+02:00` are refused too. `install.sh` writes the default into `.env` when the key is missing.
 - `PROXY_MAX_REQUEST_BYTES` (also Caddy's `request_body max_size` on the gateway host), `PROXY_MAX_RESPONSE_BYTES`
 - `PROXY_TIMEOUT_MS` (default `30000`)
 - `PROXY_MAX_CONCURRENCY` (default `64`): proxied requests in flight at once; one client may use a quarter
@@ -413,10 +415,84 @@ SQL
 [↑ Back to TOC](#table-of-contents)
 
 ## Reports date range
-All report endpoints accept optional `from` and `to` query params (ISO date or datetime).
-- Example: `/reports/orgs/weekly?from=2025-01-01&to=2026-02-03`
-- If omitted, the current week or month is used.
-- The UI date picker fills `YYYY-MM-DD` and the text input keeps that format.
+All report endpoints accept optional `from` and `to` query params. Ranges are compared in UTC and include both ends (to the second).
+- `yyyy-MM-dd`: a whole UTC day. `from` is `00:00:00Z` of that day, `to` is `23:59:59Z`.
+  Example: `/reports/orgs/weekly?from=2025-01-01&to=2026-02-03`
+- An ISO 8601 instant with `Z` or an offset, e.g. `2026-12-05T22:00:00.000Z` or `2026-12-06T00:00:00+02:00`. Offsets are converted to UTC. Use this to ask for a local day: a viewer in UTC+2 sends `from=2026-12-05T22:00:00Z&to=2026-12-06T21:59:59Z` for 2026-12-06.
+- A date-time without a zone (`2026-12-06T10:00:00`) is ambiguous and answers 400, as do impossible dates.
+- If omitted, the current UTC week (ISO, Monday first) or UTC month is used.
+- Timestamps in report and list responses are ISO 8601 UTC with `Z` (e.g. `2026-12-06T10:15:30.000Z`).
+
+[↑ Back to TOC](#table-of-contents)
+
+## Timestamps and UTC columns
+- Every date/time column is stored in UTC and named with the `_UTC` suffix: `created_UTC`, `updated_UTC`, `last_activity_UTC`, `expires_UTC`, `revoked_UTC`. Each pooled DB connection sets `time_zone = '+00:00'`, and the app writes UTC values it computes itself.
+- Migration `0005_utc_column_names` renamed the old `*_at_utc` / `*_utc` columns with `RENAME COLUMN IF EXISTS`, so data and indexes are kept and a re-run does nothing. It runs in the migrate container like the others, on the next `install.sh` or `rebuild.sh`.
+- The API JSON keys did not change: responses still carry `created_at_utc`, `updated_at_utc`, `last_activity_utc`, `expires_at_utc` and `revoked_at_utc`, as ISO 8601 with `Z`.
+- `access_windows.start_time` / `end_time` are wall-clock times in `ACCESS_WINDOW_TZ`, not UTC instants, so they keep their names.
+
+```mermaid
+erDiagram
+  organizations ||--o{ users : has
+  organizations ||--o{ api_definitions : owns
+  users ||--o{ sessions : opens
+  users ||--o{ user_api_permissions : granted
+  api_definitions ||--o{ user_api_permissions : grants
+  users ||--o{ access_logs : makes
+  api_definitions ||--o{ access_logs : receives
+  organizations {
+    int id PK
+    string name
+    datetime created_UTC
+    datetime updated_UTC
+  }
+  users {
+    int id PK
+    int organization_id FK
+    string username
+    datetime created_UTC
+    datetime updated_UTC
+  }
+  api_definitions {
+    int id PK
+    int organization_id FK
+    string base_path
+    datetime created_UTC
+    datetime updated_UTC
+  }
+  user_api_permissions {
+    int user_id FK
+    int api_id FK
+    datetime created_UTC
+  }
+  access_windows {
+    int id PK
+    string subject_type
+    int subject_id
+    time start_time "local, ACCESS_WINDOW_TZ"
+    time end_time "local, ACCESS_WINDOW_TZ"
+    datetime created_UTC
+  }
+  access_logs {
+    int id PK
+    int user_id FK
+    int api_id FK
+    datetime created_UTC
+  }
+  sessions {
+    int id PK
+    int user_id FK
+    datetime created_UTC
+    datetime last_activity_UTC
+    datetime expires_UTC
+    datetime revoked_UTC
+  }
+  audit_logs {
+    int id PK
+    int user_id
+    datetime created_UTC
+  }
+```
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -426,6 +502,8 @@ The `access_windows` table in the DB does not have foreign keys because it is po
 - `subject_id` points to either `users.id` or `api_definitions.id`
 
 MariaDB cannot enforce a single FK across multiple tables, so validation is handled in the app.
+
+A window is a day of week plus `start_time` and `end_time`, in the wall-clock time of `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`). Evaluation follows that zone's DST: with `Europe/Berlin`, a 08:00-17:00 window opens at 06:00Z in summer and 07:00Z in winter. On the fall-back night the repeated hour matches twice; on the spring-forward night the skipped hour never matches. `GET /api/auth/me` returns the zone as `accessWindowTimeZone` so the UI can label window times.
 
 [↑ Back to TOC](#table-of-contents)
 

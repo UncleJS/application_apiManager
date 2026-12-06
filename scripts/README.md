@@ -54,7 +54,7 @@ First-time setup, and the way to apply any later change. Idempotent: a re-run re
 **What it does:**
 1. Checks prerequisites (rootless `podman`, systemd user session, `.env`)
 2. Asks about systemd user linger, or honours `--enable-linger` / `--no-linger`
-3. Normalises `.env`: fills aliases (`DB_*` ← `MARIADB_*`), points `CORS_ORIGIN` at the admin host, and generates strong passwords (plain bash, from `/dev/urandom`) for the MariaDB root, app and migrator accounts, `BOOTSTRAP_ADMIN_PASSWORD`, `SEED_USER_PASSWORD` and the phpMyAdmin basic-auth password when they are still placeholders
+3. Normalises `.env`: fills aliases (`DB_*` ← `MARIADB_*`), points `CORS_ORIGIN` at the admin host, sets `ACCESS_WINDOW_TZ=Africa/Johannesburg` when it is missing, and generates strong passwords (plain bash, from `/dev/urandom`) for the MariaDB root, app and migrator accounts, `BOOTSTRAP_ADMIN_PASSWORD`, `SEED_USER_PASSWORD` and the phpMyAdmin basic-auth password when they are still placeholders
 4. Writes `.env.runtime` (the non-secret keys of `.env`, mode 600, git-ignored) and creates the Podman secrets from the password keys (see [Secrets](../docs/operations.md#secrets))
 5. Renders the Quadlet units from `quadlet/` into temp files and copies only those that changed to `~/.config/containers/systemd/`. phpMyAdmin is included only with `--enable-phpmyadmin` or `ENABLE_PHPMYADMIN=true` (then the commented `PublishPort=127.0.0.1:1102:1102` in the pod unit is enabled); `--disable-phpmyadmin` stops it and removes its unit
 6. Runs `systemctl --user daemon-reload`, then `build.sh` (backend, migrate and frontend images)
@@ -416,6 +416,7 @@ Script-relevant variables from `.env` (full list in `.env.example`). Keys whose 
 | `SEED_DATA`               | `false`                                      | install.sh, seed.sh | Seed sample data on install / seed run                        |
 | `SEED_ACCESS_LOGS`        | `false`                                      | install.sh, seed.sh | Seed sample access-log entries                                |
 | `CORS_ORIGIN`             | `https://admin.localhost:1100`               | install.sh        | Admin origin: CORS, CSRF `Origin` check, gateway login redirect |
+| `ACCESS_WINDOW_TZ`        | `Africa/Johannesburg`                        | install.sh        | IANA time zone of access windows; written to `.env` when missing, passed on via `.env.runtime` |
 | `PROXY_MAX_REQUEST_BYTES` | `10485760`                                   | install.sh        | Also the Caddy `request_body max_size` on the gateway host      |
 | `ENABLE_PHPMYADMIN`       | `false`                                      | install.sh        | Publish phpMyAdmin (also set by `--enable-/--disable-phpmyadmin`) |
 | `PMA_AUTH_USER`, `PMA_AUTH_PASSWORD` | `pma-admin`, `change_me`          | install.sh        | Caddy basic auth in front of phpMyAdmin; the password is generated if left as placeholder and its bcrypt hash cached in `PMA_AUTH_HASH` |

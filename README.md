@@ -159,6 +159,7 @@ Important values:
 - `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` keeps it on the published web port.
 - `NEXT_PUBLIC_API_URL` is no longer used: the UI always calls same-origin `/api`. Remove it from older `.env` files.
 - `SESSION_IDLE_SECONDS`, `SESSION_HARD_MAX_SECONDS`
+- `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`): IANA time zone of access windows, DST included. An unknown name stops the backend at startup. See [docs/operations.md](docs/operations.md#access-windows-schema-note).
 - `SEED_DATA`, `SEED_ACCESS_LOGS`
 
 [↑ Back to TOC](#table-of-contents)
@@ -198,6 +199,8 @@ curl -sk --resolve gw.localhost:1101:127.0.0.1 -H "Authorization: Bearer $TOKEN"
 - Failed logins are limited per address + username, per address and per username; a locked login answers 429 `RATE_LIMITED` with `Retry-After`.
 - Change your own password: `POST /api/auth/password` with `{ "currentPassword", "newPassword" }` (12 to 72 bytes). Your other sessions are signed out.
 - The bootstrap `global-admin` must change its password first: `GET /api/auth/me` returns `"mustChangePassword": true`, and other admin routes answer 403 `PASSWORD_CHANGE_REQUIRED` until it does. This also applies once to an existing `global-admin` after upgrading (migration 0004).
+- `GET /api/auth/me` also returns `accessWindowTimeZone` (the `ACCESS_WINDOW_TZ` value), so the UI can show which zone window times are in.
+- Timestamps: the DB stores UTC in `*_UTC` columns (migration 0005 renamed them, keeping data). API responses keep their `*_at_utc` keys, as ISO 8601 with `Z`. Report `from`/`to` take `yyyy-MM-dd` (a UTC day) or an instant with `Z` or an offset; see [docs/operations.md](docs/operations.md#reports-date-range).
 - Unexpected errors answer 500 `INTERNAL_ERROR` with a `requestId` that matches the backend log line. Details are in [docs/operations.md](docs/operations.md#errors-and-request-limits).
 - Public HTTPS is terminated by Caddy; the backend itself is internal HTTP-only inside the pod.
 
