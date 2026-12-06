@@ -213,6 +213,8 @@ Low priority until integration suite is green. Smoke tests only:
 - Archive user → user is inactive
 - Report page loads with data
 
+Implemented so far: `e2e/password-change.spec.mjs` (first-login forced change, wrong current password, voluntary change, session revoke after five wrong current passwords, login 429 message, theme toggle, axe WCAG 2.2 AA, no CSP violations). Run it with `JOB=<slug> PORT_OFFSET=<n> e2e/run.sh` against a fresh install; Playwright runs in a throwaway container in the pod.
+
 [↑ Back to TOC](#table-of-contents)
 
 ---

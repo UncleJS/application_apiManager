@@ -43,6 +43,7 @@
    - Admin UI and admin API (`/api`): `https://admin.localhost:1100`
    - Gateway (proxied APIs only): `https://gw.localhost:1101`
    - phpMyAdmin (only when enabled): `https://pma.localhost:1102`
+5. Sign in as `global-admin` with `BOOTSTRAP_ADMIN_PASSWORD`; the first login asks for a new password (see [Default admin (dev/test)](#default-admin-devtest)).
 
 Notes:
 - The helper scripts need only bash, `podman` and `systemctl --user` on the host; `.env` normalisation is plain bash.
@@ -252,6 +253,13 @@ Enable access log seed generation (250k rows for 2025-01-01 to 2026-02-03):
 - `BOOTSTRAP_ADMIN_PASSWORD` must be 16 to 72 bytes (`scripts/install.sh` generates 32 characters when it is a placeholder).
 - Upgrading: migration `0004_backend_hardening` sets `must_change_password` for an existing `global-admin` account, once, because it may still use the password from the env file. After the upgrade, that account must change its password at its next login.
 - The bootstrap account must change its password at first login. Until then `GET /api/auth/me` returns `"mustChangePassword": true`, `POST /api/auth/password` and `POST /api/auth/logout` work, and every other admin route answers 403 `PASSWORD_CHANGE_REQUIRED` (gateway requests too).
+- First login in the admin UI:
+  1. Sign in at `/login` as `global-admin` with `BOOTSTRAP_ADMIN_PASSWORD`. The UI goes straight to `/change-password`. Opening any other admin page, or any 403 `PASSWORD_CHANGE_REQUIRED` answer, leads back there (with `returnTo` set to the page you asked for).
+  2. Enter the current password, a new password (at least 12 characters and at most 72 bytes; multi-byte characters count more than once) and its confirmation. The page checks these before sending. Server errors show next to their field: a wrong current password on **Current password**, an unchanged or too long one on **New password**.
+  3. After the change the UI re-reads `/api/auth/me` and continues to `returnTo` (a same-origin path only), or the dashboard. Other sessions of the account are signed out.
+  - The only other way out is **Sign out**. Five wrong current passwords on one session end it, and the login page says so.
+- Any user can change their own password later with **Change password** in the sidebar; it opens the same form, with **Cancel** back to the page they came from.
+- In the UI, a 500 shows its `requestId` as "Reference: <id>" (see [Errors and request limits](#errors-and-request-limits)), and a locked login shows "Too many attempts, try again in N s" from `Retry-After`, with **Sign in** disabled until then.
 - Changing `BOOTSTRAP_ADMIN_PASSWORD` does not rotate an existing `global-admin` password. Change it with `POST /api/auth/password`, or through the users API, which revokes that user's sessions.
 - Locked out (no active global admin left)? Re-activate one in the database, for example `UPDATE users SET status_id = (SELECT id FROM user_statuses WHERE name = 'active') WHERE username = 'global-admin';`, run through `podman exec` in the MariaDB container.
 

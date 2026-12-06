@@ -58,6 +58,7 @@ This project includes:
 - `infra/`: Caddyfile templates (seeded into the Caddy config volume by `install.sh`)
 - `scripts/`: install/build/start/stop/restart/rebuild/uninstall/dev/logs/seed/backup/restore/scan helpers; shared names and ports live in `scripts/common.sh`
 - `docs/`: operations and plan guides
+- `e2e/`: Playwright end-to-end suite and its container runner (`e2e/run.sh`)
 - `Containerfile.dev`: Bun dev container (`oven/bun:1.4.5-alpine`, isolated: not in the pod, no `.env`, no secrets)
 
 [↑ Back to TOC](#table-of-contents)
@@ -84,6 +85,7 @@ scripts/install.sh
    - Admin UI: `https://admin.localhost:1100` (admin API under `/api`, Swagger at `/api/docs` when `DOCS_ENABLED=true`)
    - Gateway (proxied APIs): `https://gw.localhost:1101`
    - phpMyAdmin: `https://pma.localhost:1102` only after `scripts/install.sh --enable-phpmyadmin`, behind basic auth (`PMA_AUTH_USER` / `PMA_AUTH_PASSWORD` in `.env`)
+4. Sign in as `global-admin` with `BOOTSTRAP_ADMIN_PASSWORD` from `.env`. The first login asks you to set a new password before anything else (see [Authentication](#authentication)).
 
 Notes:
 - Certificates come from Caddy's internal CA and are not trusted by the browser; accept the warning once per host.
@@ -146,6 +148,13 @@ The frontend tests run as a viewer in `America/New_York` with the `en_US` locale
 
 Seed the runtime DB with `scripts/seed.sh` on the host (it runs a one-shot container in the pod).
 
+End-to-end tests (Playwright, in a throwaway container joined to the pod) run against a fresh install, because they log in as the bootstrap `global-admin` and change its first password:
+```bash
+JOB=e2e PORT_OFFSET=3000 scripts/install.sh --no-linger
+JOB=e2e PORT_OFFSET=3000 e2e/run.sh            # removes the Playwright image afterwards unless --keep-image
+JOB=e2e PORT_OFFSET=3000 scripts/uninstall.sh --purge --remove-quadlets
+```
+
 [↑ Back to TOC](#table-of-contents)
 
 ## Environment Variables
@@ -196,9 +205,10 @@ curl -sk --resolve gw.localhost:1101:127.0.0.1 -H "Authorization: Bearer $TOKEN"
   https://gw.localhost:1101/acme/orders/123
 ```
 - Seeded/default passwords must be set to non-placeholder values before use.
-- Failed logins are limited per address + username, per address and per username; a locked login answers 429 `RATE_LIMITED` with `Retry-After`.
-- Change your own password: `POST /api/auth/password` with `{ "currentPassword", "newPassword" }` (12 to 72 bytes). Your other sessions are signed out.
+- Failed logins are limited per address + username, per address and per username; a locked login answers 429 `RATE_LIMITED` with `Retry-After`. The login page then shows "Too many attempts, try again in N s" and keeps **Sign in** disabled until the wait is over.
+- Change your own password: `POST /api/auth/password` with `{ "currentPassword", "newPassword" }` (12 to 72 bytes). Your other sessions are signed out. In the admin UI, use **Change password** in the sidebar (page `/change-password`).
 - The bootstrap `global-admin` must change its password first: `GET /api/auth/me` returns `"mustChangePassword": true`, and other admin routes answer 403 `PASSWORD_CHANGE_REQUIRED` until it does. This also applies once to an existing `global-admin` after upgrading (migration 0004).
+- First login in the admin UI: after signing in, such an account goes straight to `/change-password` (any admin page, or any 403 `PASSWORD_CHANGE_REQUIRED`, also leads there). Enter the current password, the new one (12 characters to 72 bytes) and the confirmation; errors show next to the field they belong to. After the change the UI continues to the page you came from. Five wrong current passwords end the session, and the login page says why. Details: [docs/operations.md](docs/operations.md#default-admin-devtest).
 - `GET /api/auth/me` also returns `accessWindowTimeZone` (the `ACCESS_WINDOW_TZ` value), and `GET /api/windows` returns it as `timeZone`, so the UI can show which zone window times are in.
 - Timestamps: the DB stores UTC in `*_UTC` columns (migration 0005 renamed them, keeping data). API responses keep their `*_at_utc` keys, as ISO 8601 with `Z`. Report `from`/`to` take `yyyy-MM-dd` (a UTC day) or an instant with `Z` or an offset; see [docs/operations.md](docs/operations.md#reports-date-range).
 - Unexpected errors answer 500 `INTERNAL_ERROR` with a `requestId` that matches the backend log line. Details are in [docs/operations.md](docs/operations.md#errors-and-request-limits).
