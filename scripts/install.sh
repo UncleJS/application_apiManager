@@ -195,10 +195,18 @@ root_rotated=false
 if podman secret exists "$SECRET_DB_ROOT" \
    && [ "$(podman secret inspect --showsecret --format '{{.SecretData}}' "$SECRET_DB_ROOT")" != "$new_root_pw" ] \
    && systemctl --user is-active --quiet "$(svc mariadb)"; then
-  step "Changing the MariaDB root password"
-  root_sql_pw="${new_root_pw//\\/\\\\}"; root_sql_pw="${root_sql_pw//\'/\'\'}"
-  printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$root_sql_pw" | db_root_sql
-  unset root_sql_pw
+  # An earlier run may have changed the password and then failed before it
+  # stored the secret: if the new password already works, only the secret is
+  # left to update. (The password goes in on stdin, never on a command line.)
+  if printf '%s' "$new_root_pw" | podman exec -i "$CTR_MARIADB" \
+       sh -c 'MYSQL_PWD="$(cat)" exec mariadb -uroot -e "SELECT 1"' >/dev/null 2>&1; then
+    green "  MariaDB already has the new root password (earlier run); updating the secret only"
+  else
+    step "Changing the MariaDB root password"
+    root_sql_pw="${new_root_pw//\\/\\\\}"; root_sql_pw="${root_sql_pw//\'/\'\'}"
+    printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$root_sql_pw" | db_root_sql
+    unset root_sql_pw
+  fi
   root_rotated=true
 fi
 if secret_put "$SECRET_DB_ROOT" "$new_root_pw"; then
@@ -207,14 +215,13 @@ else
   green "  $SECRET_DB_ROOT (unchanged)"
 fi
 if [ "$root_rotated" = "true" ]; then
-  # The running container still has the old secret mounted, and everything that
-  # runs as root inside it (grants, backup.sh, restore.sh) would fail until it
-  # is re-created. Restart MariaDB, and only MariaDB, right away: the app units
-  # only Want it and the pod outlives it (ExitPolicy=continue). The restart
-  # returns once MariaDB is healthy (Notify=healthy). Should it fail, the next
-  # run finds the container stale (check below) and restarts it then.
-  step "Restarting MariaDB to mount the new root password secret"
-  systemctl --user restart "$(svc mariadb)"
+  # The running container still has the old secret mounted, so everything that
+  # runs as root inside it (grants, backup.sh, restore.sh) fails until it is
+  # re-created. Restart it with the other changes, after the new units are
+  # installed and the pod re-created if needed (stop block below; it is
+  # started again before the grants). Should this run fail before that, the
+  # next run finds the container stale (check below) and restarts it then.
+  mark "$(svc mariadb)"
   ROOT_RESTARTED=true
 fi
 if secret_put "$SECRET_DB_APP" "$(env_get DB_PASSWORD)"; then
@@ -402,8 +409,15 @@ fi
 # depend on each other with Wants= + After= alone, so stopping one leaves the
 # rest running. Stopped services are started again below (MariaDB first, the
 # backend after the migrations).
-is_active() { systemctl --user is-active --quiet "$1"; }
-if [ "$ROOT_RESTARTED" = "true" ]; then RESTARTED=("$(svc mariadb) (root password)"); fi
+# Anything but inactive/failed counts as running: a crash-looping backend sits
+# in "activating (auto-restart)", and systemd would otherwise start it again
+# on the new image before the migrations have run.
+is_active() {
+  case "$(systemctl --user is-active "$1" 2>/dev/null)" in
+    active|activating|deactivating|reloading|refreshing) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 if [ "$POD_CHANGED" = "true" ] && is_active "$POD_SERVICE"; then
   step "Pod unit changed: stopping the pod so it is re-created"
   systemctl --user stop "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)" 2>/dev/null || true
@@ -414,7 +428,11 @@ else
     if [ -n "${RESTART[$s]-}" ] && is_active "$s"; then
       step "Stopping $s to apply changes"
       systemctl --user stop "$s"
-      RESTARTED+=("$s")
+      if [ "$s" = "$(svc mariadb)" ] && [ "$ROOT_RESTARTED" = "true" ]; then
+        RESTARTED+=("$s (root password)")
+      else
+        RESTARTED+=("$s")
+      fi
     fi
   done
 fi
@@ -465,8 +483,10 @@ sql_str() { local s="${1//\\/\\\\}"; printf "'%s'" "${s//\'/\'\'}"; }
   printf "DROP USER IF EXISTS 'root'@'%%';\n"
   printf 'FLUSH PRIVILEGES;\n'
 } | db_root_sql || {
-  red "ERROR: could not apply grants as root. If MARIADB_ROOT_PASSWORD in .env was changed after"
-  red "the first install, set it back (MariaDB keeps the password it was initialised with)."
+  red "ERROR: could not apply grants as root: the root password in the $SECRET_DB_ROOT secret"
+  red "does not match MariaDB's. install.sh changes it only while MariaDB is running; if"
+  red "MARIADB_ROOT_PASSWORD was changed while it was stopped, set .env back to the password"
+  red "MariaDB has, re-run install.sh, then change it again with MariaDB running."
   exit 1
 }
 # Any other account with rights on the app database is left over from an
