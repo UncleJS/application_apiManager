@@ -362,6 +362,7 @@ async function call(method: string, path: string, body?: unknown) {
     })
   );
   const text = await res.text();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test helper reads arbitrary JSON shapes
   let json: any = null;
   try { json = JSON.parse(text); } catch { json = text; }
   return { status: res.status, body: json };
