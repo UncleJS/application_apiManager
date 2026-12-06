@@ -180,7 +180,8 @@ Gateway authentication is bearer-only: send `Authorization: Bearer <session toke
 
 Proxied responses are treated as untrusted:
 - Forced: `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`.
-- Dropped from upstream: `Set-Cookie`, `Content-Security-Policy*`, `Access-Control-*`, `Cross-Origin-*`, `Service-Worker-Allowed`, `Clear-Site-Data`, `Refresh`, `Link` and hop-by-hop headers.
+- Dropped from upstream: `Set-Cookie`, `Content-Security-Policy*`, `Access-Control-*`, `Cross-Origin-*`, `Service-Worker-Allowed`, `Clear-Site-Data`, `Refresh`, `Link`, `NEL`, `Report-To`, `Reporting-Endpoints`, `Alt-Svc`, `Accept-CH`, `Critical-CH`, `Strict-Transport-Security` and hop-by-hop headers.
+- The forced headers are on every gateway response, including errors; Caddy also sets the CSP and CORP on the gateway host.
 
 Browser login flow:
 - If a restricted API is opened in a browser without a token, the user is redirected to the admin host's `/login` (`https://admin.localhost:1100/login`).

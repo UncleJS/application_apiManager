@@ -229,7 +229,7 @@ JOB=test PORT_OFFSET=<n> scripts/install.sh --no-linger   # published ports = ba
 JOB=test PORT_OFFSET=<n> scripts/uninstall.sh --purge --remove-quadlets
 ```
 
-`install.sh` also points `CORS_ORIGIN` at the admin host on the published web port (`https://admin.localhost:<web port>`) when it is empty or a plain `https://localhost:<port>` / `https://admin.localhost:<port>` value. Custom hosts are left alone. Published ports bind to `127.0.0.1` only.
+`install.sh` and `dev.sh` also point `CORS_ORIGIN` at the admin host on the published web port (`https://admin.localhost:<web port>`) when it is empty or a plain `https://localhost:<port>` / `https://admin.localhost:<port>` value. Custom hosts are left alone. Published ports bind to `127.0.0.1` only.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -340,7 +340,7 @@ Script-relevant variables from `.env` (full list in `.env.example`):
 | `SEED_USER_PASSWORD`      | `change_this_for_seeded_users`               | install.sh, seed.sh | Password for seeded users — auto-generated if left as placeholder |
 | `SEED_DATA`               | `false`                                      | install.sh, seed.sh | Seed sample data on startup / seed run                         |
 | `SEED_ACCESS_LOGS`        | `false`                                      | seed.sh           | Seed sample access-log entries                                  |
-| `CORS_ORIGIN`             | `https://admin.localhost:1100`              | install.sh        | Admin origin: CORS, CSRF `Origin` check, gateway login redirect |
+| `CORS_ORIGIN`             | `https://admin.localhost:1100`              | install.sh, dev.sh | Admin origin: CORS, CSRF `Origin` check, gateway login redirect |
 
 [↑ Back to TOC](#table-of-contents)
 

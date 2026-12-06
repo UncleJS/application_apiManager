@@ -145,7 +145,7 @@ Set env in root `.env` (see `.env.example`).
 Important values:
 - `MARIADB_DATABASE`, `MARIADB_USER`, `MARIADB_PASSWORD`, `DB_ROOT_PASSWORD` — database credentials.
 - `BOOTSTRAP_ADMIN_PASSWORD` — required non-default bootstrap admin password; helper scripts now auto-generate one if the file still uses a placeholder.
-- `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` keeps it on the published web port.
+- `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` and `dev.sh` keep it on the published web port.
 - `NEXT_PUBLIC_API_URL` is no longer used: the UI always calls same-origin `/api`. Remove it from older `.env` files.
 - `SESSION_IDLE_SECONDS`, `SESSION_HARD_MAX_SECONDS`
 - `SEED_DATA`, `SEED_ACCESS_LOGS`
