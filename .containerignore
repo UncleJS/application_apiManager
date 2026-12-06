@@ -1,8 +1,11 @@
-# Exclude build artifacts and local state from COPY context
+# Build context of Containerfile.dev (repo root). Excludes build artefacts,
+# local state and secrets. Lockfiles (bun.lock) are kept: the dev image
+# installs with --frozen-lockfile.
 node_modules
 backend/node_modules
 frontend/node_modules
 .git
+.claude
 dist
 backend/dist
 frontend/dist
@@ -11,7 +14,9 @@ frontend/.next
 out
 node-compile-cache
 coverage
+*.tsbuildinfo
 *.log
-*.lock
 .env
+.env.*
+!.env.example
 .DS_Store
