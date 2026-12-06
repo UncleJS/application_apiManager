@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { NextResponse, type NextRequest } from "next/server";
+import { TRUSTED_TYPES_MODE, trustedTypesDirectives, type TrustedTypesMode } from "@/lib/trustedTypes";
 
 /** Same-origin endpoint that receives CSP reports (app/csp-report/route.ts). */
 export const CSP_REPORT_PATH = "/csp-report";
@@ -14,9 +15,10 @@ function newNonce(): string {
 /**
  * The enforced policy. Scripts run only with this request's nonce, plus what
  * those scripts load ('strict-dynamic'); Next adds the nonce to its own
- * scripts when it finds it in the request's CSP header.
+ * scripts when it finds it in the request's CSP header. Trusted Types are part
+ * of it unless lib/trustedTypes.ts switches them to report-only or off.
  */
-export function buildCsp(nonce: string): string {
+export function buildCsp(nonce: string, ttMode: TrustedTypesMode = TRUSTED_TYPES_MODE): string {
   return [
     "default-src 'self'",
     `script-src 'nonce-${nonce}' 'strict-dynamic' 'report-sample'`,
@@ -28,17 +30,20 @@ export function buildCsp(nonce: string): string {
     "base-uri 'none'",
     "frame-ancestors 'none'",
     "form-action 'self'",
+    ...(ttMode === "enforce" ? trustedTypesDirectives() : []),
     "report-to csp",
     `report-uri ${CSP_REPORT_PATH}`,
   ].join("; ");
 }
 
-/** Trusted Types, report-only first: shows DOM XSS sinks without breaking. */
-export const CSP_REPORT_ONLY = [
-  "require-trusted-types-for 'script'",
-  "report-to csp",
-  `report-uri ${CSP_REPORT_PATH}`,
-].join("; ");
+/**
+ * The report-only policy: Trusted Types only, and only when they are switched
+ * to report-only (an emergency setting); otherwise none is sent.
+ */
+export function buildCspReportOnly(ttMode: TrustedTypesMode = TRUSTED_TYPES_MODE): string | null {
+  if (ttMode !== "report-only") return null;
+  return [...trustedTypesDirectives(), "report-to csp", `report-uri ${CSP_REPORT_PATH}`].join("; ");
+}
 
 export function proxy(request: NextRequest) {
   const nonce = newNonce();
@@ -50,7 +55,8 @@ export function proxy(request: NextRequest) {
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", csp);
-  response.headers.set("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY);
+  const reportOnly = buildCspReportOnly();
+  if (reportOnly) response.headers.set("Content-Security-Policy-Report-Only", reportOnly);
   response.headers.set("Reporting-Endpoints", `csp="${CSP_REPORT_PATH}"`);
   return response;
 }

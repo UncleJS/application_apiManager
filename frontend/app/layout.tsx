@@ -2,7 +2,8 @@
 // Copyright (C) 2026 UncleJS
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { THEME_PRE_PAINT_SCRIPT, TRUSTED_TYPES_POLICY_SCRIPT } from "@/lib/theme";
+import { THEME_PRE_PAINT_SCRIPT } from "@/lib/theme";
+import { trustedTypesPolicyScript } from "@/lib/trustedTypes";
 import SiteFooter from "@/components/SiteFooter";
 import "./globals.css";
 
@@ -23,9 +24,10 @@ export default async function RootLayout({ children }: { children: React.ReactNo
     <html lang="en" data-theme="dark" suppressHydrationWarning>
       <head>
         <meta name="color-scheme" content="dark light" />
+        {/* The Trusted Types default policy must exist before any script assigns a script URL. */}
         <script
           nonce={nonce}
-          dangerouslySetInnerHTML={{ __html: `${TRUSTED_TYPES_POLICY_SCRIPT}\n${THEME_PRE_PAINT_SCRIPT}` }}
+          dangerouslySetInnerHTML={{ __html: `${trustedTypesPolicyScript()}\n${THEME_PRE_PAINT_SCRIPT}` }}
         />
       </head>
       <body className="flex min-h-screen flex-col bg-background text-foreground antialiased">
