@@ -1,5 +1,4 @@
 import { DateTime } from "luxon";
-import type { PoolConnection } from "mysql2/promise";
 import { hashPassword } from "../auth";
 import { db, pool } from "../db/client";
 import { config } from "../config";
@@ -12,10 +11,6 @@ const LOOKUP_TABLES = {
   user_statuses: "user_statuses",
   roles: "roles"
 } as const;
-
-type BatchConnection = PoolConnection & {
-  batch: (sqlText: string, values: unknown[][]) => Promise<unknown>;
-};
 
 function getSeedPassword(): string {
   return assertSeedPassword();
@@ -239,7 +234,7 @@ export async function seedAccessLogs(timezone: string): Promise<void> {
 
   const methods = ["GET", "POST", "PUT", "PATCH"];
 
-  const mysqlPool = await (pool as unknown as { getConnection: () => Promise<BatchConnection> }).getConnection();
+  const mysqlPool = await pool.getConnection();
   try {
     let inserted = 0;
     while (inserted < totalRows) {
@@ -279,9 +274,9 @@ export async function seedAccessLogs(timezone: string): Promise<void> {
         const durationMs = 10 + Math.floor(Math.random() * 1990);
         batch.push([api.organization_id, userId, api.id, method, path, status, requestBytes, responseBytes, responseHeaderBytes, durationMs, randomIp(), denyReasonId, createdAtUtc]);
       }
-      await mysqlPool.batch(
-        "INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_UTC) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        batch
+      await mysqlPool.query(
+        "INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_UTC) VALUES ?",
+        [batch]
       );
       inserted += batchCount;
       if (inserted >= nextLogAt) {
