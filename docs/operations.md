@@ -503,7 +503,7 @@ The `access_windows` table in the DB does not have foreign keys because it is po
 
 MariaDB cannot enforce a single FK across multiple tables, so validation is handled in the app.
 
-A window is a day of week plus `start_time` and `end_time`, in the wall-clock time of `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`). Evaluation follows that zone's DST: with `Europe/Berlin`, a 08:00-17:00 window opens at 06:00Z in summer and 07:00Z in winter. On the fall-back night the repeated hour matches twice; on the spring-forward night the skipped hour never matches. `GET /api/auth/me` returns the zone as `accessWindowTimeZone` so the UI can label window times.
+A window is a day of week plus `start_time` and `end_time`, in the wall-clock time of `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`). Evaluation follows that zone's DST: with `Europe/Berlin`, a 08:00-17:00 window opens at 06:00Z in summer and 07:00Z in winter. On the fall-back night the repeated hour matches twice; on the spring-forward night the skipped hour never matches. `GET /api/auth/me` returns the zone as `accessWindowTimeZone`, and `GET /api/windows` returns it as `timeZone` next to `items`, so the UI can label window times.
 
 [↑ Back to TOC](#table-of-contents)
 

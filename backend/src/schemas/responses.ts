@@ -111,7 +111,10 @@ export const WindowItem = obj({
   is_active: Flag,
   created_at_utc: Utc
 });
-export const WindowList = obj({ items: t.Array(WindowItem) });
+export const WindowList = obj({
+  items: t.Array(WindowItem),
+  timeZone: t.String({ description: "IANA time zone (ACCESS_WINDOW_TZ) that start_time and end_time are in, e.g. Africa/Johannesburg" })
+});
 
 // ── permissions ───────────────────────────────────────────────────────────────
 export const PermissionList = obj({ items: t.Array(Num) });

@@ -199,7 +199,7 @@ curl -sk --resolve gw.localhost:1101:127.0.0.1 -H "Authorization: Bearer $TOKEN"
 - Failed logins are limited per address + username, per address and per username; a locked login answers 429 `RATE_LIMITED` with `Retry-After`.
 - Change your own password: `POST /api/auth/password` with `{ "currentPassword", "newPassword" }` (12 to 72 bytes). Your other sessions are signed out.
 - The bootstrap `global-admin` must change its password first: `GET /api/auth/me` returns `"mustChangePassword": true`, and other admin routes answer 403 `PASSWORD_CHANGE_REQUIRED` until it does. This also applies once to an existing `global-admin` after upgrading (migration 0004).
-- `GET /api/auth/me` also returns `accessWindowTimeZone` (the `ACCESS_WINDOW_TZ` value), so the UI can show which zone window times are in.
+- `GET /api/auth/me` also returns `accessWindowTimeZone` (the `ACCESS_WINDOW_TZ` value), and `GET /api/windows` returns it as `timeZone`, so the UI can show which zone window times are in.
 - Timestamps: the DB stores UTC in `*_UTC` columns (migration 0005 renamed them, keeping data). API responses keep their `*_at_utc` keys, as ISO 8601 with `Z`. Report `from`/`to` take `yyyy-MM-dd` (a UTC day) or an instant with `Z` or an offset; see [docs/operations.md](docs/operations.md#reports-date-range).
 - Unexpected errors answer 500 `INTERNAL_ERROR` with a `requestId` that matches the backend log line. Details are in [docs/operations.md](docs/operations.md#errors-and-request-limits).
 - Public HTTPS is terminated by Caddy; the backend itself is internal HTTP-only inside the pod.

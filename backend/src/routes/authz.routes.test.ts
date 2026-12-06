@@ -284,6 +284,11 @@ function run(rawSql: string, params: unknown[]): unknown {
     const org = w.subject_type === "user" ? userById(w.subject_id)?.organization_id : apiById(w.subject_id)?.organization_id;
     return [{ organization_id: org ?? null, subject_type: w.subject_type, subject_id: w.subject_id }];
   }
+  if (/^SELECT id, subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC AS created_at_utc FROM access_windows WHERE subject_type = \? AND subject_id = \? ORDER BY id ASC LIMIT \?$/.test(s)) {
+    return state.windows
+      .filter((w) => w.subject_type === params[0] && w.subject_id === Number(params[1]))
+      .map((w) => ({ id: w.id, subject_type: w.subject_type, subject_id: w.subject_id, day_of_week: 1, start_time: "08:00:00", end_time: "17:00:00", is_active: 1, created_at_utc: TS }));
+  }
   if (/^SELECT id FROM (user_statuses|audit_actions|audit_entities) WHERE /.test(s)) {
     return [{ id: 1 }];
   }
@@ -553,6 +558,16 @@ describe("API list does not expose target_url to plain users", () => {
       expect(res.status).toBe(200);
       expect(res.body.items[0]).toHaveProperty("target_url");
     }
+  });
+
+  test("GET /windows names the access window time zone", async () => {
+    as(U.globalAdmin);
+    const w = state.windows[0];
+    const res = await call("GET", `/windows?subjectType=${w.subject_type}&subjectId=${w.subject_id}`);
+    expect(res.status).toBe(200);
+    expect(res.body.timeZone).toBe("Africa/Johannesburg");
+    expect(res.body.items.length).toBeGreaterThan(0);
+    expect(res.body.items[0].created_at_utc).toMatch(/Z$/);
   });
 
   test("the *_UTC columns keep their *_at_utc API keys, as ISO 8601 with Z", async () => {

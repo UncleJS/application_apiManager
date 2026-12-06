@@ -14,6 +14,7 @@ import { query, type QueryValue } from "../db/index";
 import { resolveListLimit } from "../utils/listLimit";
 import type { ProtectedContext } from "../types/http";
 import { WindowList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
+import { config } from "../config";
 
 type WindowsQuery = {
   subjectType?: string;
@@ -123,7 +124,8 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     const rows = await db.execute(
       sql`SELECT id, subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC AS created_at_utc FROM access_windows WHERE subject_type = ${subjectType} AND subject_id = ${subjectId} ORDER BY id ASC LIMIT ${limit}`
     );
-    return serializeUtcFields({ items: rows[0] });
+    // start_time and end_time are wall-clock times in this zone (ACCESS_WINDOW_TZ).
+    return { ...serializeUtcFields({ items: rows[0] }), timeZone: config.accessWindowTimeZone };
   }, { response: { 200: WindowList, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })
   .post(
     "/",
