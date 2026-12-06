@@ -5,15 +5,31 @@ import { getMatchingApi, getNowSast, isWithinWindows, ApiDefinition, UserRecord 
 import { logAccess } from "./logging";
 import { config } from "./config";
 import { nowUtc } from "./utils/datetime";
-import { buildCookie, parseCookies } from "./utils/cookies";
-import { getSessionUser, isSessionExpired, revokeSession, SESSION_COOKIE, touchSession } from "./sessions";
+import { getSessionUser, isSessionExpired, revokeSession, touchSession } from "./sessions";
 import { normalizeRole } from "./middleware/authenticate";
 import { db } from "./db/client";
 import { sql } from "drizzle-orm";
 import { assertSafeTargetUrl } from "./utils/network";
 
+// Headers set on EVERY gateway response (proxied, error or redirect). Upstream
+// content is untrusted: a sandboxed CSP gives any HTML an opaque origin with no
+// script, no plugins and no framing, nosniff stops type confusion, and CORP keeps
+// other sites from embedding the bytes.
+export const PROXY_FORCED_RESPONSE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  "content-security-policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "cross-origin-resource-policy": "same-origin"
+});
+
 const DROPPED_RESPONSE_HEADERS = new Set([
+  // State and capabilities an upstream must never grant on the gateway origin.
   "set-cookie",
+  "set-cookie2",
+  "service-worker-allowed",
+  "clear-site-data",
+  "refresh",
+  "link",
+  // Hop-by-hop.
   "transfer-encoding",
   "connection",
   "keep-alive",
@@ -22,8 +38,29 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "trailer",
   "proxy-authenticate",
   "proxy-authorization",
-  "proxy-connection"
+  "proxy-connection",
+  // Replaced by the forced values above.
+  ...Object.keys(PROXY_FORCED_RESPONSE_HEADERS)
 ]);
+
+// Whole header families dropped by prefix: CSP (incl. -Report-Only), CORS, and
+// COOP/COEP/CORP.
+const DROPPED_RESPONSE_HEADER_PREFIXES = ["content-security-policy", "access-control-", "cross-origin-"];
+
+function isDroppedResponseHeader(name: string): boolean {
+  const key = name.toLowerCase();
+  return DROPPED_RESPONSE_HEADERS.has(key) || DROPPED_RESPONSE_HEADER_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/** Apply the forced gateway headers to a response header bag. */
+export function applyForcedProxyHeaders(headers: Record<string, string | number>): void {
+  for (const key of Object.keys(headers)) {
+    if (isDroppedResponseHeader(key)) {
+      delete headers[key];
+    }
+  }
+  Object.assign(headers, PROXY_FORCED_RESPONSE_HEADERS);
+}
 
 const FORWARDED_REQUEST_HEADERS = new Set([
   "accept",
@@ -99,15 +136,36 @@ export function resolveUpstreamUrl(
   return { ok: true, href: resolved.toString() };
 }
 
+/** Upstream response headers minus everything the gateway drops or forces. */
 export function filterUpstreamResponseHeaders(headers: Headers): Record<string, string> {
   const upstreamHeaders: Record<string, string> = {};
   headers.forEach((value, key) => {
-    if (DROPPED_RESPONSE_HEADERS.has(key.toLowerCase())) {
+    if (isDroppedResponseHeader(key)) {
       return;
     }
-    upstreamHeaders[key] = value;
+    upstreamHeaders[key.toLowerCase()] = value;
   });
   return upstreamHeaders;
+}
+
+/** The full header set a proxied response is served with: filtered upstream + forced. */
+export function buildProxyResponseHeaders(headers: Headers): Record<string, string> {
+  return { ...filterUpstreamResponseHeaders(headers), ...PROXY_FORCED_RESPONSE_HEADERS };
+}
+
+/** Bearer token from an Authorization header, or undefined. Cookies are never read on the gateway. */
+export function gatewayBearerToken(authorization: string | string[] | undefined): string | undefined {
+  const value = Array.isArray(authorization) ? authorization[0] : authorization;
+  if (!value || !value.startsWith("Bearer ")) {
+    return undefined;
+  }
+  const token = value.slice("Bearer ".length).trim();
+  return token || undefined;
+}
+
+/** Where an unauthenticated browser on the gateway is sent: the admin host's login page. */
+export function gatewayLoginRedirect(adminOrigin: string): string {
+  return `${adminOrigin.replace(/\/+$/, "")}/login`;
 }
 
 export function isUpstreamRedirect(status: number): boolean {
@@ -300,13 +358,11 @@ async function authorize(
   reason?: { code: string; status: number; message: string; details?: Record<string, unknown> };
   user: UserRecord | null;
 }> {
-  const authHeader = headers.authorization as string | undefined;
   let user: UserRecord | null = null;
-  const cookieToken = parseCookies(headers.cookie as string | undefined)[SESSION_COOKIE];
-  const token =
-    authHeader && authHeader.startsWith("Bearer ")
-      ? authHeader.slice("Bearer ".length)
-      : cookieToken;
+  // Gateway auth is bearer-only. The admin session cookie is host-only to the
+  // admin origin and is deliberately never accepted here, so a browser visiting
+  // gateway content carries no ambient admin credential.
+  const token = gatewayBearerToken(headers.authorization);
   let sessionId: number | null = null;
 
   if (token) {
@@ -399,6 +455,8 @@ export async function handleProxy(context: {
   server?: { requestIP?: (request: Request) => { address?: string } | null | undefined } | null;
 }) {
   const { request, set, headers, server } = context;
+  // Forced first, so every exit path (404, deny, redirect, 5xx) carries them.
+  applyForcedProxyHeaders(set.headers);
   const start = Date.now();
   const url = new URL(request.url);
   const remoteAddress = server?.requestIP?.(request)?.address;
@@ -419,26 +477,11 @@ export async function handleProxy(context: {
     ) {
       const accept = (headers.accept as string) || "";
       if (accept.includes("text/html")) {
-        const returnTo = encodeURIComponent(`${url.pathname}${url.search}`);
+        // Login lives on the admin host. No returnTo: the requested path belongs
+        // to the gateway host, not to the admin UI.
         set.status = 302;
-        set.headers["Location"] = `/login?returnTo=${returnTo}`;
+        set.headers["Location"] = gatewayLoginRedirect(config.adminOrigin);
         return;
-      }
-    }
-
-    if (
-      decision.reason!.code === "SESSION_EXPIRED" ||
-      decision.reason!.code === "INVALID_TOKEN"
-    ) {
-      const cookieToken = parseCookies(headers.cookie as string | undefined)[SESSION_COOKIE];
-      if (cookieToken) {
-        set.headers["Set-Cookie"] = buildCookie(SESSION_COOKIE, "", {
-          httpOnly: true,
-          secure: true,
-          sameSite: "Strict",
-          path: "/",
-          maxAgeSeconds: 0
-        });
       }
     }
 
@@ -542,7 +585,7 @@ export async function handleProxy(context: {
       throw new Error("UPSTREAM_REDIRECT");
     }
 
-    const upstreamHeaders = filterUpstreamResponseHeaders(upstreamResponse.headers);
+    const upstreamHeaders = buildProxyResponseHeaders(upstreamResponse.headers);
 
     const responseHeaderBytes = computeHeaderBytes(upstreamHeaders);
     const { body: upstreamBody, responseBytes } = await readResponseWithLimit(

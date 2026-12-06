@@ -29,10 +29,15 @@ function resolveDbPassword(): string {
   return password || "api_manager_password";
 }
 
+function adminOrigin(): string {
+  const value = (process.env.CORS_ORIGIN ?? "").trim().replace(/\/+$/, "");
+  return value || "https://admin.localhost:1100";
+}
+
 export const config = {
   env: process.env.NODE_ENV ?? "development",
   host: process.env.HOST ?? "0.0.0.0",
-  port: Number.parseInt(process.env.PORT ?? "1101", 10),
+  port: Number.parseInt(process.env.PORT ?? "3001", 10),
   db: {
     host: process.env.DB_HOST ?? "127.0.0.1",
     port: Number.parseInt(process.env.DB_PORT ?? "3306", 10),
@@ -40,7 +45,13 @@ export const config = {
     password: resolveDbPassword(),
     database: process.env.DB_DATABASE ?? "api_manager"
   },
-  corsOrigin: process.env.CORS_ORIGIN ?? "https://localhost:1100",
+  // Gateway listener: serves ONLY proxied APIs, on its own port, so a request
+  // for the admin API can never reach the proxy (and the reverse).
+  gatewayPort: Number.parseInt(process.env.GATEWAY_PORT ?? "3002", 10),
+  // The admin origin (UI + /api). Used for CORS and for the CSRF Origin check,
+  // and as the target of the gateway's HTML login redirect.
+  corsOrigin: adminOrigin(),
+  adminOrigin: adminOrigin(),
   seedData: process.env.SEED_DATA === "true",
   seedAccessLogs: process.env.SEED_ACCESS_LOGS === "true",
   bootstrapAdmin: process.env.BOOTSTRAP_ADMIN !== "false",

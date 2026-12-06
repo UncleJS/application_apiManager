@@ -5,7 +5,7 @@ describe("proxy header filtering", () => {
   test("drops credentials and hop-by-hop headers", () => {
     const filtered = filterProxyHeaders({
       authorization: "Bearer secret",
-      cookie: "api_manager_session=secret",
+      cookie: "__Host-api_manager_session=secret",
       host: "localhost",
       "content-type": "application/json",
       accept: "application/json",

@@ -2,8 +2,28 @@ import crypto from "node:crypto";
 import { DateTime } from "luxon";
 import { query } from "./db/index";
 import { nowUtc, toUtcSql } from "./utils/datetime";
+import { buildCookie } from "./utils/cookies";
 
-export const SESSION_COOKIE = "api_manager_session";
+// `__Host-` prefix: browsers accept it only with Secure, Path=/ and no Domain,
+// so the cookie is pinned to the exact admin host that set it. Another host
+// (for example the gateway host) can never set, shadow or receive it.
+export const SESSION_COOKIE = "__Host-api_manager_session";
+
+/** Set-Cookie value carrying a session token, for the admin host only. */
+export function buildSessionCookie(token: string, maxAgeSeconds: number): string {
+  return buildCookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "Strict",
+    path: "/",
+    maxAgeSeconds
+  });
+}
+
+/** Set-Cookie value that clears the session cookie. */
+export function clearSessionCookie(): string {
+  return buildSessionCookie("", 0);
+}
 
 export type SessionUser = {
   session_id: number;

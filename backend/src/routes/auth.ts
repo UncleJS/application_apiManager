@@ -3,10 +3,10 @@ import { db } from "../db/client";
 import { sql } from "drizzle-orm";
 import { verifyAgainstDummy, verifyPassword } from "../auth";
 import { buildError } from "../utils/errors";
-import { buildCookie, parseCookies } from "../utils/cookies";
+import { parseCookies } from "../utils/cookies";
 import { config } from "../config";
 import { clearLoginFailures, isLoginLimited, loginAttemptKey, loginClientIp, recordLoginFailure } from "../utils/loginLimit";
-import { createSession, revokeSessionByToken, SESSION_COOKIE } from "../sessions";
+import { buildSessionCookie, clearSessionCookie, createSession, revokeSessionByToken, SESSION_COOKIE } from "../sessions";
 import { authenticatePlugin } from "../middleware/authenticate";
 import { OkResponse, MeResponse, ErrorResponse } from "../schemas/responses";
 
@@ -66,13 +66,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         hardMaxSeconds: config.sessionHardMaxSeconds
       });
 
-      set.headers["Set-Cookie"] = buildCookie(SESSION_COOKIE, token, {
-        httpOnly: true,
-        secure: true,
-        sameSite: "Strict",
-        path: "/",
-        maxAgeSeconds: config.sessionHardMaxSeconds
-      });
+      set.headers["Set-Cookie"] = buildSessionCookie(token, config.sessionHardMaxSeconds);
 
       return { ok: true };
     },
@@ -105,13 +99,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       await revokeSessionByToken(token);
     }
 
-    set.headers["Set-Cookie"] = buildCookie(SESSION_COOKIE, "", {
-      httpOnly: true,
-      secure: true,
-      sameSite: "Strict",
-      path: "/",
-      maxAgeSeconds: 0
-    });
+    set.headers["Set-Cookie"] = clearSessionCookie();
 
     return { ok: true };
   }, { response: { 200: OkResponse } });

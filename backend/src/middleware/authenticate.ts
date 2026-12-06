@@ -1,8 +1,8 @@
 import { Elysia } from "elysia";
 import { buildError } from "../utils/errors";
-import { buildCookie, parseCookies } from "../utils/cookies";
+import { parseCookies } from "../utils/cookies";
 import { config } from "../config";
-import { getSessionUser, isSessionExpired, revokeSession, SESSION_COOKIE, touchSession } from "../sessions";
+import { clearSessionCookie, getSessionUser, isSessionExpired, revokeSession, SESSION_COOKIE, touchSession } from "../sessions";
 
 export type AuthUser = {
   id: number;
@@ -53,13 +53,7 @@ export const authenticatePlugin = new Elysia({ name: "authenticate" }).derive(
     if (isSessionExpired(session, config.sessionIdleSeconds, config.sessionHardMaxSeconds)) {
       await revokeSession(session.session_id);
       if (source === "cookie") {
-        set.headers["Set-Cookie"] = buildCookie(SESSION_COOKIE, "", {
-          httpOnly: true,
-          secure: true,
-          sameSite: "Strict",
-          path: "/",
-          maxAgeSeconds: 0
-        });
+        set.headers["Set-Cookie"] = clearSessionCookie();
       }
       set.status = 401;
       return { authUser: null as AuthUser | null, _authError: buildError("SESSION_EXPIRED", "Session expired") };
