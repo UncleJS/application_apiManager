@@ -48,20 +48,26 @@ ADMIN_HOST=admin.localhost
 GATEWAY_HOST=gw.localhost
 
 # ── names ─────────────────────────────────────────────────────────────────────
-# Base names as they appear in quadlet/ and the image tags; each gets $SFX.
+# Base names as they appear in quadlet/, the Caddyfile and the image tags; each
+# gets $SFX. render_file replaces the longest names first, so a name that starts
+# with another (api-manager-db-app-pw vs api-manager-db) is suffixed once, whole.
 BASE_NAMES=(
   api-manager-pod
   api-manager-mariadb
   api-manager-backend
+  api-manager-migrate
   api-manager-frontend
   api-manager-edge
   api-manager-phpmyadmin
   api-manager-dev
   api-manager-db
-  api-manager-tls
-  api-manager-jwt
+  api-manager-backups
   api-manager-caddy-config
   api-manager-caddy-data
+  api-manager-db-root-pw
+  api-manager-db-app-pw
+  api-manager-db-migrate-pw
+  api-manager-bootstrap-pw
 )
 POD_NAME="api-manager-pod$SFX"
 POD_SERVICE="api-manager-pod$SFX-pod.service"
@@ -71,38 +77,81 @@ CTR_FRONTEND="api-manager-frontend$SFX"
 CTR_EDGE="api-manager-edge$SFX"
 CTR_PHPMYADMIN="api-manager-phpmyadmin$SFX"
 CTR_DEV="api-manager-dev$SFX"
+# One-shot containers the scripts run (podman run --rm, named so a leftover
+# from an interrupted run is found and removed).
+CTR_MIGRATE="api-manager-migrate$SFX"
+CTR_SEED="api-manager-seed$SFX"
+CTR_BACKUP="api-manager-backup$SFX"
+CTR_SCAN="api-manager-scan$SFX"
 IMAGE_BACKEND="localhost/api-manager-backend$SFX:latest"
+IMAGE_MIGRATE="localhost/api-manager-migrate$SFX:latest"
 IMAGE_FRONTEND="localhost/api-manager-frontend$SFX:latest"
 IMAGE_DEV="localhost/api-manager-dev$SFX:latest"
 # Volumes as named in quadlet/ (Quadlet creates them as systemd-<name>).
 VOLUMES=(
   "api-manager-db$SFX"
-  "api-manager-tls$SFX"
-  "api-manager-jwt$SFX"
   "api-manager-caddy-config$SFX"
   "api-manager-caddy-data$SFX"
+  "api-manager-backups$SFX"
 )
+# Volumes older installs created that no unit uses any more; uninstall.sh
+# --purge still removes them.
+LEGACY_VOLUMES=(
+  "api-manager-tls$SFX"
+  "api-manager-jwt$SFX"
+  "api-manager-dev$SFX"
+)
+DB_VOLUME="systemd-api-manager-db$SFX"
 CADDY_CONFIG_VOLUME="systemd-api-manager-caddy-config$SFX"
+CADDY_DATA_VOLUME="systemd-api-manager-caddy-data$SFX"
+BACKUP_VOLUME="systemd-api-manager-backups$SFX"
+# Trivy vulnerability DB cache (scripts/scan.sh); removed unless scan.sh --keep.
+TRIVY_CACHE_VOLUME="api-manager-trivy-cache$SFX"
 # Label put on every image (and build layer) the repo builds.
 IMAGE_LABEL="app=api-manager$SFX"
-# Third-party images pulled for this repo (runtime units, install, Containerfiles).
+# Third-party images, pinned (see "Image pinning" in docs/operations.md). Keep
+# these in step with the FROM lines and the Image= lines in quadlet/.
+BUN_IMAGE=docker.io/oven/bun:1.4.5-alpine
+MARIADB_IMAGE=docker.io/library/mariadb:11.8
+CADDY_IMAGE=docker.io/library/caddy:2.11
+PHPMYADMIN_IMAGE=docker.io/library/phpmyadmin:5.2
+BUSYBOX_IMAGE=docker.io/library/busybox:1.37
+TRIVY_IMAGE=docker.io/aquasec/trivy:0.77.0
+# Where scan.sh fetches the vulnerability DB from, tried in order.
+TRIVY_DB_REPOSITORIES="mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2"
 BASE_IMAGES=(
+  "$BUN_IMAGE"
+  "$MARIADB_IMAGE"
+  "$CADDY_IMAGE"
+  "$PHPMYADMIN_IMAGE"
+  "$BUSYBOX_IMAGE"
+  "$TRIVY_IMAGE"
+  # Tags older installs pulled; removed by uninstall.sh when unused.
   docker.io/oven/bun:1-alpine
   docker.io/oven/bun:1.2.15
   docker.io/library/mariadb:11.4
   docker.io/library/caddy:2.9
-  docker.io/library/phpmyadmin:5.2
   docker.io/library/busybox:latest
 )
 
-# The repo creates no Podman networks (the pod uses the default network) and
-# no Podman secrets (credentials come from the repo-local .env). Listed so
-# uninstall.sh removes and checks them if that ever changes.
+# The repo creates no Podman networks (the pod uses the default network).
 NETWORKS=()
-SECRETS=()
+# Podman secrets, created by install.sh from the repo-local .env (the source of
+# truth). The root password goes to MariaDB only; the backend gets the app
+# password (and the bootstrap password while BOOTSTRAP_ADMIN is on); the
+# migrator password goes only to the one-shot migrate container.
+SECRET_DB_ROOT="api-manager-db-root-pw$SFX"
+SECRET_DB_APP="api-manager-db-app-pw$SFX"
+SECRET_DB_MIGRATE="api-manager-db-migrate-pw$SFX"
+SECRET_BOOTSTRAP="api-manager-bootstrap-pw$SFX"
+SECRETS=("$SECRET_DB_ROOT" "$SECRET_DB_APP" "$SECRET_DB_MIGRATE" "$SECRET_BOOTSTRAP")
+# Non-secret settings for the units' EnvironmentFile=: .env minus every
+# password key (see env_write_runtime). Derived; rewritten by install.sh.
+RUNTIME_ENV_FILE="$ROOT_DIR/.env.runtime"
 # Every container this install's units and scripts name (incl. the pod infra).
 all_containers() {
-  printf '%s\n' "$CTR_EDGE" "$CTR_FRONTEND" "$CTR_BACKEND" "$CTR_PHPMYADMIN" "$CTR_MARIADB" "$CTR_DEV" "$POD_NAME-infra"
+  printf '%s\n' "$CTR_EDGE" "$CTR_FRONTEND" "$CTR_BACKEND" "$CTR_PHPMYADMIN" "$CTR_MARIADB" "$CTR_DEV" \
+    "$CTR_MIGRATE" "$CTR_SEED" "$CTR_BACKUP" "$CTR_SCAN" "$POD_NAME-infra"
 }
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -111,19 +160,27 @@ yellow() { printf '\033[0;33m%s\033[0m\n' "$*"; }
 red()    { printf '\033[0;31m%s\033[0m\n' "$*"; }
 step()   { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 
-# Rewrite a copied unit/config file in place for this install:
-# job suffix on every name, offset ports, and the repo-local .env path.
+# Rewrite a copied unit/config file in place for this install: job suffix on
+# every name, offset ports, and the repo-local env file paths.
 render_file() {
-  local file="$1" name expr=()
+  local file="$1" name expr=() i=0
   if [ -n "$SFX" ]; then
-    for name in "${BASE_NAMES[@]}"; do
-      expr+=(-e "s/\\b${name}\\b/${name}${SFX}/g")
+    # Longest names first, each through a placeholder, so a shorter name that
+    # is a prefix of a longer one (api-manager-db) never matches inside it.
+    local sorted=()
+    mapfile -t sorted < <(printf '%s\n' "${BASE_NAMES[@]}" | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-)
+    for name in "${sorted[@]}"; do
+      expr+=(-e "s/\\b${name}\\b/@@N${i}@@/g"); i=$((i + 1))
+    done
+    i=0
+    for name in "${sorted[@]}"; do
+      expr+=(-e "s/@@N${i}@@/${name}${SFX}/g"); i=$((i + 1))
     done
   fi
   # Ports go through placeholders first so a shifted port is never matched
   # again by the next rule (e.g. PORT_OFFSET=1 would turn 1100 into 1101).
   local base port tag
-  expr+=(-e "s|__REPO_ENV__|$ENV_FILE|g")
+  expr+=(-e "s|__REPO_ENV__|$ENV_FILE|g" -e "s|__RUNTIME_ENV__|$RUNTIME_ENV_FILE|g")
   for tag in WEB API PMA; do
     base="${tag}_PORT_BASE"; base="${!base}"
     expr+=(
@@ -230,7 +287,7 @@ random_secret() {
   printf '%s' "${out:0:len}"
 }
 
-# Normalisation shared by install.sh and dev.sh: fill DB_* from their MARIADB_*
+# Normalisation used by install.sh: fill DB_* from their MARIADB_*
 # aliases, and replace a placeholder bootstrap admin password with a generated
 # one. Works on the loaded copy (env_load).
 env_normalize_base() {
@@ -254,4 +311,86 @@ env_normalize_base() {
   if [ -z "$origin" ] || [[ "$origin" =~ ^https?://(admin\.)?localhost:[0-9]+/?$ ]]; then
     env_set CORS_ORIGIN "https://$ADMIN_HOST:$WEB_PORT"
   fi
+}
+
+# ── secrets and the runtime env file ──────────────────────────────────────────
+# Keys never written to $RUNTIME_ENV_FILE: anything that names a password,
+# secret, token or the phpMyAdmin basic_auth hash. Those reach containers only
+# as Podman secrets (or not at all).
+SECRET_KEY_RE='(PASSWORD|_PW$|SECRET|TOKEN|PMA_AUTH_)'
+
+# Write the non-secret keys of the loaded .env (env_load) to $1 (mode 600).
+# Returns 0 when the file content changed, 1 when it was already up to date.
+env_write_runtime() {
+  local file="$1" tmp i key
+  tmp="$(mktemp "${file}.XXXXXX")"
+  chmod 600 "$tmp"
+  {
+    printf '# Generated by scripts/install.sh from .env (password keys removed). Do not edit.\n'
+    for i in "${!_ENV_KEY[@]}"; do
+      key="${_ENV_KEY[$i]}"
+      [ -n "$key" ] || continue
+      [[ "$key" =~ $SECRET_KEY_RE ]] && continue
+      # Skip a key that appears again later (the last line wins, as in env_get).
+      [ "${_ENV_POS[$key]}" = "$i" ] || continue
+      printf '%s=%s\n' "$key" "${_ENV_VAL[$i]}"
+    done
+  } > "$tmp"
+  if [ -f "$file" ] && cmp -s "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
+  mv -f "$tmp" "$file"
+}
+
+# Create or update Podman secret $1 with value $2 (passed on stdin, never in
+# argv). Returns 0 when it was created or changed, 1 when already up to date.
+secret_put() {
+  local name="$1" value="$2" current
+  if podman secret exists "$name"; then
+    current="$(podman secret inspect --showsecret --format '{{.SecretData}}' "$name" 2>/dev/null || true)"
+    if [ "$current" = "$value" ]; then return 1; fi
+  fi
+  printf '%s' "$value" | podman secret create --replace "$name" - >/dev/null
+}
+
+secret_drop() {
+  if podman secret exists "$1"; then podman secret rm "$1" >/dev/null; fi
+}
+
+# Run the mariadb client as root inside the MariaDB container, SQL on stdin.
+# The root password is read from the mounted secret inside the container, so
+# it never appears in a host process's argv or environment.
+db_root_sql() {
+  podman exec -i "$CTR_MARIADB" sh -c 'MYSQL_PWD="$(cat /run/secrets/db-root-pw)" exec mariadb -uroot --batch --skip-column-names "$@"' sh "$@"
+}
+
+# True when MariaDB in the pod answers the image's own healthcheck.
+db_healthy() {
+  podman exec "$CTR_MARIADB" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1
+}
+
+# Run the seed script in a one-shot backend container in the pod. Seed users'
+# password goes in on stdin (never argv, env file or podman inspect); DB and
+# bootstrap passwords come from the mounted secrets, as in the backend unit.
+# $1 = SEED_DATA, $2 = SEED_ACCESS_LOGS, $3 = seed users' password.
+seed_run() {
+  local seed_data="$1" seed_access="$2" seed_pw="$3" secret_args=()
+  secret_args=(--secret "$SECRET_DB_APP,type=mount,target=db-app-pw,uid=10001,gid=10001,mode=0400"
+               --env DB_PASSWORD_FILE=/run/secrets/db-app-pw)
+  if podman secret exists "$SECRET_BOOTSTRAP"; then
+    secret_args+=(--secret "$SECRET_BOOTSTRAP,type=mount,target=bootstrap-pw,uid=10001,gid=10001,mode=0400"
+                  --env BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/secrets/bootstrap-pw)
+  fi
+  podman rm -f "$CTR_SEED" >/dev/null 2>&1 || true
+  printf '%s\n' "$seed_pw" | podman run --rm -i \
+    --name "$CTR_SEED" \
+    --pod "$POD_NAME" \
+    --cap-drop=ALL --security-opt=no-new-privileges \
+    --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+    --env-file "$RUNTIME_ENV_FILE" \
+    --env DB_HOST=127.0.0.1 --env DB_PORT=3306 \
+    "${secret_args[@]}" \
+    --env SEED_DATA="$seed_data" \
+    --env SEED_ACCESS_LOGS="$seed_access" \
+    --env ALLOW_SEED=true \
+    "$IMAGE_BACKEND" \
+    sh -c 'IFS= read -r SEED_USER_PASSWORD; export SEED_USER_PASSWORD; exec bun run seed'
 }

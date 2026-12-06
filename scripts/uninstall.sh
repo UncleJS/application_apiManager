@@ -4,9 +4,11 @@
 # Default: stops the services and clears failed units, removes the containers
 # (incl. build and one-shot containers), the pod and its infra container, the
 # images the repo built plus their labelled build layers, the third-party base
-# images unless something else still uses them, any networks/secrets the repo
-# created, and leftover state files. Named volumes and Quadlet units are kept.
-#   --purge            also delete the named volumes (without JOB: type YES to confirm)
+# images unless something else still uses them, the Podman secrets, the Trivy
+# cache volume, and leftover state files (.env.runtime). Named volumes (DB,
+# Caddy, backups) and Quadlet units are kept; .env stays in the checkout.
+#   --purge            also delete the named volumes, incl. the backups volume
+#                      (without JOB: type YES to confirm)
 #   --remove-quadlets  also delete the Quadlet units from ~/.config/containers/systemd
 # Finally it checks for leftovers, filtered to this install's exact names, and
 # exits non-zero if anything that should be gone is still there.
@@ -28,7 +30,8 @@ for arg in "$@"; do
       printf 'Stops API Manager and removes its services, containers, pod, built images,\n'
       printf 'build layers, unused base images and leftover state. Keeps volumes and\n'
       printf 'Quadlet units unless asked:\n'
-      printf '  --purge             Also delete the named volumes and their data\n'
+      printf '  --purge             Also delete the named volumes and their data: database,\n'
+      printf '                      Caddy CA/certs and the backups volume (all backups)\n'
       printf '                      (main install: asks you to type YES)\n'
       printf '  --remove-quadlets   Also remove the Quadlet units and run daemon-reload\n'
       printf 'Env: JOB=<slug> acts only on that job install (no prompt for --purge).\n'
@@ -43,7 +46,8 @@ TARGET="${TARGET:-main install}"
 
 # Confirm a main-install purge up front, before anything is removed.
 if [ "$PURGE" = "true" ] && [ -z "$JOB" ]; then
-  yellow "WARNING: --purge permanently deletes all database data, TLS and JWT keys."
+  yellow "WARNING: --purge permanently deletes the database, Caddy's CA and certificates,"
+  yellow "and the backups volume with every backup in it. Export backups first if you need them."
   printf 'Type YES to confirm: '
   confirm=""
   read -r confirm || true
@@ -62,17 +66,17 @@ mapfile -t services < <(all_services)
 # Oneshot service of the dev volume unit that older installs wrote.
 services+=("api-manager-dev$SFX-volume.service")
 mapfile -t containers < <(all_containers)
-repo_images=("$IMAGE_BACKEND" "$IMAGE_FRONTEND" "$IMAGE_DEV")
-# Volumes as Quadlet names them (systemd-<name>) and as install.sh creates them,
-# plus the dev volume older installs created.
+repo_images=("$IMAGE_BACKEND" "$IMAGE_MIGRATE" "$IMAGE_FRONTEND" "$IMAGE_DEV")
+# Volumes as Quadlet names them (systemd-<name>) and plain (older installs
+# created them with podman volume create), plus volumes no unit uses any more.
 vol_names=()
-for v in "${VOLUMES[@]}" "api-manager-dev$SFX"; do vol_names+=("$v" "systemd-$v"); done
-# Quadlet units this install may have written (plus the stale dev volume unit).
+for v in "${VOLUMES[@]}" "${LEGACY_VOLUMES[@]}"; do vol_names+=("$v" "systemd-$v"); done
+# Quadlet units this install may have written, plus units older installs wrote.
 units=()
 for unit in "$QUADLET_DIR"/*; do units+=("$(unit_dest "$unit")"); done
-units+=("$SYSTEMD_DIR/api-manager-dev$SFX.volume")
-# Legacy host copy of the env file written by older installs.
-state_files=("$SYSTEMD_DIR/api-manager$SFX.env")
+for v in "${LEGACY_VOLUMES[@]}"; do units+=("$SYSTEMD_DIR/$v.volume"); done
+# Derived runtime env file, and the host copy of the env file older installs wrote.
+state_files=("$RUNTIME_ENV_FILE" "$SYSTEMD_DIR/api-manager$SFX.env")
 
 # Print the lines of stdin that exactly match one of the arguments.
 only() { grep -Fx -f <(printf '%s\n' "$@") || true; }
@@ -183,7 +187,11 @@ done
 for f in "${state_files[@]}"; do
   if [ -e "$f" ]; then rm -f "$f" && green "  removed $f"; fi
 done
-green "  the repo creates no networks or secrets; .env stays in the repo checkout"
+# Trivy's vulnerability DB cache (scan.sh --keep leaves it); a cache, not data.
+if podman volume exists "$TRIVY_CACHE_VOLUME"; then
+  podman volume rm -f "$TRIVY_CACHE_VOLUME" >/dev/null && green "  removed volume $TRIVY_CACHE_VOLUME (scan cache)"
+fi
+green "  the repo creates no networks; .env (source of the secrets) stays in the repo checkout"
 
 # ── volumes ───────────────────────────────────────────────────────────────────
 if [ "$PURGE" = "true" ]; then
@@ -193,6 +201,7 @@ if [ "$PURGE" = "true" ]; then
       if podman volume rm -f "$vol" >/dev/null; then green "  removed volume $vol"; else red "  FAILED to remove volume $vol"; fi
     fi
   done
+  green "  the backups volume ($BACKUP_VOLUME) and every backup in it are gone"
 fi
 
 # ── Quadlet units ─────────────────────────────────────────────────────────────
@@ -222,6 +231,7 @@ fi
 if [ "${#SECRETS[@]}" -gt 0 ]; then
   report secrets "$(podman secret ls --format '{{.Name}}' | only "${SECRETS[@]}" | words)"
 fi
+report "scan cache volume" "$(podman volume ls --format '{{.Name}}' | only "$TRIVY_CACHE_VOLUME" | words)"
 report "state files" "$(for f in "${state_files[@]}"; do if [ -e "$f" ]; then printf '%s\n' "$f"; fi; done | words)"
 report "running or failed services" "$(list_units | awk '$3 == "active" || $3 == "failed" {print $1}' | only "${services[@]}" | words)"
 

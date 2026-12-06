@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh — build (or rebuild) the API Manager backend and frontend images.
+# build.sh — build (or rebuild) the API Manager backend (+ migrate) and frontend images.
 # Usage:
 #   scripts/build.sh            # build both
 #   scripts/build.sh backend    # backend only
@@ -27,6 +27,10 @@ if [ -n "$JOB" ]; then build_opts+=(--layers=false); fi
 if [ "$TARGET" != "frontend" ]; then
   step "Building backend image ($IMAGE_BACKEND)"
   podman build "${build_opts[@]}" -f "$ROOT_DIR/backend/Containerfile" -t "$IMAGE_BACKEND" "$ROOT_DIR/backend"
+  # Same Containerfile, "migrate" target: drizzle-kit + migrations, used by
+  # install.sh as a one-shot container (the runtime image has no drizzle-kit).
+  step "Building migrate image ($IMAGE_MIGRATE)"
+  podman build "${build_opts[@]}" --target migrate -f "$ROOT_DIR/backend/Containerfile" -t "$IMAGE_MIGRATE" "$ROOT_DIR/backend"
 fi
 if [ "$TARGET" != "backend" ]; then
   step "Building frontend image ($IMAGE_FRONTEND)"

@@ -20,6 +20,6 @@ green "Started. Endpoints:"
 printf '  Admin UI + API: https://%s:%s  (API under /api)\n' "$ADMIN_HOST" "$WEB_PORT"
 printf '  Gateway:        https://%s:%s  (proxied APIs only)\n' "$GATEWAY_HOST" "$API_PORT"
 if [ "$pma" = "true" ]; then
-  printf '  phpMyAdmin:     https://localhost:%s\n' "$PMA_PORT"
+  printf '  phpMyAdmin:     https://pma.localhost:%s  (basic auth: PMA_AUTH_USER / PMA_AUTH_PASSWORD in .env)\n' "$PMA_PORT"
 fi
 printf '  API docs:       https://%s:%s/api/docs when DOCS_ENABLED=true\n' "$ADMIN_HOST" "$WEB_PORT"

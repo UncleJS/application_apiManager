@@ -1,59 +1,72 @@
 #!/usr/bin/env bash
-# install.sh — first-time setup for API Manager
-# Copies Quadlet units, enables persistent container services, builds images,
-# seeds Caddyfile into named volume, starts the generated pod unit, waits for DB,
-# and runs migrations.
+# install.sh — install (or re-apply) API Manager.
+# Normalises the repo-local .env, creates the Podman secrets from it, writes the
+# non-secret runtime env file, renders the Quadlet units, builds the images,
+# writes the Caddyfile into its volume, starts the pod, sets the database
+# accounts and grants, runs migrations (and the optional seed), and starts the
+# app. Safe to re-run: changed units, images, secrets, settings or Caddyfile
+# restart exactly the services they affect.
 set -euo pipefail
 
 # shellcheck source=scripts/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
-# Per project standard, Quadlet EnvironmentFile= references the repo-local .env
-# directly — no host-level copy under ~/.config/containers/systemd/.
-ENV_DEST="$ENV_FILE"
 CADDYFILE="$ROOT_DIR/infra/caddy/Caddyfile"
+CADDYFILE_PMA="$ROOT_DIR/infra/caddy/Caddyfile.phpmyadmin"
 
 # ── argument parsing ──────────────────────────────────────────────────────────
 # Linger keeps user services running after logout / across reboots. It changes
 # host user state, so it is opt-in rather than silently enabled.
 LINGER_MODE="ask"   # ask | yes | no
-ENABLE_PHPMYADMIN="false"
+PMA_FLAG=""         # "" (use .env) | true | false
 for arg in "$@"; do
   case "$arg" in
     --enable-linger) LINGER_MODE="yes" ;;
     --no-linger)     LINGER_MODE="no" ;;
-    --enable-phpmyadmin) ENABLE_PHPMYADMIN="true" ;;
+    --enable-phpmyadmin)  PMA_FLAG="true" ;;
+    --disable-phpmyadmin) PMA_FLAG="false" ;;
     -h|--help)
-      printf 'Usage: %s [--enable-linger|--no-linger] [--enable-phpmyadmin]\n' "$(basename "$0")"
+      printf 'Usage: %s [--enable-linger|--no-linger] [--enable-phpmyadmin|--disable-phpmyadmin]\n' "$(basename "$0")"
       printf '  --enable-linger       Enable systemd linger (boot persistence) without prompting\n'
       printf '  --no-linger           Skip enabling linger\n'
-      printf '  --enable-phpmyadmin   Publish phpMyAdmin on https://localhost:%s\n' "$PMA_PORT"
+      printf '  --enable-phpmyadmin   Publish phpMyAdmin on https://pma.localhost:%s (behind basic auth);\n' "$PMA_PORT"
+      printf '                        saved as ENABLE_PHPMYADMIN=true in .env\n'
+      printf '  --disable-phpmyadmin  Stop and remove phpMyAdmin; saved as ENABLE_PHPMYADMIN=false\n'
+      printf 'Re-running applies changes: services whose unit, image, settings, secrets or\n'
+      printf 'Caddyfile changed are restarted.\n'
       printf 'Env: JOB=<slug> suffixes every name with -<slug>; PORT_OFFSET=<n> adds n to every published port.\n'
       exit 0 ;;
     *) red "Unknown argument: $arg"; exit 1 ;;
   esac
 done
 
+DB_PLACEHOLDERS=("" change_me api_manager_password root_password '010203!@')
+
 # Normalise the repo-local .env in place: aliases, generated secrets for
 # placeholder passwords, and local URLs that match the published ports.
-# $1 = .env path, $2 = "true" to turn phpMyAdmin on.
 normalize_env_file() {
-  local file="$1" enable_pma="${2:-false}"
-  local db_placeholders=("" change_me api_manager_password root_password '010203!@')
-  local root_new=false pass_new=false seed pw
+  local file="$1" root_new=false pass_new=false seed pw
   env_load "$file"
   env_normalize_base
+  env_alias MARIADB_DATABASE DB_DATABASE
+  env_alias MARIADB_USER DB_USER
+  if [ -z "$(env_get DB_DATABASE)" ]; then env_set DB_DATABASE api_manager; env_set MARIADB_DATABASE api_manager; fi
+  if [ -z "$(env_get DB_USER)" ]; then env_set DB_USER api_manager; env_set MARIADB_USER api_manager; fi
+  if [ -z "$(env_get DB_MIGRATE_USER)" ]; then env_set DB_MIGRATE_USER "$(env_get DB_USER)_migrate"; fi
 
-  if env_in "$(env_get MARIADB_ROOT_PASSWORD)" "${db_placeholders[@]}"; then
+  if env_in "$(env_get MARIADB_ROOT_PASSWORD)" "${DB_PLACEHOLDERS[@]}"; then
     pw="$(random_secret 32)"; env_set MARIADB_ROOT_PASSWORD "$pw"; root_new=true
   fi
-  if env_in "$(env_get MARIADB_PASSWORD)" "${db_placeholders[@]}"; then
+  if env_in "$(env_get MARIADB_PASSWORD)" "${DB_PLACEHOLDERS[@]}"; then
     pw="$(random_secret 32)"; env_set MARIADB_PASSWORD "$pw"; pass_new=true
   fi
-  if [ "$pass_new" = true ] || env_in "$(env_get DB_PASSWORD)" "${db_placeholders[@]}"; then
+  if [ "$pass_new" = true ] || env_in "$(env_get DB_PASSWORD)" "${DB_PLACEHOLDERS[@]}"; then
     env_set DB_PASSWORD "$(env_get MARIADB_PASSWORD)"
   fi
-  if [ "$root_new" = true ] || env_in "$(env_get DB_ROOT_PASSWORD)" "${db_placeholders[@]}"; then
+  if [ "$root_new" = true ] || env_in "$(env_get DB_ROOT_PASSWORD)" "${DB_PLACEHOLDERS[@]}"; then
     env_set DB_ROOT_PASSWORD "$(env_get MARIADB_ROOT_PASSWORD)"
+  fi
+  if env_in "$(env_get DB_MIGRATE_PASSWORD)" "${DB_PLACEHOLDERS[@]}"; then
+    env_set DB_MIGRATE_PASSWORD "$(random_secret 32)"
   fi
 
   seed="$(env_get SEED_DATA)"
@@ -62,9 +75,12 @@ normalize_env_file() {
     pw="$(random_secret 24)"; env_set SEED_USER_PASSWORD "$pw"
   fi
 
-  if [ "$enable_pma" = "true" ]; then env_set ENABLE_PHPMYADMIN true; fi
-
-  # CORS_ORIGIN is rewritten in env_normalize_base (common.sh), shared with dev.sh.
+  if [ -n "$PMA_FLAG" ]; then env_set ENABLE_PHPMYADMIN "$PMA_FLAG"; fi
+  if [ "$(env_get ENABLE_PHPMYADMIN | tr '[:upper:]' '[:lower:]')" = "true" ]; then
+    if [ -z "$(env_get PMA_AUTH_USER)" ]; then env_set PMA_AUTH_USER pma-admin; fi
+    if env_in "$(env_get PMA_AUTH_PASSWORD)" "" change_me; then env_set PMA_AUTH_PASSWORD "$(random_secret 32)"; fi
+  fi
+  # CORS_ORIGIN is rewritten in env_normalize_base (common.sh).
   env_save "$file"
 }
 
@@ -73,16 +89,23 @@ if [ ! -f "$ENV_FILE" ]; then
   red "ERROR: .env not found. Copy .env.example to .env and fill in values."
   exit 1
 fi
-
 if ! command -v podman >/dev/null 2>&1; then
   red "ERROR: podman not found."
   exit 1
 fi
+if [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" != "true" ]; then
+  red "ERROR: podman is not running rootless. Run this as your normal user, never with sudo."
+  exit 1
+fi
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+  red "ERROR: no systemd user session (is XDG_RUNTIME_DIR set?)."
+  exit 1
+fi
 
-
-# A job install shares the repo-local .env with every unit it renders, so it must
-# not run from a checkout whose .env the main install already uses.
-if [ -n "$JOB" ] && grep -qsF "EnvironmentFile=$ENV_FILE" "$SYSTEMD_DIR/api-manager-backend.container"; then
+# A job install renders its own units, but the repo-local .env (and the runtime
+# env file made from it) belongs to one install per checkout.
+if [ -n "$JOB" ] && grep -qsE "EnvironmentFile=($ENV_FILE|$RUNTIME_ENV_FILE)\$" \
+     "$SYSTEMD_DIR/api-manager-backend.container"; then
   red "ERROR: $ENV_FILE is used by the main install. Run JOB=$JOB from a separate worktree."
   exit 1
 fi
@@ -96,7 +119,6 @@ if [ "$LINGER_MODE" = "ask" ]; then
     LINGER_MODE="no"   # non-interactive default: do not change host user state silently
   fi
 fi
-
 if [ "$LINGER_MODE" = "yes" ]; then
   step "Enabling linger for $USER (boot persistence)"
   loginctl enable-linger "$USER"
@@ -104,139 +126,259 @@ else
   yellow "Skipping linger. Services will not auto-start on boot. Re-run with --enable-linger to enable, or: loginctl enable-linger $USER"
 fi
 
-# ── systemd user dir ──────────────────────────────────────────────────────────
-step "Preparing systemd user unit directory"
+# Services to restart because something they use changed (filled in below).
+declare -A RESTART=()
+POD_CHANGED=false
+mark() { local s; for s in "$@"; do RESTART["$s"]=1; done; }
+
+# ── .env, runtime env file, secrets ───────────────────────────────────────────
+step "Normalising .env and writing the runtime env file"
 mkdir -p "$SYSTEMD_DIR"
-
-# Normalise the repo-local .env in place and lock it down; Quadlet units read it
-# directly (no host-level copy).
-normalize_env_file "$ENV_FILE" "$ENABLE_PHPMYADMIN"
+normalize_env_file "$ENV_FILE"
 chmod 600 "$ENV_FILE"
-green "  Using repo-local env → $ENV_FILE"
-
-if [ "$ENABLE_PHPMYADMIN" != "true" ]; then
-  env_pma="$(grep '^ENABLE_PHPMYADMIN=' "$ENV_FILE" | cut -d= -f2- || true)"
-  if [ "$env_pma" = "true" ]; then
-    ENABLE_PHPMYADMIN="true"
-  fi
-fi
 
 reject_placeholder() {
-  local key="$1"
-  local value
-  value="$(grep "^${key}=" "$ENV_FILE" | cut -d= -f2- || true)"
-  case "$value" in
-    ""|change_me|api_manager_password|root_password|010203!@)
-      red "ERROR: ${key} is still a placeholder. Set a unique password in .env."
-      exit 1
-      ;;
-  esac
+  if env_in "$(env_get "$1")" "${DB_PLACEHOLDERS[@]}"; then
+    red "ERROR: $1 is still a placeholder. Set a unique password in .env."
+    exit 1
+  fi
 }
 reject_placeholder MARIADB_ROOT_PASSWORD
-reject_placeholder MARIADB_PASSWORD
 reject_placeholder DB_PASSWORD
-reject_placeholder DB_ROOT_PASSWORD
-
-# ── copy + patch Quadlet units ────────────────────────────────────────────────
-step "Installing runtime Quadlet units → $SYSTEMD_DIR"
-for unit in \
-  "$QUADLET_DIR"/*.pod \
-  "$QUADLET_DIR"/api-manager-db.volume \
-  "$QUADLET_DIR"/api-manager-tls.volume \
-  "$QUADLET_DIR"/api-manager-jwt.volume \
-  "$QUADLET_DIR"/api-manager-caddy-config.volume \
-  "$QUADLET_DIR"/api-manager-caddy-data.volume \
-  "$QUADLET_DIR"/api-manager-mariadb.container \
-  "$QUADLET_DIR"/api-manager-backend.container \
-  "$QUADLET_DIR"/api-manager-frontend.container \
-  "$QUADLET_DIR"/api-manager-edge.container; do
-  dest="$(unit_dest "$unit")"
-  cp "$unit" "$dest"
-  # Opt-in phpMyAdmin port: the pod unit carries it commented out
-  if [ "$ENABLE_PHPMYADMIN" = "true" ] && [ "$unit" = "$QUADLET_DIR/api-manager-pod.pod" ]; then
-    sed -i -E "s/^#(PublishPort=(127\\.0\\.0\\.1:)?${PMA_PORT_BASE}:${PMA_PORT_BASE})\$/\\1/" "$dest"
+reject_placeholder DB_MIGRATE_PASSWORD
+for key in DB_DATABASE DB_USER DB_MIGRATE_USER; do
+  if ! [[ "$(env_get "$key")" =~ ^[A-Za-z0-9_]{1,64}$ ]]; then
+    red "ERROR: $key must be 1-64 letters, digits or underscores."
+    exit 1
   fi
-  # Job suffix, port offset, and the absolute repo-local .env path
-  render_file "$dest"
-  green "  $(basename "$dest")"
+done
+if [ "$(env_get DB_USER)" = "$(env_get DB_MIGRATE_USER)" ]; then
+  red "ERROR: DB_MIGRATE_USER must differ from DB_USER."
+  exit 1
+fi
+if [ "$(env_get MARIADB_USER)" != "$(env_get DB_USER)" ] || [ "$(env_get MARIADB_DATABASE)" != "$(env_get DB_DATABASE)" ]; then
+  red "ERROR: MARIADB_USER/MARIADB_DATABASE must match DB_USER/DB_DATABASE in .env."
+  exit 1
+fi
+if [ "$(env_get MARIADB_PASSWORD)" != "$(env_get DB_PASSWORD)" ]; then
+  red "ERROR: MARIADB_PASSWORD and DB_PASSWORD differ in .env; set both to the same value."
+  exit 1
+fi
+
+DB_NAME="$(env_get DB_DATABASE)"
+DB_APP_USER="$(env_get DB_USER)"
+DB_MIGRATE_USER="$(env_get DB_MIGRATE_USER)"
+ENABLE_PHPMYADMIN=false
+if [ "$(env_get ENABLE_PHPMYADMIN | tr '[:upper:]' '[:lower:]')" = "true" ]; then ENABLE_PHPMYADMIN=true; fi
+BOOTSTRAP_ON=true
+if [ "$(env_get BOOTSTRAP_ADMIN | tr '[:upper:]' '[:lower:]')" = "false" ]; then BOOTSTRAP_ON=false; fi
+
+if env_write_runtime "$RUNTIME_ENV_FILE"; then
+  green "  runtime env updated → $RUNTIME_ENV_FILE"
+  # MariaDB reads its MARIADB_* keys only when it initialises an empty volume;
+  # later account changes go through the grants step below, so no restart.
+  mark "$(svc backend)"
+else
+  green "  runtime env unchanged → $RUNTIME_ENV_FILE"
+fi
+
+step "Creating Podman secrets"
+# MariaDB keeps the root password it was initialised with. When
+# MARIADB_ROOT_PASSWORD changes and MariaDB is running, set the new one first,
+# authenticating with the old one (still mounted in the running container).
+new_root_pw="$(env_get MARIADB_ROOT_PASSWORD)"
+if podman secret exists "$SECRET_DB_ROOT" \
+   && [ "$(podman secret inspect --showsecret --format '{{.SecretData}}' "$SECRET_DB_ROOT")" != "$new_root_pw" ] \
+   && systemctl --user is-active --quiet "$(svc mariadb)"; then
+  step "Changing the MariaDB root password"
+  root_sql_pw="${new_root_pw//\\/\\\\}"; root_sql_pw="${root_sql_pw//\'/\'\'}"
+  printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$root_sql_pw" | db_root_sql
+  unset root_sql_pw
+fi
+if secret_put "$SECRET_DB_ROOT" "$new_root_pw"; then
+  green "  $SECRET_DB_ROOT (created/updated)"
+  mark "$(svc mariadb)"
+else
+  green "  $SECRET_DB_ROOT (unchanged)"
+fi
+if secret_put "$SECRET_DB_APP" "$(env_get DB_PASSWORD)"; then
+  green "  $SECRET_DB_APP (created/updated)"
+  mark "$(svc backend)"
+else
+  green "  $SECRET_DB_APP (unchanged)"
+fi
+if secret_put "$SECRET_DB_MIGRATE" "$(env_get DB_MIGRATE_PASSWORD)"; then
+  green "  $SECRET_DB_MIGRATE (created/updated)"
+else
+  green "  $SECRET_DB_MIGRATE (unchanged)"
+fi
+if [ "$BOOTSTRAP_ON" = "true" ]; then
+  if secret_put "$SECRET_BOOTSTRAP" "$(env_get BOOTSTRAP_ADMIN_PASSWORD)"; then
+    green "  $SECRET_BOOTSTRAP (created/updated)"
+    mark "$(svc backend)"
+  else
+    green "  $SECRET_BOOTSTRAP (unchanged)"
+  fi
+fi
+# A disabled bootstrap secret is dropped once the backend no longer uses it (end).
+
+# ── Quadlet units ─────────────────────────────────────────────────────────────
+# Render each unit to a temp file and install it only when it differs, so a
+# re-run knows exactly which services need a restart.
+step "Installing runtime Quadlet units → $SYSTEMD_DIR"
+render_tmp="$(mktemp -d)"
+trap 'rm -rf "$render_tmp"' EXIT
+
+# $1 = unit in quadlet/, $2 = service it generates (or "" for volumes).
+install_unit() {
+  local src="$1" service="$2" dest tmp
+  dest="$(unit_dest "$src")"
+  tmp="$render_tmp/$(basename "$dest")"
+  cp "$src" "$tmp"
+  case "$(basename "$src")" in
+    api-manager-pod.pod)
+      if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
+        sed -i -E "s/^#(PublishPort=(127\\.0\\.0\\.1:)?${PMA_PORT_BASE}:${PMA_PORT_BASE})\$/\\1/" "$tmp"
+      fi ;;
+    api-manager-backend.container)
+      if [ "$BOOTSTRAP_ON" != "true" ]; then
+        sed -i -E '/^(Secret=api-manager-bootstrap-pw,|Environment=BOOTSTRAP_ADMIN_PASSWORD_FILE=)/d' "$tmp"
+      fi ;;
+  esac
+  render_file "$tmp"
+  if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+    green "  $(basename "$dest") (unchanged)"
+    return 0
+  fi
+  cp "$tmp" "$dest"
+  green "  $(basename "$dest") (updated)"
+  if [ "$(basename "$src")" = "api-manager-pod.pod" ]; then POD_CHANGED=true; fi
+  if [ -n "$service" ]; then mark "$service"; fi
+}
+
+install_unit "$QUADLET_DIR/api-manager-pod.pod" "$POD_SERVICE"
+for v in db caddy-config caddy-data backups; do
+  install_unit "$QUADLET_DIR/api-manager-$v.volume" ""
+done
+for c in mariadb backend frontend edge; do
+  install_unit "$QUADLET_DIR/api-manager-$c.container" "$(svc "$c")"
 done
 
+pma_dest="$(unit_dest "$QUADLET_DIR/api-manager-phpmyadmin.container")"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
-  pma_dest="$(unit_dest "$QUADLET_DIR/api-manager-phpmyadmin.container")"
-  cp "$QUADLET_DIR/api-manager-phpmyadmin.container" "$pma_dest"
-  render_file "$pma_dest"
-  green "  $(basename "$pma_dest") (opt-in)"
+  install_unit "$QUADLET_DIR/api-manager-phpmyadmin.container" "$(svc phpmyadmin)"
+elif [ -f "$pma_dest" ]; then
+  # Stop it before its unit goes, or it keeps running with its port published.
+  systemctl --user stop "$(svc phpmyadmin)" 2>/dev/null || true
+  rm -f "$pma_dest"
+  green "  phpMyAdmin stopped and its unit removed (disabled)"
 else
-  rm -f "$(unit_dest "$QUADLET_DIR/api-manager-phpmyadmin.container")"
   green "  phpMyAdmin skipped (pass --enable-phpmyadmin or set ENABLE_PHPMYADMIN=true)"
 fi
 
-green "  Dev Quadlet is managed separately via scripts/dev.sh"
-
-for stale_unit in "api-manager-dev$SFX.container" "api-manager-dev$SFX.volume"; do
-  target="$SYSTEMD_DIR/$stale_unit"
-  if [ -f "$target" ]; then
-    rm -f "$target"
-    green "  removed stale $stale_unit"
+# Units older installs wrote that no longer exist in quadlet/.
+for stale in "api-manager-dev$SFX.container" "api-manager-dev$SFX.volume" \
+             "api-manager-tls$SFX.volume" "api-manager-jwt$SFX.volume"; do
+  if [ -f "$SYSTEMD_DIR/$stale" ]; then
+    rm -f "$SYSTEMD_DIR/$stale"
+    green "  removed stale $stale"
   fi
 done
+green "  Dev Quadlet is managed separately via scripts/dev.sh"
 
-# ── daemon-reload ─────────────────────────────────────────────────────────────
 step "Reloading systemd user daemon"
 systemctl --user daemon-reload
 
-# ── build images ─────────────────────────────────────────────────────────────
+# ── build images ──────────────────────────────────────────────────────────────
+image_id() { podman image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
+backend_before="$(image_id "$IMAGE_BACKEND")"
+frontend_before="$(image_id "$IMAGE_FRONTEND")"
 "$ROOT_DIR/scripts/build.sh"
+if [ "$(image_id "$IMAGE_BACKEND")" != "$backend_before" ]; then mark "$(svc backend)"; fi
+if [ "$(image_id "$IMAGE_FRONTEND")" != "$frontend_before" ]; then mark "$(svc frontend)"; fi
 
-# ── create named volumes (idempotent) ─────────────────────────────────────────
-step "Creating named volumes"
-for vol in "${VOLUMES[@]}"; do
-  podman volume inspect "$vol" >/dev/null 2>&1 || podman volume create "$vol"
-  green "  $vol"
-done
-
-# ── seed Caddyfile into named volume ──────────────────────────────────────────
-step "Writing Caddyfile into $CADDY_CONFIG_VOLUME volume"
-caddy_input="$(mktemp)"
-trap 'rm -f "$caddy_input"' EXIT
-cat "$CADDYFILE" > "$caddy_input"
+# ── Caddyfile ─────────────────────────────────────────────────────────────────
+step "Rendering the Caddyfile"
+systemctl --user start "api-manager-caddy-config$SFX-volume.service"
+caddy_input="$render_tmp/Caddyfile"
+cp "$CADDYFILE" "$caddy_input"
+max_body="$(env_get PROXY_MAX_REQUEST_BYTES)"
+if ! [[ "$max_body" =~ ^[0-9]+$ ]]; then max_body=10485760; fi
+sed -i "s/__PROXY_MAX_REQUEST_BYTES__/$max_body/" "$caddy_input"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
-  cat "$ROOT_DIR/infra/caddy/Caddyfile.phpmyadmin" >> "$caddy_input"
+  pma_user="$(env_get PMA_AUTH_USER)"
+  pma_pw="$(env_get PMA_AUTH_PASSWORD)"
+  if ! [[ "$pma_user" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+    red "ERROR: PMA_AUTH_USER must be 1-64 letters, digits, '.', '_' or '-'."
+    exit 1
+  fi
+  # bcrypt hash made inside the caddy image (password on stdin). Kept in .env
+  # with a fingerprint of the password, so it is only remade when the password
+  # changes (a new salt each run would change the Caddyfile every time).
+  pma_fp="$(printf '%s' "$pma_pw" | sha256sum | cut -c1-64)"
+  pma_hash="$(env_get PMA_AUTH_HASH)"
+  if [ -z "$pma_hash" ] || [ "$(env_get PMA_AUTH_HASH_FOR)" != "$pma_fp" ]; then
+    pma_hash="$(printf '%s\n' "$pma_pw" | podman run --rm -i "$CADDY_IMAGE" caddy hash-password | tail -n1)"
+    if ! [[ "$pma_hash" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
+      red "ERROR: caddy hash-password returned no bcrypt hash."
+      exit 1
+    fi
+    env_set PMA_AUTH_HASH "$pma_hash"
+    env_set PMA_AUTH_HASH_FOR "$pma_fp"
+    env_save "$ENV_FILE"
+  fi
+  pma_block="$(cat "$CADDYFILE_PMA")"
+  pma_block="${pma_block//__PMA_AUTH_USER__/$pma_user}"
+  pma_block="${pma_block//__PMA_AUTH_HASH__/$pma_hash}"
+  printf '%s\n' "$pma_block" >> "$caddy_input"
 fi
 render_file "$caddy_input"
-podman run --rm -i \
-  -v "$CADDY_CONFIG_VOLUME":/etc/caddy:Z \
-  docker.io/library/busybox:latest \
-  sh -lc 'cat > /etc/caddy/Caddyfile && echo "Caddyfile written"' < "$caddy_input"
+current_caddy="$render_tmp/Caddyfile.current"
+podman run --rm -v "$CADDY_CONFIG_VOLUME":/etc/caddy:ro,Z "$BUSYBOX_IMAGE" \
+  sh -c 'cat /etc/caddy/Caddyfile 2>/dev/null || true' > "$current_caddy"
+CADDY_CHANGED=false
+if ! cmp -s "$caddy_input" "$current_caddy"; then CADDY_CHANGED=true; mark "$(svc edge)"; fi
+# Validate before it goes live, so a bad edit never takes the edge down.
+podman run --rm -i "$CADDY_IMAGE" sh -c 'cat > /tmp/Caddyfile && caddy validate --adapter caddyfile --config /tmp/Caddyfile >/dev/null 2>&1' \
+  < "$caddy_input" || { red "ERROR: the rendered Caddyfile does not validate."; exit 1; }
 
-# ── start services ────────────────────────────────────────────────────────────
-step "Starting runtime systemd user container services"
-green "  Quadlet applies [Install] from source units during generation; generated services are not enabled directly"
-green "  Dev Quadlet is not installed by scripts/install.sh; use scripts/dev.sh for local development"
+# ── stop what must restart ────────────────────────────────────────────────────
+# A changed pod unit (published ports) needs the whole pod re-created; other
+# changes restart only the affected services. Stopped services are started
+# again below, in dependency order.
+is_active() { systemctl --user is-active --quiet "$1"; }
+if [ "$POD_CHANGED" = "true" ] && is_active "$POD_SERVICE"; then
+  step "Pod unit changed: stopping the pod so it is re-created"
+  systemctl --user stop "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)" 2>/dev/null || true
+  systemctl --user stop "$POD_SERVICE" || true
+else
+  for s in "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)"; do
+    if [ -n "${RESTART[$s]-}" ] && is_active "$s"; then
+      step "Stopping $s to apply changes"
+      systemctl --user stop "$s"
+    fi
+  done
+fi
 
-step "Starting generated api-manager pod unit and MariaDB"
+if [ "$CADDY_CHANGED" = "true" ]; then
+  step "Writing Caddyfile into $CADDY_CONFIG_VOLUME"
+  podman run --rm -i -v "$CADDY_CONFIG_VOLUME":/etc/caddy:Z "$BUSYBOX_IMAGE" \
+    sh -c 'cat > /etc/caddy/Caddyfile' < "$caddy_input"
+  green "  Caddyfile written"
+else
+  green "  Caddyfile unchanged"
+fi
+
+# ── database ──────────────────────────────────────────────────────────────────
+step "Starting the pod and MariaDB (waits for its healthcheck)"
 systemctl --user start "$POD_SERVICE"
 systemctl --user start "$(svc mariadb)"
-
-# ── wait for MariaDB ──────────────────────────────────────────────────────────
-step "Waiting for MariaDB to be ready"
-# Load DB root password from env file
-DB_ROOT_PASSWORD="$(grep '^MARIADB_ROOT_PASSWORD=' "$ENV_FILE" | cut -d= -f2-)"
-if [ -z "$DB_ROOT_PASSWORD" ]; then
-  red "ERROR: MARIADB_ROOT_PASSWORD is empty."
-  exit 1
-fi
 RETRIES="${DB_WAIT_RETRIES:-60}"
-DELAY_S=2
 db_ready=false
 for attempt in $(seq 1 "$RETRIES"); do
-  if podman exec "$CTR_MARIADB" \
-       env MYSQL_PWD="$DB_ROOT_PASSWORD" mariadb-admin ping -h 127.0.0.1 -u root --silent 2>/dev/null; then
-    db_ready=true
-    break
-  fi
+  if db_healthy; then db_ready=true; break; fi
   printf '  attempt %d/%d...\r' "$attempt" "$RETRIES"
-  sleep "$DELAY_S"
+  sleep 2
 done
 if [ "$db_ready" != "true" ]; then
   red "ERROR: Database not ready after $RETRIES attempts."
@@ -244,43 +386,58 @@ if [ "$db_ready" != "true" ]; then
 fi
 green "  MariaDB ready"
 
-# ── run Drizzle migrations ────────────────────────────────────────────────────
-step "Running database migrations"
+# Account setup as root (password read inside the container; the SQL with the
+# app and migrator passwords goes in on stdin). The runtime user gets DML only;
+# the migrator gets DDL and is used only by the migrate container.
+step "Applying database accounts and grants"
+sql_str() { local s="${1//\\/\\\\}"; printf "'%s'" "${s//\'/\'\'}"; }
+{
+  printf 'CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;\n' "$DB_NAME"
+  for pair in "$DB_APP_USER:DB_PASSWORD" "$DB_MIGRATE_USER:DB_MIGRATE_PASSWORD"; do
+    user="${pair%%:*}"; pw="$(env_get "${pair#*:}")"
+    printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY %s;\n" "$user" "$(sql_str "$pw")"
+    printf "ALTER USER '%s'@'%%' IDENTIFIED BY %s;\n" "$user" "$(sql_str "$pw")"
+    printf "REVOKE ALL PRIVILEGES, GRANT OPTION FROM '%s'@'%%';\n" "$user"
+  done
+  printf "GRANT SELECT, INSERT, UPDATE, DELETE ON \`%s\`.* TO '%s'@'%%';\n" "$DB_NAME" "$DB_APP_USER"
+  printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" "$DB_NAME" "$DB_MIGRATE_USER"
+  printf 'FLUSH PRIVILEGES;\n'
+} | db_root_sql || {
+  red "ERROR: could not apply grants as root. If MARIADB_ROOT_PASSWORD in .env was changed after"
+  red "the first install, set it back (MariaDB keeps the password it was initialised with)."
+  exit 1
+}
+green "  $DB_APP_USER: SELECT, INSERT, UPDATE, DELETE on $DB_NAME"
+green "  $DB_MIGRATE_USER: all privileges on $DB_NAME (migrations only)"
+
+step "Running database migrations (as $DB_MIGRATE_USER)"
+podman rm -f "$CTR_MIGRATE" >/dev/null 2>&1 || true
 podman run --rm \
+  --name "$CTR_MIGRATE" \
   --pod "$POD_NAME" \
-  --env DB_HOST=127.0.0.1 \
-  --env DB_PORT=3306 \
-  --env HOST=0.0.0.0 \
-  --env PORT="$BACKEND_INTERNAL_PORT" \
-  --env-file "$ENV_DEST" \
-  "$IMAGE_BACKEND" \
-  bun run db:migrate
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+  --env DB_HOST=127.0.0.1 --env DB_PORT=3306 \
+  --env DB_DATABASE="$DB_NAME" --env DB_USER="$DB_MIGRATE_USER" \
+  --secret "$SECRET_DB_MIGRATE,type=mount,target=db-migrate-pw,uid=10001,gid=10001,mode=0400" \
+  --env DB_PASSWORD_FILE=/run/secrets/db-migrate-pw \
+  "$IMAGE_MIGRATE"
 
-# ── optional seed ─────────────────────────────────────────────────────────────
-SEED_DATA="$(grep '^SEED_DATA=' "$ENV_FILE" | cut -d= -f2- || echo 'false')"
-SEED_ACCESS_LOGS="$(grep '^SEED_ACCESS_LOGS=' "$ENV_FILE" | cut -d= -f2- || echo 'false')"
-
+SEED_DATA="$(env_get SEED_DATA)"; SEED_DATA="${SEED_DATA:-false}"
+SEED_ACCESS_LOGS="$(env_get SEED_ACCESS_LOGS)"; SEED_ACCESS_LOGS="${SEED_ACCESS_LOGS:-false}"
 if [ "$SEED_DATA" = "true" ] || [ "$SEED_ACCESS_LOGS" = "true" ]; then
   step "Seeding database"
-  podman run --rm \
-    --pod "$POD_NAME" \
-    --env DB_HOST=127.0.0.1 \
-    --env DB_PORT=3306 \
-    --env HOST=0.0.0.0 \
-    --env PORT="$BACKEND_INTERNAL_PORT" \
-    --env-file "$ENV_DEST" \
-    -e SEED_DATA="$SEED_DATA" \
-    -e SEED_ACCESS_LOGS="$SEED_ACCESS_LOGS" \
-    -e ALLOW_SEED=true \
-    "$IMAGE_BACKEND" \
-    bun run seed
+  seed_run "$SEED_DATA" "$SEED_ACCESS_LOGS" "$(env_get SEED_USER_PASSWORD)"
 fi
 
-step "Starting backend, frontend, and edge services"
+# ── app ───────────────────────────────────────────────────────────────────────
+step "Starting backend, frontend and edge"
 systemctl --user start "$(svc backend)" "$(svc frontend)" "$(svc edge)"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
   systemctl --user start "$(svc phpmyadmin)"
 fi
+# The backend unit no longer mounts a disabled bootstrap secret: drop it.
+if [ "$BOOTSTRAP_ON" != "true" ]; then secret_drop "$SECRET_BOOTSTRAP"; fi
 
 # ── done ──────────────────────────────────────────────────────────────────────
 green ""
@@ -288,7 +445,7 @@ green "API Manager installed successfully${JOB:+ (job $JOB)}"
 green "  Admin UI + API: https://${ADMIN_HOST}:${WEB_PORT}  (API under /api)"
 green "  Gateway:        https://${GATEWAY_HOST}:${API_PORT}  (proxied APIs only)"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
-  green "  phpMyAdmin:     https://localhost:${PMA_PORT}"
+  green "  phpMyAdmin:     https://pma.localhost:${PMA_PORT}  (basic auth: PMA_AUTH_USER / PMA_AUTH_PASSWORD in .env)"
 else
   green "  phpMyAdmin:     disabled"
 fi
