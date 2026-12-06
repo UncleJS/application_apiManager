@@ -10,6 +10,8 @@
 
 - [Quickstart (Podman Quadlet)](#quickstart-podman-quadlet)
 - [Sessions](#sessions)
+- [Login limits and passwords](#login-limits-and-passwords)
+- [Errors and request limits](#errors-and-request-limits)
 - [Health checks](#health-checks)
 - [Secrets](#secrets)
 - [Database accounts](#database-accounts)
@@ -54,7 +56,9 @@ Notes:
 ## Sessions
 - Browser sessions use the cookie `__Host-api_manager_session` (`Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`). It is valid on the admin host only.
 - On the admin API, clients can send the session token as the cookie or as `Authorization: Bearer <token>`. On the gateway host, only `Authorization: Bearer <token>` is accepted.
-- Idle timeout: 60 minutes. Hard max: 180 minutes.
+- Idle timeout: 60 minutes. Hard max: 180 minutes. Last activity is written at most every `SESSION_TOUCH_INTERVAL_SECONDS` (default 60), so the idle timeout is accurate to within that interval.
+- Revoked and expired sessions are deleted 24 hours after they end, by a timer that runs every `SESSION_PURGE_INTERVAL_SECONDS` (default 3600).
+- Sessions are revoked when a user is archived, changes organization, changes role or gets a new password, and when an organization is archived (all its users). Users of an archived organization cannot log in, and their existing sessions are refused with 403 `ORG_ARCHIVED` on the admin API and the gateway.
 
 API client usage:
 - `POST https://admin.localhost:1100/api/auth/login` with JSON `{ "username": "...", "password": "..." }`, plus `Content-Type: application/json` and an `X-Requested-With` header (any value).
@@ -68,6 +72,39 @@ CSRF rules on the admin API (checked before authentication):
 - `POST`, `PUT`, `PATCH` and `DELETE` need an `X-Requested-With` header (otherwise 403 `CSRF_HEADER_REQUIRED`).
 - A request body must be `application/json` (otherwise 415 `UNSUPPORTED_MEDIA_TYPE`).
 - Responses carry `Vary: Origin, Sec-Fetch-Site`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Login limits and passwords
+Failed logins are counted in memory, per backend process, at three levels. A locked key answers 429 `RATE_LIMITED` with a `Retry-After` header, before the password is checked.
+
+| Key | Failures | Window | First lock | Longest lock |
+|-----|----------|--------|------------|--------------|
+| Client address + username | 10 | 15 minutes | 15 minutes | 2 hours |
+| Client address (any username) | 50 | 15 minutes | 15 minutes | 2 hours |
+| Username (any address) | 30 | 15 minutes | 5 minutes | 1 hour |
+
+- Each repeat lock of the same key doubles its length, up to the longest lock. The username lock is shorter so that an attacker cannot keep a real user locked out for long. A successful login clears the address + username and username counters, not the address counter.
+- The client address is the TCP peer, or the last `X-Forwarded-For` hop when the peer is the in-pod Caddy. Earlier hops are client-supplied and ignored.
+- At most 10,000 keys are kept per level; stale ones are swept with the session purge.
+- Logins, failures, lockouts, logouts, session revokes and password changes are written to `audit_logs`.
+
+Passwords:
+- Hashed with bcrypt, cost 12 (Bun's native implementation). Hashes made by the old bcryptjs library (`$2a$`) still verify.
+- New passwords are 12 to 72 bytes. bcrypt ignores everything after 72 bytes, so longer passwords are refused (400 `PASSWORD_TOO_LONG`), not truncated. A login with a longer password simply fails.
+- `POST /api/auth/password` with `{ "currentPassword": "...", "newPassword": "..." }` changes the caller's own password. It signs out every other session of that user and keeps the current one. Wrong current passwords count toward the login limits.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Errors and request limits
+- Unexpected admin API errors answer 500 `{ "code": "INTERNAL_ERROR", "message": "Internal server error", "requestId": "..." }` with an `X-Request-Id` header. The details are only in the backend log, under the same request id: `podman logs <backend container> | grep <requestId>`.
+- Validation errors (422) and unknown routes (404) keep their usual shapes.
+- Admin API responses carry `Cache-Control: no-store`.
+- Admin request bodies are limited to `ADMIN_MAX_REQUEST_BYTES` (default 1 MiB). The gateway listener accepts `PROXY_MAX_REQUEST_BYTES` plus 64 KiB; the proxy itself answers 413 `REQUEST_TOO_LARGE` above `PROXY_MAX_REQUEST_BYTES`.
+- At most `PROXY_MAX_CONCURRENCY` (default 16) requests are proxied at once. More get 503 `PROXY_BUSY` with `Retry-After: 1`.
+- Every upstream request carries `X-Api-Manager-Gateway: 1`. A request that arrives at the gateway with that header has looped back through it and gets 508 `LOOP_DETECTED`.
+- Every database connection runs `SET time_zone = '+00:00'`, so database-side timestamps are UTC whatever the server's zone.
+- The backend refuses to start when a numeric setting is not a whole number in range, or when the bootstrap password is shorter than 16 characters or longer than 72 bytes. The log lists every problem.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -204,7 +241,11 @@ Enable access log seed generation (250k rows for 2025-01-01 to 2026-02-03):
 - Without `SEED_DATA`, the bootstrap admin password comes from `BOOTSTRAP_ADMIN_PASSWORD` and must not be left at a placeholder value.
 - `BOOTSTRAP_ADMIN=false` (any case) turns the bootstrap admin off; `install.sh` then stops mounting the bootstrap secret and removes it.
 - With `SEED_DATA=true`, `global-admin` is also part of the seeded user set and uses the shared seeded-user password described above.
-- Changing `BOOTSTRAP_ADMIN_PASSWORD` does not rotate an existing `global-admin` password. Change it through the users API, which revokes that user's sessions.
+- The bootstrap account is created only when no active global admin exists. A restart never re-activates, re-promotes or resets an existing `global-admin`, even if it was archived or demoted.
+- `BOOTSTRAP_ADMIN_PASSWORD` must be 16 to 72 bytes (`scripts/install.sh` generates 32 characters when it is a placeholder).
+- The bootstrap account must change its password at first login. Until then `GET /api/auth/me` returns `"mustChangePassword": true`, `POST /api/auth/password` and `POST /api/auth/logout` work, and every other admin route answers 403 `PASSWORD_CHANGE_REQUIRED` (gateway requests too).
+- Changing `BOOTSTRAP_ADMIN_PASSWORD` does not rotate an existing `global-admin` password. Change it with `POST /api/auth/password`, or through the users API, which revokes that user's sessions.
+- Locked out (no active global admin left)? Re-activate one in the database, for example `UPDATE users SET status_id = (SELECT id FROM user_statuses WHERE name = 'active') WHERE username = 'global-admin';`, run through `podman exec` in the MariaDB container.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -249,7 +290,7 @@ Backend:
 - `DB_PASSWORD` or `DB_PASSWORD_FILE` (the units use the file)
 - `DB_DATABASE` (default `api_manager`)
 - `BOOTSTRAP_ADMIN` (default `true`; `false` in any case disables it)
-- `BOOTSTRAP_ADMIN_PASSWORD` or `BOOTSTRAP_ADMIN_PASSWORD_FILE` (must be non-default when bootstrap admin is enabled)
+- `BOOTSTRAP_ADMIN_PASSWORD` or `BOOTSTRAP_ADMIN_PASSWORD_FILE` (must be non-default, 16 to 72 bytes, when bootstrap admin is enabled)
 - `SEED_DATA` (default `false`)
 - `SEED_ACCESS_LOGS` (default `false`)
 - `CORS_ORIGIN` (default `https://admin.localhost:1100`): the admin origin, used by CORS, the CSRF `Origin` check and the gateway's login redirect
@@ -259,6 +300,11 @@ Backend:
 - `SESSION_IDLE_SECONDS` (default `3600`)
 - `SESSION_HARD_MAX_SECONDS` (default `10800`)
 - `PROXY_MAX_REQUEST_BYTES` (also Caddy's `request_body max_size` on the gateway host), `PROXY_MAX_RESPONSE_BYTES`
+- `PROXY_TIMEOUT_MS` (default `30000`)
+- `PROXY_MAX_CONCURRENCY` (default `16`): proxied requests in flight at once
+- `ADMIN_MAX_REQUEST_BYTES` (default `1048576`): largest admin API request body
+- `SESSION_TOUCH_INTERVAL_SECONDS` (default `60`), `SESSION_PURGE_INTERVAL_SECONDS` (default `3600`)
+- `GATEWAY_ORIGIN` (optional, e.g. `https://gw.localhost:1101`): its host is refused as a proxy target. `*.localhost` hosts are refused anyway.
 
 Setup script:
 - `MARIADB_ROOT_PASSWORD` (required; root password, secret for MariaDB only)
