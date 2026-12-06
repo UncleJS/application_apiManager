@@ -25,9 +25,12 @@ PORT_OFFSET=$((10#$PORT_OFFSET))
 SFX="${JOB:+-$JOB}"
 
 # ── ports ─────────────────────────────────────────────────────────────────────
-# Registered range for this repo (00_repoMan). Layout: start+0 web, start+1 API,
-# start+2 phpMyAdmin. Caddy listens on the same port inside the pod as on the
-# host. Pod-internal: frontend 3000, backend 3001, MariaDB 3306 (never published).
+# Registered range for this repo (00_repoMan). Layout: start+0 admin host
+# (https://admin.localhost: UI + /api), start+1 gateway host
+# (https://gw.localhost: proxied APIs only), start+2 phpMyAdmin. Published on
+# 127.0.0.1 only. Caddy listens on the same port inside the pod as on the host.
+# Pod-internal: frontend 3000, backend admin API 3001, backend gateway 3002,
+# MariaDB 3306 (never published).
 PORT_RANGE=1100-1109
 WEB_PORT_BASE=1100
 API_PORT_BASE=1101
@@ -40,6 +43,9 @@ if [ "$PMA_PORT" -gt 65535 ]; then
 fi
 FRONTEND_INTERNAL_PORT=3000
 BACKEND_INTERNAL_PORT=3001
+GATEWAY_INTERNAL_PORT=3002
+ADMIN_HOST=admin.localhost
+GATEWAY_HOST=gw.localhost
 
 # ── names ─────────────────────────────────────────────────────────────────────
 # Base names as they appear in quadlet/ and the image tags; each gets $SFX.
@@ -121,7 +127,7 @@ render_file() {
   for tag in WEB API PMA; do
     base="${tag}_PORT_BASE"; base="${!base}"
     expr+=(
-      -e "s/^PublishPort=${base}:${base}\$/PublishPort=@@${tag}@@:@@${tag}@@/"
+      -e "s/^(#?)PublishPort=(127\\.0\\.0\\.1:)?${base}:${base}\$/\\1PublishPort=\\2@@${tag}@@:@@${tag}@@/"
       -e "s/localhost:${base}\\b/localhost:@@${tag}@@/g"
     )
   done
@@ -224,14 +230,13 @@ random_secret() {
   printf '%s' "${out:0:len}"
 }
 
-# Normalisation shared by install.sh and dev.sh: fill DB_* / NEXT_PUBLIC_API_URL
-# from their MARIADB_* / VITE_* aliases, and replace a placeholder bootstrap
-# admin password with a generated one. Works on the loaded copy (env_load).
+# Normalisation shared by install.sh and dev.sh: fill DB_* from their MARIADB_*
+# aliases, and replace a placeholder bootstrap admin password with a generated
+# one. Works on the loaded copy (env_load).
 env_normalize_base() {
   env_alias DB_DATABASE MARIADB_DATABASE
   env_alias DB_USER MARIADB_USER
   env_alias DB_PASSWORD MARIADB_PASSWORD
-  env_alias NEXT_PUBLIC_API_URL VITE_API_BASE_URL
   local bootstrap
   bootstrap="$(env_get BOOTSTRAP_ADMIN)"
   if [ "${bootstrap,,}" != "false" ] \

@@ -39,7 +39,7 @@ done
 normalize_env_file() {
   local file="$1" enable_pma="${2:-false}"
   local db_placeholders=("" change_me api_manager_password root_password '010203!@')
-  local root_new=false pass_new=false seed key port current pw
+  local root_new=false pass_new=false seed current pw
   env_load "$file"
   env_normalize_base
 
@@ -64,15 +64,15 @@ normalize_env_file() {
 
   if [ "$enable_pma" = "true" ]; then env_set ENABLE_PHPMYADMIN true; fi
 
-  # Keep local URLs on the ports this install publishes. Only empty values and
-  # plain http(s)://localhost:<port> values are rewritten; custom hosts are kept.
-  for key in CORS_ORIGIN NEXT_PUBLIC_API_URL; do
-    if [ "$key" = CORS_ORIGIN ]; then port="$WEB_PORT"; else port="$API_PORT"; fi
-    current="$(env_get "$key")"
-    if [ -z "$current" ] || [[ "$current" =~ ^https?://localhost:[0-9]+/?$ ]]; then
-      env_set "$key" "https://localhost:$port"
-    fi
-  done
+  # CORS_ORIGIN is the admin origin (UI + /api); the backend's CSRF check
+  # rejects any other Origin. Keep it on the admin host and the web port this
+  # install publishes. Only empty values and plain local values
+  # (http(s)://[admin.]localhost:<port>) are rewritten; custom hosts are kept.
+  current="$(env_get CORS_ORIGIN)"
+  if [ -z "$current" ] || [[ "$current" =~ ^https?://(admin\.)?localhost:[0-9]+/?$ ]]; then
+    env_set CORS_ORIGIN "https://$ADMIN_HOST:$WEB_PORT"
+  fi
+  # NEXT_PUBLIC_API_URL is no longer read: the UI always calls same-origin /api.
 
   env_save "$file"
 }
@@ -163,7 +163,7 @@ for unit in \
   cp "$unit" "$dest"
   # Opt-in phpMyAdmin port: the pod unit carries it commented out
   if [ "$ENABLE_PHPMYADMIN" = "true" ] && [ "$unit" = "$QUADLET_DIR/api-manager-pod.pod" ]; then
-    sed -i "s/^#PublishPort=${PMA_PORT_BASE}:${PMA_PORT_BASE}\$/PublishPort=${PMA_PORT_BASE}:${PMA_PORT_BASE}/" "$dest"
+    sed -i -E "s/^#(PublishPort=(127\\.0\\.0\\.1:)?${PMA_PORT_BASE}:${PMA_PORT_BASE})\$/\\1/" "$dest"
   fi
   # Job suffix, port offset, and the absolute repo-local .env path
   render_file "$dest"
@@ -294,14 +294,14 @@ fi
 # ── done ──────────────────────────────────────────────────────────────────────
 green ""
 green "API Manager installed successfully${JOB:+ (job $JOB)}"
-green "  Frontend:   https://localhost:${WEB_PORT}"
-green "  Backend:    https://localhost:${API_PORT}"
+green "  Admin UI + API: https://${ADMIN_HOST}:${WEB_PORT}  (API under /api)"
+green "  Gateway:        https://${GATEWAY_HOST}:${API_PORT}  (proxied APIs only)"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
-  green "  phpMyAdmin: https://localhost:${PMA_PORT}"
+  green "  phpMyAdmin:     https://localhost:${PMA_PORT}"
 else
-  green "  phpMyAdmin: disabled"
+  green "  phpMyAdmin:     disabled"
 fi
-green "  API docs:   set DOCS_ENABLED=true"
+green "  API docs:       https://${ADMIN_HOST}:${WEB_PORT}/api/docs when DOCS_ENABLED=true"
 green ""
-yellow "Note: TLS certs are self-signed. Accept the browser warning"
-yellow "for https://localhost:${API_PORT} before using the frontend."
+yellow "Note: TLS certs come from Caddy's internal CA and are not trusted by your"
+yellow "browser. Accept the warning for each host you open. Ports listen on 127.0.0.1 only."

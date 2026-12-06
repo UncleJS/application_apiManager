@@ -17,9 +17,9 @@ if systemctl --user cat "$(svc phpmyadmin)" >/dev/null 2>&1; then
   pma=true
 fi
 green "Started. Endpoints:"
-printf '  Frontend:   https://localhost:%s\n' "$WEB_PORT"
-printf '  Backend:    https://localhost:%s\n' "$API_PORT"
+printf '  Admin UI + API: https://%s:%s  (API under /api)\n' "$ADMIN_HOST" "$WEB_PORT"
+printf '  Gateway:        https://%s:%s  (proxied APIs only)\n' "$GATEWAY_HOST" "$API_PORT"
 if [ "$pma" = "true" ]; then
-  printf '  phpMyAdmin: https://localhost:%s\n' "$PMA_PORT"
+  printf '  phpMyAdmin:     https://localhost:%s\n' "$PMA_PORT"
 fi
-printf '  API docs:   https://localhost:%s/docs when DOCS_ENABLED=true\n' "$API_PORT"
+printf '  API docs:       https://%s:%s/api/docs when DOCS_ENABLED=true\n' "$ADMIN_HOST" "$WEB_PORT"
