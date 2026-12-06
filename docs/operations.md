@@ -15,6 +15,9 @@
 - [Health checks](#health-checks)
 - [Secrets](#secrets)
 - [Database accounts](#database-accounts)
+- [Database migrations](#database-migrations)
+  - [Adding a migration](#adding-a-migration)
+  - [Rules](#rules)
 - [Container hardening](#container-hardening)
 - [Image pinning](#image-pinning)
 - [npm overrides (esbuild)](#npm-overrides-esbuild)
@@ -170,6 +173,45 @@ Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the
 | `healthcheck` | loopback | `USAGE` | the image's `healthcheck.sh` |
 
 Each run revokes everything from the app and migrator users before granting, so stale rights do not survive; any other account that still has rights on the app database (an old `DB_USER` after a rename) loses them, with a warning. `root@'%'`, which volumes created by older images still have, is dropped. MariaDB 11.8 runs with `--default-time-zone=+00:00`, `utf8mb4` and `utf8mb4_uca1400_ai_ci`, and `MARIADB_AUTO_UPGRADE=1` upgrades the system tables when an older data volume (11.4) is started with 11.8.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Database migrations
+Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migration, `meta/_journal.json` (the order) and `meta/NNNN_snapshot.json` (the schema after that migration). `install.sh` applies them with `drizzle-kit migrate` in the one-shot migrate container, which records each applied file (a hash of its contents and the journal's `when`) in `__drizzle_migrations`.
+
+- `backend/src/db/schema.ts` must describe exactly the schema that the migrations create on MariaDB 11.8: column names and types, nullability, defaults, index and key names, foreign keys (`RESTRICT`). `drizzle-kit generate` diffs `schema.ts` against the newest snapshot, so any drift between the two ends up in the next migration.
+- Migrations 0000-0005 were written by hand. `meta/0005_snapshot.json` is the baseline: it was generated from `schema.ts` after `schema.ts` was checked against a database built by 0000-0005 (`SHOW CREATE TABLE` and `drizzle-kit pull`). There are no snapshots for 0000-0004; drizzle-kit does not need them.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Adding a migration
+1. Change `backend/src/db/schema.ts`.
+2. Rebuild the dev container (the sources are copied into the image) and generate the migration there. `--name` sets the file name:
+
+   ```bash
+   scripts/dev.sh
+   podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun run db:generate --name add_session_label'
+   ```
+
+   With no schema change, drizzle-kit answers `No schema changes, nothing to migrate`. For a data-only migration (seed rows, an `UPDATE`), use `bun run db:generate --custom --name <name>`, which writes an empty SQL file for you to fill in.
+3. Copy the three generated files out of the container into the repo:
+
+   ```bash
+   podman cp api-manager-dev:/workspace/backend/src/db/migrations/0006_add_session_label.sql backend/src/db/migrations/
+   podman cp api-manager-dev:/workspace/backend/src/db/migrations/meta/0006_snapshot.json backend/src/db/migrations/meta/
+   podman cp api-manager-dev:/workspace/backend/src/db/migrations/meta/_journal.json backend/src/db/migrations/meta/
+   ```
+
+4. Review the SQL. It should hold only the change you meant (`` ALTER TABLE `sessions` ADD `label` varchar(80); ``). Anything else means `schema.ts` and the snapshot had drifted apart; fix that first. You may edit a migration until it has been applied anywhere, for example to add MariaDB-specific options such as a collation, or `IF NOT EXISTS` so a re-run after a partial failure is safe. Keep the `--> statement-breakpoint` lines between statements.
+5. Add a plain SQL comment at the top that says what the migration does and why. Do not add an SPDX header: migration files are left without one on purpose (see the licence note in the README), like 0000-0005.
+6. Apply and test it: `scripts/install.sh` runs migrations (`rebuild.sh` does not). Commit the SQL file, the new snapshot and the journal together.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Rules
+- Never edit, rename, re-hash or delete a migration that has been applied anywhere, and never change its `when` in the journal. Existing databases record it in `__drizzle_migrations`, and `drizzle-kit migrate` only applies entries newer than the last one recorded. Fix a mistake with a new migration.
+- Never edit a snapshot by hand. If a snapshot is wrong, regenerate it from a corrected `schema.ts`.
+- `drizzle-kit migrate` on a database that is already up to date applies nothing.
 
 [↑ Back to TOC](#table-of-contents)
 
