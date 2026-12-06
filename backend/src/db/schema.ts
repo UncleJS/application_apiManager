@@ -16,6 +16,13 @@ import {
   customType
 } from "drizzle-orm/mysql-core";
 
+// This file must describe exactly what migrations 0000-0005 create on MariaDB,
+// because drizzle-kit diffs it against meta/0005_snapshot.json to write new
+// migrations (see "Database migrations" in docs/operations.md). So:
+// - unique() takes the key name MariaDB gave the inline UNIQUE (the column name);
+// - foreign keys are RESTRICT, MariaDB's default for the plain REFERENCES clauses;
+// - only the defaults and indexes the migrations declare are listed here.
+
 // VARCHAR(200) with a binary collation: exact, case-sensitive comparisons and
 // unique index (migration 0003). Drizzle's varchar() has no collation option.
 const binaryVarchar200 = customType<{ data: string }>({
@@ -28,33 +35,33 @@ const binaryVarchar200 = customType<{ data: string }>({
 
 export const roles = mysqlTable("roles", {
   id: int("id").autoincrement().primaryKey(),
-  name: varchar("name", { length: 50 }).notNull().unique()
+  name: varchar("name", { length: 50 }).notNull().unique("name")
 });
 
 export const userStatuses = mysqlTable("user_statuses", {
   id: int("id").autoincrement().primaryKey(),
-  name: varchar("name", { length: 50 }).notNull().unique()
+  name: varchar("name", { length: 50 }).notNull().unique("name")
 });
 
 export const organizationStatuses = mysqlTable("organization_statuses", {
   id: int("id").autoincrement().primaryKey(),
-  name: varchar("name", { length: 50 }).notNull().unique()
+  name: varchar("name", { length: 50 }).notNull().unique("name")
 });
 
 export const denyReasons = mysqlTable("deny_reasons", {
   id: int("id").autoincrement().primaryKey(),
-  code: varchar("code", { length: 80 }).notNull().unique(),
+  code: varchar("code", { length: 80 }).notNull().unique("code"),
   message: varchar("message", { length: 255 }).notNull()
 });
 
 export const auditActions = mysqlTable("audit_actions", {
   id: int("id").autoincrement().primaryKey(),
-  code: varchar("code", { length: 80 }).notNull().unique()
+  code: varchar("code", { length: 80 }).notNull().unique("code")
 });
 
 export const auditEntities = mysqlTable("audit_entities", {
   id: int("id").autoincrement().primaryKey(),
-  name: varchar("name", { length: 80 }).notNull().unique()
+  name: varchar("name", { length: 80 }).notNull().unique("name")
 });
 
 // ── organizations ─────────────────────────────────────────────────────────────
@@ -63,7 +70,7 @@ export const organizations = mysqlTable(
   "organizations",
   {
     id: int("id").autoincrement().primaryKey(),
-    name: varchar("name", { length: 120 }).notNull().unique(),
+    name: varchar("name", { length: 120 }).notNull().unique("name"),
     statusId: int("status_id").notNull(),
     createdUtc: datetime("created_UTC").notNull(),
     updatedUtc: datetime("updated_UTC").notNull()
@@ -74,6 +81,8 @@ export const organizations = mysqlTable(
       columns: [t.statusId],
       foreignColumns: [organizationStatuses.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
 
@@ -83,7 +92,7 @@ export const users = mysqlTable(
   "users",
   {
     id: int("id").autoincrement().primaryKey(),
-    username: varchar("username", { length: 120 }).notNull().unique(),
+    username: varchar("username", { length: 120 }).notNull().unique("username"),
     passwordHash: varchar("password_hash", { length: 255 }).notNull(),
     organizationId: int("organization_id").notNull(),
     roleId: int("role_id").notNull(),
@@ -98,17 +107,23 @@ export const users = mysqlTable(
       name: "fk_user_org",
       columns: [t.organizationId],
       foreignColumns: [organizations.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkUserRole: foreignKey({
       name: "fk_user_role",
       columns: [t.roleId],
       foreignColumns: [roles.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkUserStatus: foreignKey({
       name: "fk_user_status",
       columns: [t.statusId],
       foreignColumns: [userStatuses.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
 
@@ -136,6 +151,8 @@ export const sessions = mysqlTable(
       columns: [t.userId],
       foreignColumns: [users.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
 
@@ -163,6 +180,8 @@ export const apiDefinitions = mysqlTable(
       columns: [t.organizationId],
       foreignColumns: [organizations.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
 
@@ -182,12 +201,16 @@ export const userApiPermissions = mysqlTable(
       name: "fk_perm_user",
       columns: [t.userId],
       foreignColumns: [users.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkPermApi: foreignKey({
       name: "fk_perm_api",
       columns: [t.apiId],
       foreignColumns: [apiDefinitions.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
 
@@ -222,10 +245,11 @@ export const accessLogs = mysqlTable(
     method: varchar("method", { length: 10 }).notNull(),
     path: varchar("path", { length: 500 }).notNull(),
     status: int("status").notNull(),
-    requestBytes: int("request_bytes").notNull().default(0),
-    responseBytes: int("response_bytes").notNull().default(0),
+    // No DEFAULT in the DB, except response_header_bytes; the app always sets them.
+    requestBytes: int("request_bytes").notNull(),
+    responseBytes: int("response_bytes").notNull(),
     responseHeaderBytes: int("response_header_bytes").notNull().default(0),
-    durationMs: int("duration_ms").notNull().default(0),
+    durationMs: int("duration_ms").notNull(),
     clientIp: varchar("client_ip", { length: 64 }).notNull(),
     denyReasonId: int("deny_reason_id"),
     createdUtc: datetime("created_UTC").notNull()
@@ -238,22 +262,30 @@ export const accessLogs = mysqlTable(
       name: "fk_access_org",
       columns: [t.organizationId],
       foreignColumns: [organizations.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkAccessUser: foreignKey({
       name: "fk_access_user",
       columns: [t.userId],
       foreignColumns: [users.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkAccessApi: foreignKey({
       name: "fk_access_api",
       columns: [t.apiId],
       foreignColumns: [apiDefinitions.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkAccessReason: foreignKey({
       name: "fk_access_reason",
       columns: [t.denyReasonId],
       foreignColumns: [denyReasons.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
 
@@ -272,26 +304,33 @@ export const auditLogs = mysqlTable(
     createdUtc: datetime("created_UTC").notNull()
   },
   (t) => ({
-    idxAuditOrg: index("idx_audit_org").on(t.organizationId),
     fkAuditOrg: foreignKey({
       name: "fk_audit_org",
       columns: [t.organizationId],
       foreignColumns: [organizations.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkAuditUser: foreignKey({
       name: "fk_audit_user",
       columns: [t.userId],
       foreignColumns: [users.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkAuditAction: foreignKey({
       name: "fk_audit_action",
       columns: [t.actionId],
       foreignColumns: [auditActions.id]
-    }),
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
     fkAuditEntity: foreignKey({
       name: "fk_audit_entity",
       columns: [t.entityId],
       foreignColumns: [auditEntities.id]
     })
+      .onDelete("restrict")
+      .onUpdate("restrict")
   })
 );
