@@ -1,0 +1,308 @@
+/**
+ * Login, password change, must-change gating, archived organizations and
+ * logout, through the real admin app against an in-memory fake database.
+ * The fake answers only the SQL these flows send and throws on anything else.
+ */
+import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import type { SQL } from "drizzle-orm";
+import { hashToken, SESSION_COOKIE } from "../sessions";
+
+const ADMIN_ORIGIN = "https://admin.localhost:1100";
+const TS = "2026-12-06 10:00:00";
+
+type FakeUser = {
+  id: number;
+  username: string;
+  password_hash: string;
+  organization_id: number;
+  role: string;
+  status: string;
+  must_change_password: number;
+};
+type FakeSession = { id: number; token_hash: string; user_id: number; revoked: boolean };
+
+const ORG_STATUS: Record<number, string> = { 1: "active", 2: "active", 3: "archived" };
+
+const PASSWORDS = {
+  admin: "bootstrap-pass-1234",
+  ada: "ada-password-1234",
+  zed: "zed-password-1234"
+};
+// Low cost keeps the suite fast; verify reads the cost from the hash.
+const HASHES = {
+  admin: await Bun.password.hash(PASSWORDS.admin, { algorithm: "bcrypt", cost: 4 }),
+  ada: await Bun.password.hash(PASSWORDS.ada, { algorithm: "bcrypt", cost: 4 }),
+  zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
+};
+
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; nextSession: number };
+let state: State;
+
+function resetState() {
+  state = {
+    users: [
+      { id: 1, username: "global-admin", password_hash: HASHES.admin, organization_id: 1, role: "global_admin", status: "active", must_change_password: 1 },
+      { id: 2, username: "ada", password_hash: HASHES.ada, organization_id: 2, role: "user", status: "active", must_change_password: 0 },
+      { id: 3, username: "zed", password_hash: HASHES.zed, organization_id: 3, role: "user", status: "active", must_change_password: 0 }
+    ],
+    sessions: [],
+    audits: [],
+    nextSession: 100
+  };
+}
+resetState();
+
+const userById = (id: unknown) => state.users.find((u) => u.id === Number(id));
+
+function run(rawSql: string, params: unknown[]): unknown {
+  const s = rawSql.replace(/\s+/g, " ").trim();
+
+  if (s.startsWith("SELECT u.id, u.username, u.password_hash, u.organization_id, r.name as role, s.name as status, os.name as organization_status FROM users u")) {
+    const u = state.users.find((x) => x.username === params[0]);
+    return u ? [{ ...u, organization_status: ORG_STATUS[u.organization_id] }] : [];
+  }
+  if (s.startsWith("INSERT INTO sessions ")) {
+    const id = state.nextSession++;
+    state.sessions.push({ id, token_hash: String(params[0]), user_id: Number(params[1]), revoked: false });
+    return { affectedRows: 1, insertId: id };
+  }
+  if (s.startsWith("SELECT s.id as session_id, s.user_id, s.last_activity_utc")) {
+    const sess = state.sessions.find((x) => x.token_hash === params[0]);
+    const u = sess && userById(sess.user_id);
+    if (!sess || !u) return [];
+    return [{
+      session_id: sess.id, user_id: u.id, last_activity_utc: TS, expires_at_utc: "2099-01-01 00:00:00",
+      revoked_at_utc: sess.revoked ? TS : null, username: u.username, organization_id: u.organization_id,
+      must_change_password: u.must_change_password, role: u.role, status: u.status,
+      organization_status: ORG_STATUS[u.organization_id]
+    }];
+  }
+  if (s === "UPDATE sessions SET last_activity_utc = ? WHERE id = ?") {
+    return { affectedRows: 1 };
+  }
+  if (s === "UPDATE sessions SET revoked_at_utc = ? WHERE session_token_hash = ?") {
+    for (const sess of state.sessions) if (sess.token_hash === params[1]) sess.revoked = true;
+    return { affectedRows: 1 };
+  }
+  if (s === "UPDATE sessions SET revoked_at_utc = ? WHERE id = ?") {
+    for (const sess of state.sessions) if (sess.id === Number(params[1])) sess.revoked = true;
+    return { affectedRows: 1 };
+  }
+  if (s === "UPDATE sessions SET revoked_at_utc = ? WHERE user_id = ? AND id <> ? AND revoked_at_utc IS NULL") {
+    for (const sess of state.sessions) if (sess.user_id === Number(params[1]) && sess.id !== Number(params[2])) sess.revoked = true;
+    return { affectedRows: 1 };
+  }
+  if (s === "SELECT password_hash FROM users WHERE id = ?") {
+    const u = userById(params[0]);
+    return u ? [{ password_hash: u.password_hash }] : [];
+  }
+  if (s === "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?") {
+    const u = userById(params[1])!;
+    u.password_hash = String(params[0]);
+    u.must_change_password = 0;
+    return { affectedRows: 1 };
+  }
+  if (s === "SELECT id FROM audit_actions WHERE code = ?") {
+    state.audits.push(String(params[0]));
+    return [{ id: 1 }];
+  }
+  if (s === "SELECT id FROM audit_entities WHERE name = ?") {
+    return [{ id: 1 }];
+  }
+  if (s.startsWith("INSERT INTO audit_logs ")) {
+    return { affectedRows: 1 };
+  }
+  throw new Error(`fake db: unexpected SQL: ${s}`);
+}
+
+const dialect = new MySqlDialect();
+const execute = async (sqlText: string, params: unknown[] = []) => [run(sqlText, params), []];
+const fakePool = { execute, query: execute, getConnection: async () => ({ execute, release: () => {}, destroy: () => {} }) };
+const fakeDb = {
+  execute: async (q: SQL) => {
+    const { sql: text, params } = dialect.sqlToQuery(q);
+    return [run(text, params), []];
+  }
+};
+mock.module("../db/client", () => ({ db: fakeDb, pool: fakePool }));
+
+const { createAdminApp } = await import("../app");
+const { loginLimiter } = await import("../utils/loginLimit");
+
+const app = createAdminApp({ isReady: () => true, adminOrigin: ADMIN_ORIGIN, docsEnabled: false });
+
+async function call(method: string, path: string, options: { body?: unknown; token?: string; xff?: string } = {}) {
+  const headers: Record<string, string> = { origin: ADMIN_ORIGIN, "x-requested-with": "fetch" };
+  if (options.body !== undefined) headers["content-type"] = "application/json";
+  if (options.token) headers.cookie = `${SESSION_COOKIE}=${options.token}`;
+  const res = await app.handle(
+    new Request(`http://admin.localhost${path}`, {
+      method,
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body)
+    })
+  );
+  const text = await res.text();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test helper reads arbitrary JSON shapes
+  let json: any = null;
+  try { json = JSON.parse(text); } catch { json = text; }
+  return { status: res.status, body: json, headers: res.headers };
+}
+
+async function login(username: string, password: string) {
+  const res = await call("POST", "/auth/login", { body: { username, password } });
+  const cookie = res.headers.get("set-cookie") ?? "";
+  const token = new RegExp(`${SESSION_COOKIE}=([^;]+)`).exec(cookie)?.[1];
+  return { ...res, token };
+}
+
+beforeEach(() => {
+  resetState();
+  loginLimiter.reset();
+});
+
+describe("login", () => {
+  test("a valid login sets a session cookie and is audited", async () => {
+    const res = await login("ada", PASSWORDS.ada);
+    expect(res.status).toBe(200);
+    expect(res.token).toBeTruthy();
+    expect(state.sessions).toHaveLength(1);
+    expect(state.sessions[0].token_hash).toBe(hashToken(res.token!));
+    expect(state.audits).toContain("LOGIN_SUCCESS");
+  });
+
+  test("a wrong password and an unknown user get the same 401", async () => {
+    const wrong = await login("ada", "not-the-password");
+    const unknown = await login(`nobody-${Math.random()}`, "whatever-password");
+    expect(wrong.status).toBe(401);
+    expect(unknown.status).toBe(401);
+    expect(wrong.body).toEqual(unknown.body);
+    expect(state.audits.filter((code) => code === "LOGIN_FAILURE")).toHaveLength(2);
+  });
+
+  test("a user of an archived organization cannot log in, even with the right password", async () => {
+    const res = await login("zed", PASSWORDS.zed);
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe("INVALID_CREDENTIALS");
+    expect(state.sessions).toHaveLength(0);
+  });
+
+  test("a password over 72 bytes is refused without a lookup", async () => {
+    const res = await login("ada", "€".repeat(25));
+    expect(res.status).toBe(401);
+  });
+
+  test("a username over 128 characters fails validation", async () => {
+    const res = await login("u".repeat(129), "x");
+    expect(res.status).toBe(422);
+  });
+
+  test("repeated failures lock the pair with 429 and Retry-After, and the lock is audited", async () => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect((await login("ada", `bad-${attempt}`)).status).toBe(401);
+    }
+    const locked = await login("ada", PASSWORDS.ada);
+    expect(locked.status).toBe(429);
+    expect(Number(locked.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(state.audits).toContain("LOGIN_RATE_LIMITED");
+  });
+});
+
+describe("archived organization sessions", () => {
+  test("an existing session of a user whose org is now archived is refused with 403", async () => {
+    const res = await login("ada", PASSWORDS.ada);
+    ORG_STATUS[2] = "archived";
+    try {
+      const me = await call("GET", "/auth/me", { token: res.token });
+      expect(me.status).toBe(403);
+      expect(me.body.code).toBe("ORG_ARCHIVED");
+    } finally {
+      ORG_STATUS[2] = "active";
+    }
+  });
+});
+
+describe("must change password", () => {
+  test("the bootstrap account is held at /auth/me and /auth/password until it changes the password", async () => {
+    const res = await login("global-admin", PASSWORDS.admin);
+    expect(res.status).toBe(200);
+
+    const me = await call("GET", "/auth/me", { token: res.token });
+    expect(me.status).toBe(200);
+    expect(me.body.user.mustChangePassword).toBe(true);
+
+    const blocked = await call("GET", "/orgs", { token: res.token });
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.code).toBe("PASSWORD_CHANGE_REQUIRED");
+
+    const changed = await call("POST", "/auth/password", {
+      token: res.token,
+      body: { currentPassword: PASSWORDS.admin, newPassword: "a-brand-new-password" }
+    });
+    expect(changed.status).toBe(200);
+    expect(state.users[0].must_change_password).toBe(0);
+    expect(state.audits).toContain("PASSWORD_CHANGE");
+
+    const after = await call("GET", "/auth/me", { token: res.token });
+    expect(after.body.user.mustChangePassword).toBe(false);
+    expect((await login("global-admin", "a-brand-new-password")).status).toBe(200);
+  });
+});
+
+describe("password change", () => {
+  test("revokes the user's other sessions and keeps the caller's", async () => {
+    const first = await login("ada", PASSWORDS.ada);
+    const second = await login("ada", PASSWORDS.ada);
+    const res = await call("POST", "/auth/password", {
+      token: second.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99" }
+    });
+    expect(res.status).toBe(200);
+    expect((await call("GET", "/auth/me", { token: first.token })).status).toBe(401);
+    expect((await call("GET", "/auth/me", { token: second.token })).status).toBe(200);
+  });
+
+  test("a wrong current password is 401", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: "wrong-current", newPassword: "ada-new-password-99" }
+    });
+    expect(res.status).toBe(401);
+    expect(state.users[1].password_hash).toBe(HASHES.ada);
+  });
+
+  test("a short new password fails validation, a long one is 400, an unchanged one is 400", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const short = await call("POST", "/auth/password", { token: session.token, body: { currentPassword: PASSWORDS.ada, newPassword: "short" } });
+    expect(short.status).toBe(422);
+    const long = await call("POST", "/auth/password", { token: session.token, body: { currentPassword: PASSWORDS.ada, newPassword: "€".repeat(25) } });
+    expect(long.status).toBe(400);
+    expect(long.body.code).toBe("PASSWORD_TOO_LONG");
+    const same = await call("POST", "/auth/password", { token: session.token, body: { currentPassword: PASSWORDS.ada, newPassword: PASSWORDS.ada } });
+    expect(same.status).toBe(400);
+    expect(same.body.code).toBe("PASSWORD_UNCHANGED");
+  });
+
+  test("requires a session", async () => {
+    const res = await call("POST", "/auth/password", { body: { currentPassword: "x", newPassword: "long-enough-password" } });
+    expect(res.status).toBe(401);
+  });
+});
+
+describe("logout", () => {
+  test("revokes the session, clears the cookie and is audited", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const res = await call("POST", "/auth/logout", { token: session.token });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(state.sessions[0].revoked).toBe(true);
+    expect(state.audits).toContain("LOGOUT");
+    expect((await call("GET", "/auth/me", { token: session.token })).status).toBe(401);
+  });
+
+  test("without a session is still 200", async () => {
+    expect((await call("POST", "/auth/logout")).status).toBe(200);
+  });
+});
