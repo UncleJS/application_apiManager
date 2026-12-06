@@ -86,8 +86,9 @@ https://admin.localhost:1100 {
         header_up X-Forwarded-Proto https
         @ok status 2xx
         handle_response @ok {
+          # The upstream's headers are already kept here; copy_response_headers
+          # on top would send each of them (Set-Cookie too) twice.
           header Clear-Site-Data "\"cache\", \"cookies\", \"storage\""
-          copy_response_headers
           copy_response
         }
       }
