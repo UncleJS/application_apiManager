@@ -13,6 +13,7 @@ import {
   sessionAccountBlock,
   touchSessionThrottled
 } from "../sessions";
+import { isGatewayTokenFormat } from "../utils/tokenScheme";
 
 export type AuthUser = {
   id: number;
@@ -67,6 +68,12 @@ export const authenticatePlugin = new Elysia({ name: "authenticate" }).derive(
 
     if (!token) {
       return fail(401, "AUTH_REQUIRED", "Authorization required");
+    }
+
+    // A gateway API token is never an admin credential. It is refused by its
+    // format alone, before any lookup, from the header or a cookie.
+    if (isGatewayTokenFormat(token.trim())) {
+      return fail(401, "INVALID_TOKEN", "Invalid token");
     }
 
     const session = await getSessionUser(token);

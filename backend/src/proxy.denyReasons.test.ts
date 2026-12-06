@@ -29,7 +29,7 @@ function seededDenyReasons(): Set<string> {
 
 function codesInProxySource(): Set<string> {
   const source = readFileSync(join(import.meta.dir, "proxy.ts"), "utf8");
-  return new Set([...source.matchAll(/reason:\s*\{\s*code:\s*"([A-Z0-9_]+)"/g)].map((match) => match[1]));
+  return new Set([...source.matchAll(/(?:reason:\s*|deny\()\{\s*code:\s*"([A-Z0-9_]+)"/g)].map((match) => match[1]));
 }
 
 describe("deny reasons", () => {

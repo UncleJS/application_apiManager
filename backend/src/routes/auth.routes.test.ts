@@ -504,3 +504,25 @@ describe("wrong current passwords on one session", () => {
     expect(other.body.code).toBe("INVALID_CREDENTIALS");
   });
 });
+
+describe("gateway API tokens on the admin API", () => {
+  test("are refused from the header and the cookie, even if a session had the same hash", async () => {
+    const { generateGatewayToken } = await import("../gatewayTokens");
+    const { token } = generateGatewayToken();
+    // Worst case: a session row that would match the token. The format check
+    // must refuse it before any lookup.
+    state.sessions.push({ id: 999, token_hash: hashToken(token), user_id: 2, revoked: false });
+
+    const viaCookie = await call("GET", "/auth/me", { token });
+    expect(viaCookie.status).toBe(401);
+    expect(viaCookie.body.code).toBe("INVALID_TOKEN");
+
+    const viaHeader = await app.handle(
+      new Request("http://admin.localhost/tokens/mine", {
+        headers: { origin: ADMIN_ORIGIN, "x-requested-with": "fetch", authorization: `Bearer ${token}` }
+      })
+    );
+    expect(viaHeader.status).toBe(401);
+    expect((await viaHeader.json()).code).toBe("INVALID_TOKEN");
+  });
+});

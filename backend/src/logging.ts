@@ -29,6 +29,8 @@ export type AccessLogEntry = {
   clientIp: string;
   denyReasonCode?: string | null;
   createdAtUtc: string;
+  /** The gateway API token the request carried (its id, never the secret). */
+  gatewayTokenId?: number | null;
 };
 
 /** The free-text access-log columns, cut to their column sizes. */
@@ -45,7 +47,7 @@ export async function logAccess(params: AccessLogEntry): Promise<void> {
   const { method, path, clientIp } = fitAccessLogText(params);
 
   await db.execute(
-    sql`INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_UTC) VALUES (${params.organizationId}, ${params.userId}, ${params.apiId}, ${method}, ${path}, ${params.status}, ${params.requestBytes}, ${params.responseBytes}, ${params.responseHeaderBytes}, ${params.durationMs}, ${clientIp}, ${reasonId}, ${params.createdAtUtc})`
+    sql`INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_UTC, gateway_token_id) VALUES (${params.organizationId}, ${params.userId}, ${params.apiId}, ${method}, ${path}, ${params.status}, ${params.requestBytes}, ${params.responseBytes}, ${params.responseHeaderBytes}, ${params.durationMs}, ${clientIp}, ${reasonId}, ${params.createdAtUtc}, ${params.gatewayTokenId ?? null})`
   );
 }
 
