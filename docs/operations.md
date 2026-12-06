@@ -272,6 +272,7 @@ Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migra
 - `backend/src/db/schema.ts` must describe exactly the schema that the migrations create on MariaDB 11.8: column names and types, nullability, defaults, index and key names, foreign keys (`RESTRICT`). `drizzle-kit generate` diffs `schema.ts` against the newest snapshot, so any drift between the two ends up in the next migration.
 - Migrations 0000-0005 were written by hand. `meta/0005_snapshot.json` is the baseline: it was generated from `schema.ts` after `schema.ts` was checked against a database built by 0000-0005 (`SHOW CREATE TABLE` and `drizzle-kit pull`). There are no snapshots for 0000-0004; drizzle-kit does not need them.
 - 0006 (`gateway_tokens`, `gateway_token_apis`, `access_logs.gateway_token_id`, indexed but deliberately without a foreign key so the column is added without an `ALGORITHM=COPY` rebuild of `access_logs`) was generated with `db:generate` as described below; 0007 (lookup rows for the token deny reasons and audit actions) with `db:generate --custom`.
+- A dev or test database created from a pre-release build of the gateway-token branch has an older 0006 (with a foreign key on `access_logs.gateway_token_id`), which the current migrations do not undo. Reset it with `scripts/uninstall.sh --purge` and install again.
 
 [↑ Back to TOC](#table-of-contents)
 
