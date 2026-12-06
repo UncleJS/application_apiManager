@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import type { Metadata } from "next";
 import Link from "next/link";
 
@@ -12,7 +14,7 @@ const PRIMARY_LINK =
  */
 export default function NotFound() {
   return (
-    <main id="main" className="flex min-h-screen items-center justify-center bg-background p-6">
+    <main id="main" className="flex flex-1 items-center justify-center bg-background p-6">
       <div className="w-full max-w-md rounded-lg border border-border bg-card p-8 text-center text-card-foreground">
         <p className="text-sm font-semibold text-foreground/70">404</p>
         <h1 className="mt-2 text-2xl font-bold">Page not found</h1>

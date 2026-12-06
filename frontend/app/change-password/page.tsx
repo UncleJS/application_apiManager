@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
 import { Suspense, useEffect, useState } from "react";
@@ -91,7 +93,7 @@ function ChangePasswordPage() {
   };
 
   return (
-    <main className="relative flex min-h-screen items-center justify-center bg-background p-4">
+    <main className="relative flex flex-1 items-center justify-center bg-background p-4">
       <div className="absolute right-4 top-4">
         <ThemeToggle />
       </div>
@@ -166,7 +168,7 @@ function ChangePasswordPage() {
 
 export default function Page() {
   return (
-    <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-background p-4" />}>
+    <Suspense fallback={<div className="flex flex-1 items-center justify-center bg-background p-4" />}>
       <ChangePasswordPage />
     </Suspense>
   );

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
 import { useEffect } from "react";
@@ -25,7 +27,7 @@ function AppShell({ children }: { children: React.ReactNode }) {
 
   if (loading) {
     return (
-      <div className="flex h-screen items-center justify-center bg-background">
+      <div className="flex h-[calc(100vh-var(--footer-h))] items-center justify-center bg-background">
         <span className="text-foreground/70 text-sm animate-pulse">Loading…</span>
       </div>
     );
@@ -35,7 +37,7 @@ function AppShell({ children }: { children: React.ReactNode }) {
   if (!user || user.must_change_password) return null;
 
   return (
-    <div className="flex h-screen overflow-hidden bg-background">
+    <div className="flex h-[calc(100vh-var(--footer-h))] overflow-hidden bg-background">
       <a href="#main" className="skip-link visually-hidden">Skip to main content</a>
       <Sidebar user={user} />
       <main id="main" tabIndex={-1} className="flex-1 overflow-y-auto p-6 focus:outline-none">{children}</main>

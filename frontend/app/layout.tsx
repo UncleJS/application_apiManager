@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { THEME_PRE_PAINT_SCRIPT, TRUSTED_TYPES_POLICY_SCRIPT } from "@/lib/theme";
+import SiteFooter from "@/components/SiteFooter";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -25,7 +28,10 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           dangerouslySetInnerHTML={{ __html: `${TRUSTED_TYPES_POLICY_SCRIPT}\n${THEME_PRE_PAINT_SCRIPT}` }}
         />
       </head>
-      <body className="bg-background text-foreground antialiased">{children}</body>
+      <body className="flex min-h-screen flex-col bg-background text-foreground antialiased">
+        {children}
+        <SiteFooter />
+      </body>
     </html>
   );
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
 import Link from "next/link";
@@ -45,7 +47,7 @@ export default function Sidebar({ user }: Props) {
   };
 
   return (
-    <aside className="flex h-screen w-56 flex-col border-r border-border bg-card">
+    <aside className="flex h-full w-56 flex-col border-r border-border bg-card">
       {/* Brand */}
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-4">
         <span className="text-base font-bold text-primary tracking-tight">API Manager</span>

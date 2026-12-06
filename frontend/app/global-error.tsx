@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
+import SiteFooter from "@/components/SiteFooter";
 import "./globals.css";
 
 /**
@@ -16,8 +19,8 @@ export default function GlobalError({ reset }: { error: Error & { digest?: strin
         <title>Something went wrong | API Manager</title>
         <meta name="color-scheme" content="dark light" />
       </head>
-      <body className="bg-background text-foreground antialiased">
-        <main id="main" className="flex min-h-screen items-center justify-center p-6">
+      <body className="flex min-h-screen flex-col bg-background text-foreground antialiased">
+        <main id="main" className="flex flex-1 items-center justify-center p-6">
           <div role="alert" className="w-full max-w-md rounded-lg border border-border bg-card p-8 text-center text-card-foreground">
             <h1 className="text-2xl font-bold">Something went wrong</h1>
             <p className="mt-3 text-sm text-foreground/80">The page could not be shown. Try again, or reload the page.</p>
@@ -30,6 +33,7 @@ export default function GlobalError({ reset }: { error: Error & { digest?: strin
             </button>
           </div>
         </main>
+        <SiteFooter />
       </body>
     </html>
   );

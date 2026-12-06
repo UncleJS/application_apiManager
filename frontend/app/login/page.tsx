@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
 import { Suspense, useEffect, useRef, useState } from "react";
@@ -85,7 +87,7 @@ function LoginForm() {
   const describedBy = error ? "login-error" : limited ? "login-retry" : undefined;
 
   return (
-    <main className="relative flex min-h-screen items-center justify-center bg-background p-4">
+    <main className="relative flex flex-1 items-center justify-center bg-background p-4">
       <div className="absolute right-4 top-4">
         <ThemeToggle />
       </div>
@@ -167,7 +169,7 @@ function LoginForm() {
 
 export default function LoginPage() {
   return (
-    <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-background p-4" />}>
+    <Suspense fallback={<div className="flex flex-1 items-center justify-center bg-background p-4" />}>
       <LoginForm />
     </Suspense>
   );

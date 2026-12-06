@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 UncleJS */
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -36,6 +38,7 @@
     --input: 0 0% 10%;
     --ring: 82 77% 55%;
     --radius: 0.5rem;
+    --footer-h: 2.25rem;
   }
 
   [data-theme="light"] {
@@ -149,4 +152,26 @@ button.btn-danger:focus-visible {
     outline: 2px solid CanvasText !important;
     outline-offset: 2px;
   }
+}
+
+/* License footer, rendered once by the root layout (and global-error). */
+.site-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--footer-h);
+  border-top: 1px solid hsl(var(--border));
+  background-color: hsl(var(--card));
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+}
+
+.site-footer a {
+  color: hsl(var(--foreground));
+  text-decoration: underline;
+}
+
+.site-footer a:hover,
+.site-footer a:focus-visible {
+  color: hsl(var(--primary));
 }
