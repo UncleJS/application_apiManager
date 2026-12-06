@@ -60,7 +60,13 @@ type State = {
   sessions: { id: number; user_id: number }[];
   windows: { id: number; subject_type: "user" | "api"; subject_id: number }[];
   logs: LogRow[];
+  perms: { user_id: number; api_id: number }[];
+  accessLogs: { organization_id: number; api_id: number; status: number; deny_reason_id: unknown }[];
   writes: string[];
+  /** Named-lock and connection events, in order: lock, unlock, release, destroy. */
+  lockEvents: string[];
+  /** When true, GET_LOCK times out (returns 0). */
+  lockBusy: boolean;
 };
 let state: State;
 
@@ -69,7 +75,7 @@ function resetState() {
     users: Object.values(U).map((u) => ({ ...u })),
     apis: [
       api(1, ACME, "/acme/orders"),
-      api(2, ACME, "/acme/my_api"),
+      { ...api(2, ACME, "/acme/my_api"), is_public: 1 },
       api(3, GLOBEX, "/globex/billing"),
       api(4, ACME, "/acme/legacy", 0) // archived
     ],
@@ -91,7 +97,15 @@ function resetState() {
       { organization_id: ACME, user_id: U.acmeAdmin.id },
       { organization_id: GLOBEX, user_id: U.globexAdmin.id }
     ],
-    writes: []
+    // acme-user is assigned api 1; api 2 is public; api 4 is neither.
+    perms: [
+      { user_id: U.acmeUser.id, api_id: 1 },
+      { user_id: U.acmeAdmin.id, api_id: 4 }
+    ],
+    accessLogs: [],
+    writes: [],
+    lockEvents: [],
+    lockBusy: false
   };
 }
 resetState();
@@ -149,7 +163,62 @@ function run(rawSql: string, params: unknown[]): unknown {
     return u ? [{ organization_id: u.organization_id }] : [];
   }
   if (s === "SELECT name FROM roles WHERE id = ?") {
-    return [{ name: ROLE_IDS[Number(params[0])] }];
+    const name = ROLE_IDS[Number(params[0])];
+    return name ? [{ name }] : [];
+  }
+  if (s === "SELECT GET_LOCK(?, ?) AS acquired") {
+    expect(params).toEqual(["api_base_path", 5]);
+    state.lockEvents.push(state.lockBusy ? "lock-timeout" : "lock");
+    return [{ acquired: state.lockBusy ? 0 : 1 }];
+  }
+  if (s === "SELECT RELEASE_LOCK(?)") {
+    state.lockEvents.push("unlock");
+    return [{ released: 1 }];
+  }
+  if (s === "SELECT organization_id, base_path FROM api_definitions WHERE id = ?") {
+    const a = apiById(params[0]);
+    return a ? [{ organization_id: a.organization_id, base_path: a.base_path }] : [];
+  }
+  if (s === "SELECT id, organization_id, base_path FROM api_definitions ORDER BY id") {
+    return state.apis.map(({ id, organization_id, base_path }) => ({ id, organization_id, base_path }));
+  }
+  if (s.startsWith("INSERT INTO users ")) {
+    const [username, , organization_id, role_id] = params;
+    const id = 200 + state.users.length;
+    state.users.push({ id, organization_id: Number(organization_id), role: ROLE_IDS[Number(role_id)] });
+    state.writes.push(`${s} ${username}`);
+    return { affectedRows: 1, insertId: id };
+  }
+  if (s === "SELECT id FROM users WHERE username = ?") {
+    return [{ id: state.users[state.users.length - 1].id }];
+  }
+  if (s === "SELECT id FROM deny_reasons WHERE code = ?") {
+    return params[0] === "BASE_PATH_OWNERSHIP_CONFLICT" ? [{ id: 77 }] : [];
+  }
+  if (s.startsWith("INSERT INTO access_logs ")) {
+    const [organization_id, , api_id, , , status, , , , , , deny_reason_id] = params;
+    state.accessLogs.push({ organization_id: Number(organization_id), api_id: Number(api_id), status: Number(status), deny_reason_id });
+    return { affectedRows: 1 };
+  }
+  if ((m = /^SELECT s\.id, s\.user_id, u\.username, .+ FROM sessions s JOIN users u ON s\.user_id = u\.id JOIN organizations o ON u\.organization_id = o\.id JOIN roles r ON u\.role_id = r\.id WHERE (.+) ORDER BY s\.last_activity_utc DESC LIMIT \?$/.exec(s))) {
+    // Evaluates the WHERE conditions the route builds, consuming params in order.
+    let i = 0;
+    const checks = m[1].split(" AND ").map((cond) => {
+      if (cond === "1=1") return () => true;
+      const value = params[i++];
+      if (cond === "u.organization_id = ?") return (u: UserRow) => u.organization_id === Number(value);
+      if (cond === "s.user_id = ?") return (_u: UserRow, sid: number) => sid === Number(value);
+      if (cond === "(r.name = 'user' OR s.user_id = ?)") return (u: UserRow, sid: number) => u.role === "user" || sid === Number(value);
+      throw new Error(`fake db: unsupported sessions condition ${cond}`);
+    });
+    return state.sessions
+      .map((sess) => ({ sess, u: userById(sess.user_id)! }))
+      .filter(({ sess, u }) => checks.every((check) => check(u, sess.user_id)))
+      .map(({ sess, u }) => ({
+        id: sess.id, user_id: u.id, username: `user-${u.id}`, organization_id: u.organization_id,
+        organization_name: ORG_NAMES[u.organization_id], role: u.role,
+        created_at_utc: TS, last_activity_utc: TS, expires_at_utc: TS, revoked_at_utc: null, user_agent: null, client_ip: null
+      }));
   }
   if (s === "SELECT id, organization_id, base_path FROM api_definitions WHERE organization_id <> ?") {
     return state.apis.filter((a) => a.organization_id !== Number(params[0])).map(({ id, organization_id, base_path }) => ({ id, organization_id, base_path }));
@@ -173,20 +242,36 @@ function run(rawSql: string, params: unknown[]): unknown {
     if (state.apis.some((a) => a.base_path === base_path)) {
       throw Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" });
     }
+    const id = 100 + state.apis.length;
     state.apis.push({
-      id: 100 + state.apis.length, organization_id: Number(organization_id), name: String(name),
+      id, organization_id: Number(organization_id), name: String(name),
       base_path: String(base_path), target_url: String(target_url), is_public: Number(is_public),
       is_enabled: Number(is_enabled), always_on: Number(always_on), created_at_utc: TS, updated_at_utc: TS
     });
     state.writes.push(s);
-    return { affectedRows: 1 };
+    return { affectedRows: 1, insertId: id };
   }
-  if (s === "SELECT id FROM api_definitions WHERE organization_id = ? AND base_path = ?") {
-    return state.apis.filter((a) => a.organization_id === Number(params[0]) && a.base_path === params[1]).map((a) => ({ id: a.id }));
-  }
-  if ((m = /^SELECT (?:DISTINCT )?(.+?) FROM api_definitions a JOIN organizations o ON a\.organization_id = o\.id/.exec(s))) {
-    const selectList = m[1];
-    return state.apis.map((a) => projectApi(selectList, a));
+  if ((m = /^SELECT (DISTINCT )?(.+?) FROM api_definitions a JOIN organizations o ON a\.organization_id = o\.id ?(.*?) ORDER BY a\.id ASC LIMIT \?$/.exec(s))) {
+    // Applies each scoping the route can send; an unknown WHERE fails the test
+    // instead of returning every row.
+    const [, , selectList, scope] = m;
+    const limit = Number(params[params.length - 1]);
+    let rows: ApiRow[];
+    if (scope === "") {
+      rows = state.apis;
+    } else if (scope === "WHERE a.organization_id = ?") {
+      rows = state.apis.filter((a) => a.organization_id === Number(params[0]));
+    } else if (scope === "LEFT JOIN user_api_permissions p ON a.id = p.api_id AND p.user_id = ? WHERE a.organization_id = ? AND (a.is_public = 1 OR p.user_id IS NOT NULL)") {
+      const [userId, orgId] = params.map(Number);
+      rows = state.apis.filter(
+        (a) =>
+          a.organization_id === orgId &&
+          (a.is_public === 1 || state.perms.some((p) => p.user_id === userId && p.api_id === a.id))
+      );
+    } else {
+      throw new Error(`fake db: unsupported api list scope: ${scope}`);
+    }
+    return rows.slice(0, limit).map((a) => projectApi(selectList, a));
   }
   if (/^SELECT u\.organization_id as userOrg, a\.organization_id as apiOrg FROM users u JOIN api_definitions a ON a\.id = \? WHERE u\.id = \?$/.test(s)) {
     const a = apiById(params[0]);
@@ -223,9 +308,15 @@ function run(rawSql: string, params: unknown[]): unknown {
 }
 
 const dialect = new MySqlDialect();
+const execute = async (sqlText: string, params: unknown[] = []) => [run(sqlText, params), []];
 const fakePool = {
-  execute: async (sqlText: string, params: unknown[] = []) => [run(sqlText, params), []],
-  query: async (sqlText: string, params: unknown[] = []) => [run(sqlText, params), []]
+  execute,
+  query: execute,
+  getConnection: async () => ({
+    execute,
+    release: () => { state.lockEvents.push("release"); },
+    destroy: () => { state.lockEvents.push("destroy"); }
+  })
 };
 const fakeDb = {
   execute: async (q: SQL) => {
@@ -241,7 +332,8 @@ const { apisPlugin } = await import("./apis");
 const { reportsPlugin } = await import("./reports");
 const { permissionsPlugin } = await import("./permissions");
 const { windowsPlugin } = await import("./windows");
-const { getMatchingApi } = await import("../access");
+const { getMatchingApi, reportBasePathOverlaps } = await import("../access");
+const { handleProxy } = await import("../proxy");
 
 // ── app under test ────────────────────────────────────────────────────────────
 let caller: AuthUser | null = null;
@@ -427,6 +519,21 @@ describe("org_admin cannot act on global admins or peer org admins", () => {
 
 // ── information exposure ──────────────────────────────────────────────────────
 describe("API list does not expose target_url to plain users", () => {
+  test("plain user: only their org's public APIs and their own assignments", async () => {
+    as(U.acmeUser);
+    const res = await call("GET", "/apis");
+    expect(res.status).toBe(200);
+    // 1: assigned to acme-user; 2: public. Not 4 (assigned to acme-admin only),
+    // not 3 (Globex). The fake applies the route's p.user_id / org scoping.
+    expect(res.body.items.map((i: { id: number }) => i.id)).toEqual([1, 2]);
+  });
+
+  test("org_admin lists only their org's APIs", async () => {
+    as(U.acmeAdmin);
+    const res = await call("GET", "/apis");
+    expect(res.body.items.map((i: { id: number }) => i.id)).toEqual([1, 2, 4]);
+  });
+
   test("plain user: no target_url", async () => {
     as(U.acmeUser);
     const res = await call("GET", "/apis");
@@ -472,5 +579,178 @@ describe("reports are scoped by role", () => {
     as(U.globalAdmin);
     const orgs = await call("GET", "/reports/orgs/weekly");
     expect(orgs.body.totals.total_count).toBe(4);
+  });
+});
+
+// ── overlaps that predate the ownership check ─────────────────────────────────
+describe("pre-existing cross-org overlaps", () => {
+  // Globex's API nested inside Acme's /acme/orders, as if created before the check.
+  const plantOverlap = () => state.apis.push(api(70, GLOBEX, "/acme/orders/v1"));
+
+  async function quietly<T>(fn: () => Promise<T>, sink: string[] = []): Promise<T> {
+    const original = console.warn;
+    console.warn = (...args: unknown[]) => { sink.push(args.join(" ")); };
+    try {
+      return await fn();
+    } finally {
+      console.warn = original;
+    }
+  }
+
+  test("startup detection reports each pair with both API ids and orgs", async () => {
+    plantOverlap();
+    state.apis.push(api(71, GLOBEX, "/ACME/MY_API")); // differs from /acme/my_api only by case
+    const warnings: string[] = [];
+    const pairs = await quietly(() => reportBasePathOverlaps(), warnings);
+    expect(pairs.map((p) => [p.outer.id, p.inner.id])).toEqual([[1, 70], [2, 71]]);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("WARN");
+    expect(warnings[0]).toContain("api 1 (org 2");
+    expect(warnings[0]).toContain("api 70 (org 3");
+  });
+
+  test("no overlaps, no warnings (same-org nesting is fine)", async () => {
+    state.apis.push(api(72, ACME, "/acme/orders/v2"));
+    const warnings: string[] = [];
+    expect(await quietly(() => reportBasePathOverlaps(), warnings)).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  test("the gateway refuses, rather than routes to, a foreign API nested in another org's path", async () => {
+    plantOverlap();
+    const warnings: string[] = [];
+    const hit = await quietly(() => getMatchingApi("/acme/orders/v1/secret"), warnings);
+    expect(hit?.id).toBe(1); // attributed to the namespace owner, not to api 70
+    expect(hit?.ownership_conflict).toBe(true);
+    expect(warnings[0]).toContain("ownership conflict");
+    expect((await quietly(() => getMatchingApi("/acme/orders/v1")))?.ownership_conflict).toBe(true);
+
+    const set: { status?: number | string; headers: Record<string, string | number> } = { headers: {} };
+    const body = await quietly(() =>
+      handleProxy({ request: new Request("http://test/acme/orders/v1/secret"), set, headers: {} })
+    );
+    expect(set.status).toBe(403);
+    expect((body as { code: string }).code).toBe("BASE_PATH_OWNERSHIP_CONFLICT");
+    expect(state.accessLogs).toEqual([{ organization_id: ACME, api_id: 1, status: 403, deny_reason_id: 77 }]);
+
+    // Paths outside the foreign API still route normally to the owner.
+    const ok = await getMatchingApi("/acme/orders/2");
+    expect(ok?.id).toBe(1);
+    expect(ok?.ownership_conflict).toBeUndefined();
+  });
+
+  test("same-org nesting routes to the nested API with no conflict", async () => {
+    state.apis.push(api(73, ACME, "/acme/orders/v2"));
+    const hit = await getMatchingApi("/acme/orders/v2/x");
+    expect(hit?.id).toBe(73);
+    expect(hit?.ownership_conflict).toBeUndefined();
+  });
+
+  test("the victim can still update its API when path and org are unchanged", async () => {
+    plantOverlap();
+    as(U.acmeAdmin);
+    expect((await call("PUT", "/apis/1", { name: "Orders renamed" })).status).toBe(200);
+    expect((await call("PUT", "/apis/1", { basePath: "/acme/orders", isPublic: true })).status).toBe(200);
+    expect((await call("PUT", "/apis/1", { organizationId: ACME })).status).toBe(200);
+    // None of these needed the ownership check, so no lock was taken.
+    expect(state.lockEvents).toEqual([]);
+    // An actual path change is still checked.
+    as(U.globexAdmin);
+    expect((await call("PUT", "/apis/70", { basePath: "/acme/orders/v9" })).status).toBe(409);
+  });
+});
+
+// ── check-then-write runs under the named lock ────────────────────────────────
+describe("base-path writes are serialised by GET_LOCK", () => {
+  const create = (basePath: string, organizationId: number) =>
+    call("POST", "/apis", { organizationId, name: "Locked", basePath, targetUrl: "https://93.184.215.14/x", isPublic: false });
+
+  test("create: lock, check + insert, unlock, release", async () => {
+    as(U.acmeAdmin);
+    expect((await create("/acme/new", ACME)).status).toBe(201);
+    expect(state.lockEvents).toEqual(["lock", "unlock", "release"]);
+  });
+
+  test("conflict and path-changing update also release the lock", async () => {
+    as(U.globexAdmin);
+    expect((await create("/acme/orders/x", GLOBEX)).status).toBe(409);
+    expect((await call("PUT", "/apis/3", { basePath: "/globex/billing2" })).status).toBe(200);
+    expect(state.lockEvents).toEqual(["lock", "unlock", "release", "lock", "unlock", "release"]);
+  });
+
+  test("a database error inside the lock still unlocks and releases", async () => {
+    as(U.acmeAdmin);
+    // Same org, so no ownership conflict; the fake INSERT throws ER_DUP_ENTRY.
+    expect((await create("/acme/orders", ACME)).status).toBe(409);
+    expect(state.lockEvents).toEqual(["lock", "unlock", "release"]);
+  });
+
+  test("lock timeout: 503, no write, connection released", async () => {
+    state.lockBusy = true;
+    as(U.acmeAdmin);
+    const res = await create("/acme/new", ACME);
+    expect(res.status).toBe(503);
+    expect(state.writes).toEqual([]);
+    expect(state.lockEvents).toEqual(["lock-timeout", "release"]);
+  });
+});
+
+// ── role limits for org_admins ────────────────────────────────────────────────
+describe("org_admins hand out the plain user role only", () => {
+  const newUser = (roleId: number) =>
+    call("POST", "/users", { username: `new-${roleId}`, password: "a-long-enough-password", organizationId: ACME, roleId });
+
+  test("create: org_admin or global_admin role → 403, user role → 201", async () => {
+    as(U.acmeAdmin);
+    expect((await newUser(2)).status).toBe(403);
+    expect((await newUser(1)).status).toBe(403);
+    expect(state.writes).toEqual([]);
+    expect((await newUser(3)).status).toBe(201);
+  });
+
+  test("update: promoting a plain user to org_admin → 403", async () => {
+    as(U.acmeAdmin);
+    expect((await call("PUT", `/users/${U.acmeUser.id}`, { roleId: 2 })).status).toBe(403);
+    expect(state.writes).toEqual([]);
+  });
+
+  test("roleId 0, negative or fractional is rejected by validation, not skipped", async () => {
+    as(U.acmeAdmin);
+    for (const roleId of [0, -1, 1.5]) {
+      expect((await call("PUT", `/users/${U.acmeUser.id}`, { roleId })).status).toBe(422);
+      expect((await newUser(roleId)).status).toBe(422);
+    }
+    expect(state.writes).toEqual([]);
+  });
+
+  test("unknown role id → 400", async () => {
+    as(U.globalAdmin);
+    expect((await call("PUT", `/users/${U.acmeUser.id}`, { roleId: 99 })).status).toBe(400);
+  });
+
+  test("an org_admin may resubmit their own unchanged role", async () => {
+    as(U.acmeAdmin);
+    expect((await call("PUT", `/users/${U.acmeAdmin.id}`, { roleId: 2 })).status).toBe(200);
+  });
+
+  test("a global admin may still create org admins", async () => {
+    as(U.globalAdmin);
+    expect((await newUser(2)).status).toBe(201);
+  });
+});
+
+// ── sessions list ─────────────────────────────────────────────────────────────
+describe("sessions list for org_admins", () => {
+  test("hides global admins' and peer org admins' sessions", async () => {
+    as(U.acmeAdmin);
+    const res = await call("GET", "/sessions");
+    expect(res.status).toBe(200);
+    expect(res.body.items.map((i: { id: number }) => i.id).sort()).toEqual([12, 13]);
+  });
+
+  test("a global admin sees every session", async () => {
+    as(U.globalAdmin);
+    const res = await call("GET", "/sessions");
+    expect(res.body.items.map((i: { id: number }) => i.id).sort()).toEqual([10, 11, 12, 13, 14]);
   });
 });
