@@ -17,6 +17,7 @@
 - [Database accounts](#database-accounts)
 - [Container hardening](#container-hardening)
 - [Image pinning](#image-pinning)
+- [npm overrides (esbuild)](#npm-overrides-esbuild)
 - [Backups and restore](#backups-and-restore)
 - [Vulnerability scanning](#vulnerability-scanning)
 - [Seed data (dev/test)](#seed-data-devtest)
@@ -189,7 +190,7 @@ All containers run with `DropCapability=ALL`, `NoNewPrivileges=true`, a `Memory=
 [↑ Back to TOC](#table-of-contents)
 
 ## Image pinning
-Third-party images are pinned to a release line, not `latest`:
+Third-party images are pinned to patch tags, not `latest` and not a floating minor. A pinned tag never moves, so security patches only arrive when you bump the tag by hand (MariaDB stays on the 11.8 LTS line):
 
 | Image | Tag | Where |
 |-------|-----|-------|
@@ -205,6 +206,15 @@ To bump one:
 2. Move the old tag into the "tags older installs pulled" part of `BASE_IMAGES` in `common.sh`, so `uninstall.sh` still cleans it up.
 3. Re-run `scripts/install.sh` (it pulls, rebuilds, and restarts what changed), then `scripts/scan.sh` and the backend tests (`scripts/dev.sh`, then `bun test` in the dev container).
 4. For MariaDB, stay on an LTS line and take a backup first (`scripts/backup.sh`); `MARIADB_AUTO_UPGRADE=1` upgrades the data directory on the first start.
+
+OS package fixes in the bun images:
+- The bun images run `apk upgrade --no-cache` (backend `base` stage, frontend `runner` stage, `Containerfile.dev`) because `oven/bun:1.4.5-alpine` still shipped Alpine packages with published fixes (busybox, openssl). Drop those lines once the bun image carries the fixes.
+- Podman caches that layer, so a plain rebuild does not pick up newer Alpine packages. To refresh them, run `scripts/build.sh --no-cache` (rebuilds every layer and re-pulls the base images), then `scripts/scan.sh`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## npm overrides (esbuild)
+`backend/package.json` has `"overrides": { "esbuild": "0.28.2" }`. drizzle-kit 0.31 still depends on `@esbuild-kit/*`, which pins esbuild 0.18.20 and 0.19.12. Those binaries are built with an old Go toolchain and carry Go stdlib CVEs (2 CRITICAL, dozens of HIGH in Trivy). The override makes drizzle-kit use one current esbuild. Drop it when `bun install` without it no longer resolves an esbuild older than the fixed one (check `bun pm ls --all | grep esbuild`, then `scripts/scan.sh`). drizzle-kit is only in the `migrate` and dev images, not the runtime image.
 
 [↑ Back to TOC](#table-of-contents)
 

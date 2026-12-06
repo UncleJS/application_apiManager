@@ -6,7 +6,8 @@ After=api-manager-pod-pod.service
 Requires=api-manager-pod-pod.service
 
 [Container]
-# MariaDB LTS, pinned to the major.minor (see "Image pinning" in docs/operations.md).
+# MariaDB 11.8 LTS, pinned to a patch tag: bump it by hand to get security patches
+# (see "Image pinning" in docs/operations.md).
 Image=docker.io/library/mariadb:11.8.10
 ContainerName=api-manager-mariadb
 Pod=api-manager-pod.pod

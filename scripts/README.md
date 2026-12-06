@@ -89,6 +89,7 @@ Build or rebuild the images without restarting anything. `install.sh` and `rebui
 **Usage:**
 ```bash
 scripts/build.sh               # all images
+scripts/build.sh --no-cache   # rebuild every layer and re-pull base images (picks up OS package fixes)
 scripts/build.sh backend       # api-manager-backend:latest and api-manager-migrate:latest
 scripts/build.sh frontend      # api-manager-frontend:latest only
 ```
