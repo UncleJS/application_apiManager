@@ -28,8 +28,9 @@ function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">
+      <a href="#main" className="skip-link visually-hidden">Skip to main content</a>
       <Sidebar user={user} />
-      <main className="flex-1 overflow-y-auto p-6">{children}</main>
+      <main id="main" tabIndex={-1} className="flex-1 overflow-y-auto p-6 focus:outline-none">{children}</main>
     </div>
   );
 }

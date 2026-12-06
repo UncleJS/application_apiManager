@@ -49,13 +49,14 @@ export default function Sidebar({ user }: Props) {
       </div>
 
       {/* Nav */}
-      <nav className="flex-1 overflow-y-auto p-3 space-y-1">
+      <nav aria-label="Primary" className="flex-1 overflow-y-auto p-3 space-y-1">
         {NAV_ITEMS.filter((item) => item.roles.includes(role)).map((item) => {
           const active = pathname.startsWith(item.href);
           return (
             <Link
               key={item.href}
               href={item.href}
+              aria-current={active ? "page" : undefined}
               className={cn(
                 "flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors",
                 active
@@ -63,7 +64,7 @@ export default function Sidebar({ user }: Props) {
                   : "text-foreground/70 hover:bg-accent hover:text-foreground"
               )}
             >
-              <item.icon className="h-4 w-4 flex-shrink-0" />
+              <item.icon className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
               {item.label}
             </Link>
           );
@@ -82,7 +83,7 @@ export default function Sidebar({ user }: Props) {
           className="w-full justify-start gap-2 text-foreground/70 hover:text-destructive"
           onClick={handleLogout}
         >
-          <LogOut className="h-4 w-4" />
+          <LogOut className="h-4 w-4" aria-hidden="true" />
           Sign out
         </Button>
       </div>

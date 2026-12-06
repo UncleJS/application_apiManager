@@ -2,7 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "API Manager",
+  // Each route sets its own title ("APIs | API Manager", ...).
+  title: { default: "API Manager", template: "%s | API Manager" },
   description: "API Manager Admin UI",
 };
 
