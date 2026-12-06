@@ -186,7 +186,7 @@ Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migra
 
 ### Adding a migration
 1. Change `backend/src/db/schema.ts`.
-2. Rebuild the dev container (the sources are copied into the image) and generate the migration there. `--name` sets the file name:
+2. Rebuild the dev container (the sources are copied into the image) and generate the migration there. `--name` sets the file name. Run these from the repo root; under `JOB=<slug>` the container is `api-manager-dev-<slug>`, not `api-manager-dev`:
 
    ```bash
    scripts/dev.sh
@@ -488,7 +488,7 @@ All report endpoints accept optional `from` and `to` query params. Ranges are co
 
 ## Timestamps and UTC columns
 - Every date/time column is stored in UTC and named with the `_UTC` suffix: `created_UTC`, `updated_UTC`, `last_activity_UTC`, `expires_UTC`, `revoked_UTC`. Each pooled DB connection sets `time_zone = '+00:00'`, and the app writes UTC values it computes itself.
-- Migration `0005_utc_column_names` renamed the old `*_at_utc` / `*_utc` columns with `RENAME COLUMN IF EXISTS`, so data and indexes are kept and a re-run does nothing. It runs in the migrate container like the others, on the next `install.sh` or `rebuild.sh`.
+- Migration `0005_utc_column_names` renamed the old `*_at_utc` / `*_utc` columns with `RENAME COLUMN IF EXISTS`, so data and indexes are kept and a re-run does nothing. It runs in the migrate container like the others, on the next `install.sh` (`rebuild.sh` does not run migrations).
 - The API JSON keys did not change: responses still carry `created_at_utc`, `updated_at_utc`, `last_activity_utc`, `expires_at_utc` and `revoked_at_utc`, as ISO 8601 with `Z`.
 - `access_windows.start_time` / `end_time` are wall-clock times in `ACCESS_WINDOW_TZ`, not UTC instants, so they keep their names.
 
