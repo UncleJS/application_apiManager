@@ -16,8 +16,8 @@ import {
   customType
 } from "drizzle-orm/mysql-core";
 
-// This file must describe exactly what migrations 0000-0005 create on MariaDB,
-// because drizzle-kit diffs it against meta/0005_snapshot.json to write new
+// This file must describe exactly what the migrations create on MariaDB,
+// because drizzle-kit diffs it against the newest snapshot in meta/ to write new
 // migrations (see "Database migrations" in docs/operations.md). So:
 // - unique() takes the key name MariaDB gave the inline UNIQUE (the column name);
 // - foreign keys are RESTRICT, MariaDB's default for the plain REFERENCES clauses;
@@ -233,6 +233,82 @@ export const accessWindows = mysqlTable(
   })
 );
 
+// ── gateway_tokens (migration 0006) ───────────────────────────────────────────
+// Scoped, revocable credentials for the gateway. Only the SHA-256 of the token
+// is stored; token_prefix is the public, unique lookup key shown in the UI.
+
+export const gatewayTokens = mysqlTable(
+  "gateway_tokens",
+  {
+    id: bigint("id", { mode: "number" }).autoincrement().primaryKey(),
+    userId: int("user_id").notNull(),
+    organizationId: int("organization_id").notNull(),
+    name: varchar("name", { length: 100 }).notNull(),
+    tokenPrefix: varchar("token_prefix", { length: 32 }).notNull(),
+    tokenHash: char("token_hash", { length: 64 }).notNull(),
+    createdUtc: datetime("created_UTC").notNull(),
+    expiresUtc: datetime("expires_UTC").notNull(),
+    lastUsedUtc: datetime("last_used_UTC"),
+    revokedUtc: datetime("revoked_UTC"),
+    revokedByUserId: int("revoked_by_user_id")
+  },
+  (t) => ({
+    uqGatewayTokenPrefix: uniqueIndex("uq_gateway_token_prefix").on(t.tokenPrefix),
+    idxGatewayTokenUser: index("idx_gateway_token_user").on(t.userId),
+    idxGatewayTokenOrg: index("idx_gateway_token_org").on(t.organizationId),
+    fkGatewayTokenUser: foreignKey({
+      name: "fk_gateway_token_user",
+      columns: [t.userId],
+      foreignColumns: [users.id]
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
+    fkGatewayTokenOrg: foreignKey({
+      name: "fk_gateway_token_org",
+      columns: [t.organizationId],
+      foreignColumns: [organizations.id]
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
+    fkGatewayTokenRevokedBy: foreignKey({
+      name: "fk_gateway_token_revoked_by",
+      columns: [t.revokedByUserId],
+      foreignColumns: [users.id]
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict")
+  })
+);
+
+// The APIs a token may call (its scopes). Effective access is these AND what
+// the owner can reach at request time.
+export const gatewayTokenApis = mysqlTable(
+  "gateway_token_apis",
+  {
+    id: bigint("id", { mode: "number" }).autoincrement().primaryKey(),
+    tokenId: bigint("token_id", { mode: "number" }).notNull(),
+    apiId: int("api_id").notNull()
+  },
+  (t) => ({
+    uqGatewayTokenApi: uniqueIndex("uq_gateway_token_api").on(t.tokenId, t.apiId),
+    idxGatewayTokenApiApi: index("idx_gateway_token_api_api").on(t.apiId),
+    fkGatewayTokenApiToken: foreignKey({
+      name: "fk_gateway_token_api_token",
+      columns: [t.tokenId],
+      foreignColumns: [gatewayTokens.id]
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
+    fkGatewayTokenApiApi: foreignKey({
+      name: "fk_gateway_token_api_api",
+      columns: [t.apiId],
+      foreignColumns: [apiDefinitions.id]
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict")
+  })
+);
+
 // ── access_logs ───────────────────────────────────────────────────────────────
 
 export const accessLogs = mysqlTable(
@@ -252,12 +328,15 @@ export const accessLogs = mysqlTable(
     durationMs: int("duration_ms").notNull(),
     clientIp: varchar("client_ip", { length: 64 }).notNull(),
     denyReasonId: int("deny_reason_id"),
-    createdUtc: datetime("created_UTC").notNull()
+    createdUtc: datetime("created_UTC").notNull(),
+    // The gateway API token the request was made with (migration 0006), else NULL.
+    gatewayTokenId: bigint("gateway_token_id", { mode: "number" })
   },
   (t) => ({
     idxAccessOrgTime: index("idx_access_org_time").on(t.organizationId, t.createdUtc),
     idxAccessUserTime: index("idx_access_user_time").on(t.userId, t.createdUtc),
     idxAccessTime: index("idx_access_time").on(t.createdUtc),
+    idxAccessGatewayToken: index("idx_access_gateway_token").on(t.gatewayTokenId),
     fkAccessOrg: foreignKey({
       name: "fk_access_org",
       columns: [t.organizationId],
@@ -283,6 +362,13 @@ export const accessLogs = mysqlTable(
       name: "fk_access_reason",
       columns: [t.denyReasonId],
       foreignColumns: [denyReasons.id]
+    })
+      .onDelete("restrict")
+      .onUpdate("restrict"),
+    fkAccessGatewayToken: foreignKey({
+      name: "fk_access_gateway_token",
+      columns: [t.gatewayTokenId],
+      foreignColumns: [gatewayTokens.id]
     })
       .onDelete("restrict")
       .onUpdate("restrict")
