@@ -173,7 +173,7 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     await expect(page).toHaveURL(/\/apis$/);
   });
 
-  test("global error page", async () => {
+  test("global error page, and Try again brings the app back", async () => {
     // A report body without its fields makes the page throw while rendering;
     // with no nearer error boundary, the global error page takes over.
     await page.route("**/api/reports/**", (route) =>
@@ -183,8 +183,18 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     await page.getByRole("button", { name: "Load Report" }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Something went wrong" })).toBeVisible();
     await page.unroute("**/api/reports/**");
-    await page.goto("/apis");
+    // Try again remounts the root layout on the client, inline <head> script
+    // included: React writes it with innerHTML, which the default policy must
+    // let through (only that exact script), or the app stays broken.
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Reports" })).toBeVisible();
+    await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "APIs" }).click();
     await expect(page.getByRole("heading", { level: 1, name: "APIs" })).toBeVisible();
+    // The theme toggle still works after the remount.
+    await page.getByRole("button", { name: "Dark theme" }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await page.getByRole("button", { name: "Dark theme" }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   });
 
   test("no CSP or Trusted Types violations on any page", async () => {

@@ -16,7 +16,9 @@ const VIOLATION_TEXT =
 /**
  * Collect every CSP and Trusted Types violation on this page, enforced or
  * report-only, into `sink`: from the securitypolicyviolation event (added
- * before any page script runs) and from the console.
+ * before any page script runs), from the console, and every uncaught page
+ * error (a sink blocked by enforced Trusted Types throws a TypeError, and an
+ * exception thrown inside a policy is not reported as a violation at all).
  * @param {import("@playwright/test").Page} page
  * @param {string[]} sink
  */
@@ -37,6 +39,7 @@ export async function trackCspViolations(page, sink) {
   page.on("console", (msg) => {
     if (VIOLATION_TEXT.test(msg.text())) sink.push(`console: ${msg.text()}`);
   });
+  page.on("pageerror", (error) => sink.push(`pageerror: ${error.name}: ${error.message}`));
   await useReportUri(page);
 }
 
