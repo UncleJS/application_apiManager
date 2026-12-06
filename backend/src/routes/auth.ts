@@ -31,6 +31,7 @@ import {
 } from "../sessions";
 import { authenticatePlugin } from "../middleware/authenticate";
 import { logSecurityEvent } from "../logging";
+import { revokeGatewayTokensForUser } from "../gatewayTokens";
 import { dbErrorMessage } from "../db/errors";
 import { OkResponse, MeResponse, ErrorResponse } from "../schemas/responses";
 
@@ -325,6 +326,12 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         await revokeSessionsForUser(authUser.id);
       }
       loginLimiter.recordSuccess(clientIp, username);
+      // Opt-in: someone who suspects their account was used can end their
+      // gateway API tokens in the same step. Off by default, so a routine
+      // change does not break their clients.
+      const gatewayTokensRevoked = body.revokeApiTokens === true
+        ? await revokeGatewayTokensForUser(authUser.id, authUser.id)
+        : 0;
 
       await logSecurityEvent({
         organizationId: authUser.organizationId,
@@ -332,15 +339,32 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         actionCode: "PASSWORD_CHANGE",
         entityName: "user",
         entityId: authUser.id,
-        metadata: { clientIp, wasRequired: Boolean(authUser.mustChangePassword) }
+        metadata: {
+          clientIp,
+          wasRequired: Boolean(authUser.mustChangePassword),
+          revokeApiTokens: body.revokeApiTokens === true,
+          gatewayTokensRevoked
+        }
       });
+      if (gatewayTokensRevoked > 0) {
+        await logSecurityEvent({
+          organizationId: authUser.organizationId,
+          userId: authUser.id,
+          actionCode: "GATEWAY_TOKEN_REVOKE",
+          entityName: "user",
+          entityId: authUser.id,
+          metadata: { ownerUserId: authUser.id, count: gatewayTokensRevoked, reason: "password_change" }
+        });
+      }
 
       return { ok: true };
     },
     {
       body: t.Object({
         currentPassword: t.String({ minLength: 1, maxLength: MAX_VERIFY_PASSWORD_LENGTH }),
-        newPassword: t.String({ minLength: MIN_PASSWORD_LENGTH, maxLength: MAX_PASSWORD_BYTES })
+        newPassword: t.String({ minLength: MIN_PASSWORD_LENGTH, maxLength: MAX_PASSWORD_BYTES }),
+        // Also revoke all of the caller's gateway API tokens. Default false.
+        revokeApiTokens: t.Optional(t.Boolean())
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 401: ErrorResponse, 403: ErrorResponse, 429: ErrorResponse }
     }

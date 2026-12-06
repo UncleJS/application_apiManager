@@ -39,7 +39,7 @@ const HASHES = {
   zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
 };
 
-type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number };
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number> };
 let state: State;
 
 function resetState() {
@@ -53,7 +53,8 @@ function resetState() {
     audits: [],
     auditMeta: [],
     rehashes: 0,
-    nextSession: 100
+    nextSession: 100,
+    openGatewayTokens: { 2: 2 }
   };
 }
 resetState();
@@ -118,6 +119,12 @@ function run(rawSql: string, params: unknown[]): unknown {
     }
     u.password_hash = String(params[0]);
     return { affectedRows: 1 };
+  }
+  if (s === "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL") {
+    const userId = Number(params[2]);
+    const n = state.openGatewayTokens[userId] ?? 0;
+    state.openGatewayTokens[userId] = 0;
+    return { affectedRows: n };
   }
   if (s === "SELECT id FROM audit_actions WHERE code = ?") {
     state.audits.push(String(params[0]));
@@ -290,6 +297,32 @@ describe("password change", () => {
     expect(res.status).toBe(200);
     expect((await call("GET", "/auth/me", { token: first.token })).status).toBe(401);
     expect((await call("GET", "/auth/me", { token: second.token })).status).toBe(200);
+  });
+
+  test("keeps the user's gateway API tokens unless asked to revoke them", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99" }
+    });
+    expect(res.status).toBe(200);
+    expect(state.openGatewayTokens[2]).toBe(2);
+    expect(state.audits).not.toContain("GATEWAY_TOKEN_REVOKE");
+    expect(state.auditMeta.at(-1)).toMatchObject({ revokeApiTokens: false, gatewayTokensRevoked: 0 });
+  });
+
+  test("revokeApiTokens: true also revokes the user's gateway API tokens, audited", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99", revokeApiTokens: true }
+    });
+    expect(res.status).toBe(200);
+    expect(state.openGatewayTokens[2]).toBe(0);
+    expect(state.openGatewayTokens[3]).toBeUndefined();
+    expect(state.audits).toContain("GATEWAY_TOKEN_REVOKE");
+    expect(state.auditMeta).toContainEqual(expect.objectContaining({ revokeApiTokens: true, gatewayTokensRevoked: 2 }));
+    expect(state.auditMeta).toContainEqual(expect.objectContaining({ ownerUserId: 2, count: 2, reason: "password_change" }));
   });
 
   test("a wrong current password is 401", async () => {

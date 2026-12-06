@@ -207,11 +207,14 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
         await revokeSessionsForUser(userId);
       }
-      // Gateway API tokens end with the account (archive) or its org membership.
-      // Password and role changes keep them: access is re-checked per request.
-      const tokensRevoked = orgChanged || archivedByStatus;
+      // Gateway API tokens end with the account (archive), its org membership,
+      // or an admin password reset (the usual answer to a compromised account,
+      // whose tokens may be in the attacker's hands too). A role change keeps
+      // them: access is re-checked per request.
+      const tokensRevoked = orgChanged || archivedByStatus || passwordChanged;
+      let gatewayTokensRevokedCount = 0;
       if (tokensRevoked) {
-        await revokeGatewayTokensForUser(userId, authUser.id);
+        gatewayTokensRevokedCount = await revokeGatewayTokensForUser(userId, authUser.id);
       }
 
       await logAudit({
@@ -223,10 +226,26 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         metadata: {
           ...(body as Record<string, unknown>),
           sessionsRevoked: passwordChanged || roleChanged || orgChanged || archivedByStatus,
-          gatewayTokensRevoked: tokensRevoked
+          gatewayTokensRevoked: tokensRevoked,
+          gatewayTokensRevokedCount
         },
         createdAtUtc: nowUtc()
       });
+      if (gatewayTokensRevokedCount > 0) {
+        await logAudit({
+          organizationId: targetOrganizationId,
+          userId: authUser.id,
+          actionCode: "GATEWAY_TOKEN_REVOKE",
+          entityName: "user",
+          entityId: userId,
+          metadata: {
+            ownerUserId: userId,
+            count: gatewayTokensRevokedCount,
+            reason: archivedByStatus ? "user_archived" : orgChanged ? "org_changed" : "password_reset"
+          },
+          createdAtUtc: nowUtc()
+        });
+      }
       return { ok: true };
     },
     {

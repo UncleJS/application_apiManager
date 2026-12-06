@@ -506,6 +506,15 @@ describe("org_admin cannot act on global admins or peer org admins", () => {
     expect(state.writes).toEqual([]);
   });
 
+  test("an admin password reset revokes the user's gateway API tokens; a rename does not", async () => {
+    const revoke = "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL";
+    as(U.acmeAdmin);
+    expect((await call("PUT", `/users/${U.acmeUser.id}`, { username: "acme-user-renamed" })).status).toBe(200);
+    expect(state.writes).not.toContain(revoke);
+    expect((await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" })).status).toBe(200);
+    expect(state.writes).toContain(revoke);
+  });
+
   test("an org_admin still manages plain users in their org, and themselves", async () => {
     as(U.acmeAdmin);
     expect((await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" })).status).toBe(200);
