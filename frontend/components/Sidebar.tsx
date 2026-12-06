@@ -14,6 +14,7 @@ import {
   MonitorDot,
   LogOut,
   KeyRound,
+  KeySquare,
 } from "lucide-react";
 import { changePasswordRedirectPath, CHANGE_PASSWORD_PATH } from "@/lib/returnTo";
 import { Button } from "@/components/ui";
@@ -29,6 +30,7 @@ const NAV_ITEMS = [
   { href: "/apis", label: "APIs", icon: Globe, roles: ["global_admin", "org_admin", "user"] },
   { href: "/reports", label: "Reports", icon: BarChart3, roles: ["global_admin", "org_admin", "user"] },
   { href: "/sessions", label: "Sessions", icon: MonitorDot, roles: ["global_admin", "org_admin"] },
+  { href: "/tokens", label: "API tokens", icon: KeySquare, roles: ["global_admin", "org_admin", "user"] },
 ];
 
 export default function Sidebar({ user }: Props) {

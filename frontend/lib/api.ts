@@ -408,3 +408,51 @@ export async function getSessions(opts?: { userId?: number; orgId?: number }) {
 export async function revokeSession(sessionId: number) {
   return request(`/sessions/${sessionId}/revoke`, { method: "POST" });
 }
+
+// Gateway API tokens
+export type GatewayTokenApi = { id: number; name: string; base_path: string };
+
+export type GatewayToken = {
+  id: number;
+  name: string;
+  token_prefix: string;
+  user_id: number;
+  username: string;
+  organization_id: number;
+  organization_name: string;
+  created_at_utc: string;
+  expires_at_utc: string;
+  last_used_at_utc: string | null;
+  revoked_at_utc: string | null;
+  state: "active" | "expired" | "revoked";
+  apis: GatewayTokenApi[];
+};
+
+export type GatewayTokenScope = GatewayTokenApi & { organization_id: number; organization_name: string };
+
+/** The create response: `token` is the secret, returned this once only. */
+export type GatewayTokenCreated = { id: number; token: string; token_prefix: string; expires_at_utc: string };
+
+export async function getMyTokens() {
+  return request<{ items: GatewayToken[]; max_ttl_days: number }>("/tokens/mine");
+}
+
+export async function getTokenScopes() {
+  return request<{ items: GatewayTokenScope[] }>("/tokens/scopes");
+}
+
+export async function getAllTokens(opts?: { userId?: number; orgId?: number }) {
+  const p = new URLSearchParams();
+  if (opts?.userId) p.set("userId", String(opts.userId));
+  if (opts?.orgId) p.set("orgId", String(opts.orgId));
+  const s = p.toString();
+  return request<{ items: GatewayToken[] }>(`/tokens${s ? `?${s}` : ""}`);
+}
+
+export async function createToken(data: { name: string; apiIds: number[]; expiresAt: string }) {
+  return request<GatewayTokenCreated>("/tokens", { method: "POST", body: JSON.stringify(data) });
+}
+
+export async function revokeToken(tokenId: number) {
+  return request<OkResult>(`/tokens/${tokenId}/revoke`, { method: "POST" });
+}
