@@ -43,7 +43,6 @@ import { formatLocalDateTime, formatUtcOffset } from "@/lib/datetime";
 import { getErrorMessage } from "@/lib/page-utils";
 import {
   defaultTokenTtl,
-  tokenExpiresAt,
   tokenStateOf,
   tokenTtlLabel,
   tokenTtlOptions,
@@ -244,7 +243,7 @@ export default function TokensPage() {
     setSaving(true);
     errors.clear();
     try {
-      const result = await createToken({ name: trimmed, apiIds, expiresAt: tokenExpiresAt(ttlDays) });
+      const result = await createToken({ name: trimmed, apiIds, ttlDays });
       setCreated(result);
       await reload();
     } catch (err) {

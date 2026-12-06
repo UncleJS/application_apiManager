@@ -209,12 +209,13 @@ export async function getMe() {
 
 /**
  * Change the signed-in user's password. On success the backend signs out every
- * other session; this one stays valid.
+ * other session; this one stays valid. revokeApiTokens also revokes all of the
+ * user's gateway API tokens (off by default).
  */
-export async function changePassword(currentPassword: string, newPassword: string) {
+export async function changePassword(currentPassword: string, newPassword: string, revokeApiTokens = false) {
   return request<OkResult>("/auth/password", {
     method: "POST",
-    body: JSON.stringify({ currentPassword, newPassword }),
+    body: JSON.stringify({ currentPassword, newPassword, revokeApiTokens }),
   });
 }
 
@@ -449,7 +450,8 @@ export async function getAllTokens(opts?: { userId?: number; orgId?: number }) {
   return request<{ items: GatewayToken[] }>(`/tokens${s ? `?${s}` : ""}`);
 }
 
-export async function createToken(data: { name: string; apiIds: number[]; expiresAt: string }) {
+/** ttlDays: the server adds it to its own clock, so a skewed browser clock cannot push past the maximum. */
+export async function createToken(data: { name: string; apiIds: number[]; ttlDays: number }) {
   return request<GatewayTokenCreated>("/tokens", { method: "POST", body: JSON.stringify(data) });
 }
 

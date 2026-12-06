@@ -50,6 +50,8 @@ export default function ChangePasswordForm({
   const ids = (field: string) => `${baseId}-${field}`;
   const [values, setValues] = useState<Record<PasswordField, string>>({ current: "", next: "", confirm: "" });
   const [errors, setErrors] = useState<FieldErrors>({});
+  // Opt-in, unchecked by default: a routine change keeps the user's API clients working.
+  const [revokeApiTokens, setRevokeApiTokens] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   // The backend accepted the new password: the old one no longer works, so
@@ -99,7 +101,7 @@ export default function ChangePasswordForm({
     setErrors({});
     setSaving(true);
     try {
-      await changePassword(values.current, values.next);
+      await changePassword(values.current, values.next, revokeApiTokens);
     } catch (error) {
       const outcome = classifyPasswordChangeError(error);
       switch (outcome.kind) {
@@ -172,6 +174,26 @@ export default function ChangePasswordForm({
           </div>
         );
       })}
+      <div className="space-y-1">
+        <div className="flex items-start gap-2">
+          <input
+            id={ids("revoke-api-tokens")}
+            name="revoke-api-tokens"
+            type="checkbox"
+            checked={revokeApiTokens}
+            onChange={(event) => setRevokeApiTokens(event.target.checked)}
+            disabled={changed}
+            className="mt-1 accent-primary"
+            aria-describedby={ids("revoke-api-tokens-hint")}
+          />
+          <label htmlFor={ids("revoke-api-tokens")} className="cursor-pointer text-sm">
+            Also revoke my API tokens
+          </label>
+        </div>
+        <p id={ids("revoke-api-tokens-hint")} className="text-xs text-foreground/70">
+          Do this if you think someone else used your account: clients using your gateway API tokens stop working.
+        </p>
+      </div>
       <RetryNotice id={retryId} remaining={retry.remaining} initial={retry.initial} />
       <FormError id={formErrorId} message={formError} />
       <Button type="submit" className="w-full" disabled={saving || retry.remaining > 0}>
