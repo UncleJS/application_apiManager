@@ -108,8 +108,8 @@ All lifecycle and helper scripts live in `scripts/`. They drive only `podman` an
 | `scripts/build.sh` | Build or rebuild the backend (runtime and migrate targets) and frontend images |
 | `scripts/start.sh` | Start the pod and services, then print the URLs |
 | `scripts/stop.sh` | Stop the pod and services |
-| `scripts/restart.sh` | Stop, then start |
-| `scripts/rebuild.sh [backend\|frontend]` | Rebuild images and restart those services |
+| `scripts/restart.sh [service...]` | Stop, then start everything; or restart only the named services (`mariadb`, `backend`, `frontend`, `edge`, `phpmyadmin`) |
+| `scripts/rebuild.sh [backend\|frontend]` | Rebuild images and restart only those services |
 | `scripts/uninstall.sh` | Remove services, containers, pod, repo-built images and build layers, unused base images and leftover state. Keeps volumes and Quadlet units unless `--purge` (asks you to type `YES` unless `JOB` is set) or `--remove-quadlets` is given. It ends with a leftover check and exits non-zero if anything that should be gone remains; with both flags nothing from the install is left. `JOB=<slug> PORT_OFFSET=<n>` targets a parallel job install |
 | `scripts/dev.sh` | Build the isolated dev container image and restart the dev unit |
 | `scripts/logs.sh [service]` | Follow service logs |

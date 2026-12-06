@@ -57,11 +57,11 @@ First-time setup, and the way to apply any later change. Idempotent: a re-run re
 3. Normalises `.env`: fills aliases (`DB_*` ← `MARIADB_*`), points `CORS_ORIGIN` at the admin host, sets `ACCESS_WINDOW_TZ=Africa/Johannesburg` when it is missing, and generates strong passwords (plain bash, from `/dev/urandom`) for the MariaDB root, app and migrator accounts, `BOOTSTRAP_ADMIN_PASSWORD`, `SEED_USER_PASSWORD` and the phpMyAdmin basic-auth password when they are still placeholders
 4. Writes `.env.runtime` (the non-secret keys of `.env`, mode 600, git-ignored) and creates the Podman secrets from the password keys (see [Secrets](../docs/operations.md#secrets))
 5. Renders the Quadlet units from `quadlet/` into temp files and copies only those that changed to `~/.config/containers/systemd/`. phpMyAdmin is included only with `--enable-phpmyadmin` or `ENABLE_PHPMYADMIN=true` (then the commented `PublishPort=127.0.0.1:1102:1102` in the pod unit is enabled); `--disable-phpmyadmin` stops it and removes its unit
-6. Runs `systemctl --user daemon-reload`, then `build.sh` (backend, migrate and frontend images)
+6. Runs `systemctl --user daemon-reload`, then `build.sh --if-changed` (backend, migrate and frontend images; an image already built from the same files is kept)
 7. Renders the `Caddyfile` (request size limit, phpMyAdmin site with its `basic_auth` hash), validates it with `caddy validate`, and writes it into the `api-manager-caddy-config` volume when it changed
-8. Stops the services whose unit, image, runtime env, secret or Caddyfile changed (the whole pod when the pod unit changed, for example when phpMyAdmin is switched on or off)
+8. Stops only the services whose unit, image, runtime env, secret or Caddyfile changed; the others keep running. The whole pod stops only when the pod unit changed, for example when phpMyAdmin is switched on or off. See [What install.sh restarts](../docs/operations.md#what-installsh-restarts)
 9. Starts the pod and MariaDB and waits for MariaDB's own healthcheck (`healthcheck.sh`)
-10. Sets the database accounts as root, with the root password read from the secret inside the MariaDB container: the app user gets `SELECT, INSERT, UPDATE, DELETE`, the migrator user all privileges on the app database. A changed `MARIADB_ROOT_PASSWORD` is applied with `ALTER USER` before the secret is replaced
+10. Sets the database accounts as root, with the root password read from the secret inside the MariaDB container: the app user gets `SELECT, INSERT, UPDATE, DELETE`, the migrator user all privileges on the app database. A changed `MARIADB_ROOT_PASSWORD` is applied with `ALTER USER` before the secret is replaced, and then only MariaDB restarts
 11. Runs the Drizzle migrations in a one-shot container from the `migrate` image, as the migrator user
 12. Runs the seed when `SEED_DATA` or `SEED_ACCESS_LOGS` is `true` (see [`seed.sh`](#seedsh))
 13. Starts backend, frontend, edge (and phpMyAdmin when enabled)
@@ -76,7 +76,7 @@ scripts/install.sh --disable-phpmyadmin    # stop and remove it again
 
 **Options:** `--enable-linger`, `--no-linger`, `--enable-phpmyadmin`, `--disable-phpmyadmin`, `-h`/`--help`.
 
-> A job install (`JOB=<slug>`) builds without the layer cache, so every re-run makes new image IDs and restarts backend and frontend. The main install reuses its layer cache and leaves them running when nothing changed.
+> A re-run with nothing changed restarts nothing, and the last lines say so (`Restarted to apply changes: nothing`). That holds for a job install (`JOB=<slug>`) as well, although it builds without the layer cache: `build.sh --if-changed` skips an image whose build context is unchanged.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -90,9 +90,12 @@ Build or rebuild the images without restarting anything. `install.sh` and `rebui
 ```bash
 scripts/build.sh               # all images
 scripts/build.sh --no-cache   # rebuild every layer and re-pull base images (picks up OS package fixes)
+scripts/build.sh --if-changed # skip an image already built from the same files (install.sh uses this)
 scripts/build.sh backend       # api-manager-backend:latest and api-manager-migrate:latest
 scripts/build.sh frontend      # api-manager-frontend:latest only
 ```
+
+Each image carries an `api-manager.context` label: a SHA-256 over the path and content of every file in its build context that git does not ignore (Containerfile included). `--if-changed` compares it with the files on disk and skips the build when they match. Outside a git checkout the label is empty and the image is always built.
 
 The backend `Containerfile` has two final targets: the default runtime image (production dependencies only, no `drizzle-kit`) and `migrate` (all dependencies plus the migrations, run once by `install.sh`).
 
@@ -143,12 +146,17 @@ scripts/stop.sh
 
 ### `restart.sh`
 
-Runs `stop.sh`, then `start.sh`.
+Without arguments, runs `stop.sh`, then `start.sh`. With service names, restarts only those services and waits for their healthchecks; the other containers keep running (see [Service dependencies](../docs/operations.md#service-dependencies)).
 
 **Usage:**
 ```bash
-scripts/restart.sh
+scripts/restart.sh                     # the whole stack
+scripts/restart.sh backend             # only the backend
+scripts/restart.sh mariadb             # only MariaDB; returns once it is healthy again
+scripts/restart.sh frontend edge       # several services
 ```
+
+**Arguments:** any of `mariadb`, `backend`, `frontend`, `edge`, `phpmyadmin`; `-h`/`--help`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -171,7 +179,7 @@ scripts/rebuild.sh frontend      # rebuild frontend only
 | `backend`  | Builds `api-manager-backend:latest` and `api-manager-migrate:latest`, restarts `api-manager-backend.service` |
 | `frontend` | Builds `api-manager-frontend:latest`, restarts `api-manager-frontend.service` |
 
-> The pod unit is started automatically if it is not already running before restarting a container service.
+> Only the rebuilt service restarts; the others keep running. The pod unit is started first if it is not running (that brings up MariaDB only). Each rebuilt service is then checked with `wait_healthy`.
 
 [↑ Back to TOC](#table-of-contents)
 

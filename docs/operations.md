@@ -13,6 +13,10 @@
 - [Login limits and passwords](#login-limits-and-passwords)
 - [Errors and request limits](#errors-and-request-limits)
 - [Health checks](#health-checks)
+- [Service dependencies](#service-dependencies)
+  - [Dependency graph](#dependency-graph)
+  - [Restarting one service](#restarting-one-service)
+  - [What install.sh restarts](#what-installsh-restarts)
 - [Secrets](#secrets)
 - [Database accounts](#database-accounts)
 - [Database migrations](#database-migrations)
@@ -131,6 +135,91 @@ Every container unit has a healthcheck with a start period, and `HealthOnFailure
 
 [↑ Back to TOC](#table-of-contents)
 
+## Service dependencies
+Every service can be restarted on its own without stopping the others. The pod is the only hard dependency; between the app services there is only start-up order.
+
+### Dependency graph
+- **Pod → every container: `BindsTo=` + `After=`.** Quadlet adds these for `Pod=`. Stopping or restarting the pod stops or restarts every container. That is the only dependency that carries a stop.
+- **Pod exit policy: `ExitPolicy=continue`.** The pod and its published ports stay up while no container runs. With Quadlet's default (`stop`), the pod ended when its last container exited, and `BindsTo=` then stopped everything. That is why restarting MariaDB on its own, after a root password rotation, used to take the whole stack down.
+- **Between services: `Wants=` + `After=` only.** Starting a service starts what it wants first, and `After=` on MariaDB waits for its healthcheck (`Notify=healthy`). Stopping or restarting a wanted service never stops or restarts the services that want it.
+- **App containers: `StartWithPod=false`.** Starting the pod brings up MariaDB only. The backend, frontend, edge and phpMyAdmin are started by name: by `install.sh` (the backend only after the migrations), by `start.sh`, or at boot through `default.target`. They still stop with the pod.
+- **Volumes: `Requires=` + `After=`.** Quadlet adds these for each `Volume=x.volume`. The volume units are one-shot services that only create the volume when it is missing, so this never restarts anything.
+
+```mermaid
+flowchart BT
+  pod["api-manager-pod-pod.service<br/>(ExitPolicy=continue)"]
+  db["api-manager-mariadb.service<br/>(Notify=healthy)"]
+  be["api-manager-backend.service"]
+  fe["api-manager-frontend.service"]
+  edge["api-manager-edge.service"]
+  pma["api-manager-phpmyadmin.service<br/>(opt-in)"]
+  dbvol[("api-manager-db volume")]
+  caddyvol[("caddy-config, caddy-data volumes")]
+
+  db ==>|"BindsTo + After"| pod
+  be ==>|"BindsTo + After"| pod
+  fe ==>|"BindsTo + After"| pod
+  edge ==>|"BindsTo + After"| pod
+  pma ==>|"BindsTo + After"| pod
+  pod -.->|"Wants (starts it with the pod)"| db
+  be -.->|"Wants + After"| db
+  pma -.->|"Wants + After"| db
+  fe -.->|"Wants + After"| be
+  edge -.->|"Wants + After"| fe
+  edge -.->|"Wants + After"| be
+  db -->|"Requires + After"| dbvol
+  edge -->|"Requires + After"| caddyvol
+```
+
+Thick arrows carry a stop or restart from the pod to the containers. Dotted arrows only order the start-up and pull the wanted unit in when it is down; a restart never travels along them.
+
+| Unit | Before (in `[Unit]`, plus what Quadlet added) | Now |
+|------|-----------------------------------------------|-----|
+| Pod | Quadlet's default `--exit-policy stop`; `Wants=` every container | `ExitPolicy=continue`; `Wants=` MariaDB only |
+| MariaDB | `Requires=` + `After=` pod; `BindsTo=` + `After=` pod (Quadlet) | `BindsTo=` + `After=` pod (Quadlet) only |
+| Backend | `Requires=` + `After=` MariaDB; `BindsTo=` pod | `Wants=` + `After=` MariaDB; `BindsTo=` pod; `StartWithPod=false` |
+| Frontend | `Requires=` + `After=` backend; `BindsTo=` pod | `Wants=` + `After=` backend; `BindsTo=` pod; `StartWithPod=false` |
+| Edge | `Requires=` + `After=` frontend; `BindsTo=` pod | `Wants=` + `After=` frontend and backend; `BindsTo=` pod; `StartWithPod=false` |
+| phpMyAdmin | `Requires=` + `After=` MariaDB; `BindsTo=` pod | `Wants=` + `After=` MariaDB; `BindsTo=` pod; `StartWithPod=false` |
+
+Before, `Requires=` passed every stop and restart down the chain MariaDB → backend → frontend → edge. Restarting MariaDB restarted the whole app, and restarting the backend restarted the frontend and the edge.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Restarting one service
+```bash
+systemctl --user restart api-manager-backend.service   # only the backend restarts
+scripts/restart.sh backend                              # the same, then waits for its healthcheck
+scripts/restart.sh mariadb                              # returns once MariaDB is healthy again
+scripts/restart.sh                                      # the whole stack: stop.sh, then start.sh
+```
+
+How each service copes with a restart of what it uses:
+- **MariaDB restarts:** the backend keeps running. `/readyz` answers `503 db_unavailable` until the database is back, and the connection pool then reconnects on its own. If MariaDB stays down for longer, the backend's healthcheck fails and, after about 90 s, `HealthOnFailure=kill` and `Restart=always` restart it; the restart pulls MariaDB in again (`Wants=`). At start-up the backend polls the database every 2 s (`DB_WAIT_RETRIES`, `DB_WAIT_DELAY_MS`), so it carries on within seconds of MariaDB answering. To keep MariaDB down on purpose, stop the backend (and phpMyAdmin) first.
+- **Backend restarts:** the frontend and the edge keep running. The edge answers `502` for `/api` and the gateway until the backend is back.
+- **Frontend or edge restarts:** nothing else is touched.
+
+[↑ Back to TOC](#table-of-contents)
+
+### What install.sh restarts
+A re-run of `install.sh` restarts only the services that something changed for, and prints them at the end (`Restarted to apply changes: ...`). With nothing changed, it restarts nothing.
+
+| Change | Restarts |
+|--------|----------|
+| Pod unit (published ports, phpMyAdmin port, exit policy) | the pod, and so every container |
+| A container's unit file | that service |
+| Backend or frontend source (`build.sh --if-changed` fingerprints the build context), or a running container whose image is not the one the tag points at (for example built by an earlier, failed run) | backend (after the migrations) or frontend |
+| `.env.runtime` (non-secret settings) | backend |
+| `MARIADB_ROOT_PASSWORD` | MariaDB only, after `ALTER USER` (see [Secrets](#secrets)) |
+| `DB_PASSWORD` | backend (MariaDB reads it only when it initialises an empty volume) |
+| `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_ADMIN` | backend |
+| The rendered Caddyfile | edge |
+| `DB_MIGRATE_PASSWORD` | nothing: the migrate container is one-shot |
+
+`scripts/rebuild.sh backend` (or `frontend`) rebuilds that image and restarts only that service. It does not run migrations; use `install.sh` when a change adds one.
+
+[↑ Back to TOC](#table-of-contents)
+
 ## Secrets
 `.env` in the repo checkout (mode 600, git-ignored) stays the single source of truth for every password. It has to: `uninstall.sh` removes the Podman secrets by default but keeps the volumes, so the passwords MariaDB was initialised with must survive somewhere. On every run `install.sh` derives two things from it:
 
@@ -158,7 +247,7 @@ flowchart LR
   sec -->|"--secret"| oneshot["migrate / seed one-shots"]
 ```
 
-Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the secret and restarts what uses it. A changed `MARIADB_ROOT_PASSWORD` is first applied with `ALTER USER` (authenticated with the old secret while MariaDB is still running); app and migrator passwords are applied in the grants step.
+Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the secret and restarts what uses it. A changed `MARIADB_ROOT_PASSWORD` is first applied with `ALTER USER` (authenticated with the old secret while MariaDB is still running). Then MariaDB alone restarts to mount the new secret; the app keeps running (see [Service dependencies](#service-dependencies)). App and migrator passwords are applied in the grants step.
 
 [↑ Back to TOC](#table-of-contents)
 
