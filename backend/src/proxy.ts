@@ -559,6 +559,14 @@ export function perClientLimit(maxConcurrency: number): number {
   return Math.max(1, Math.ceil(maxConcurrency / 4));
 }
 
+/**
+ * Requests admitted at once, counting those still reading their body. Bounds
+ * the memory held by buffered bodies across all clients.
+ */
+export function admissionLimit(maxConcurrency: number): number {
+  return maxConcurrency * 4;
+}
+
 function proxyBusy(context: ProxyContext, message: string) {
   applyForcedProxyHeaders(context.set.headers);
   context.set.status = 503;
@@ -572,11 +580,13 @@ type AcquireSlot = () => boolean;
 export function createProxyHandler(overrides: Partial<ProxyDeps> = {}) {
   const deps: ProxyDeps = { ...defaultProxyDeps, ...overrides };
   // Each proxied request buffers up to the request and response limits in
-  // memory; the global cap bounds that total and the open upstream sockets. A
-  // global slot is taken only once the body has been read (under its own
-  // deadline), so slow uploads cannot hold slots, and the per-client cap stops
-  // one source from filling them.
+  // memory. A global slot (bounding upstream sockets and response buffers) is
+  // taken only once the body has been read under its own deadline, so slow
+  // uploads cannot hold slots. Admission (reading or in flight) is capped at
+  // admissionLimit(max) overall, which bounds buffered request bodies, and at
+  // perClientLimit(max) per client, so one source cannot fill either.
   let inFlight = 0;
+  let admitted = 0;
   const perClient = new Map<string, number>();
   return async (context: ProxyContext) => {
     const max = deps.maxConcurrency();
@@ -585,6 +595,10 @@ export function createProxyHandler(overrides: Partial<ProxyDeps> = {}) {
     if (held >= perClientLimit(max)) {
       return proxyBusy(context, "Too many requests from this client in flight. Try again shortly.");
     }
+    if (admitted >= admissionLimit(max)) {
+      return proxyBusy(context, "Too many requests in flight. Try again shortly.");
+    }
+    admitted += 1;
     perClient.set(clientKey, held + 1);
     let holdsSlot = false;
     const acquire: AcquireSlot = () => {
@@ -601,6 +615,7 @@ export function createProxyHandler(overrides: Partial<ProxyDeps> = {}) {
       if (holdsSlot) {
         inFlight -= 1;
       }
+      admitted -= 1;
       const left = (perClient.get(clientKey) ?? 1) - 1;
       if (left <= 0) {
         perClient.delete(clientKey);

@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { createGatewayApp } from "./app";
 import {
+  admissionLimit,
   createProxyHandler,
   LOOP_GUARD_HEADER,
   perClientLimit,
@@ -144,15 +145,36 @@ describe("gateway slow uploads", () => {
   test("uploads still in progress hold no global slot", async () => {
     const upstream = startUpstream(false);
     try {
-      // One global slot; four slow uploaders from different addresses.
+      // One global slot; three slow uploaders from different addresses.
       const app = gateway(upstream, { ...byTestIp, maxConcurrency: () => 1, bodyTimeoutMs: () => 300 });
-      const slow = [1, 2, 3, 4].map((n) => app.handle(post("/echo/slow", `198.51.100.${n}`, stalledBody())));
+      const slow = [1, 2, 3].map((n) => app.handle(post("/echo/slow", `198.51.100.${n}`, stalledBody())));
       await Bun.sleep(20);
       const res = await app.handle(new Request("http://gw.localhost/echo/fast", { headers: { "x-test-ip": "203.0.113.9" } }));
       expect(res.status).toBe(200);
       for (const pending of slow) {
         expect((await pending).status).toBe(408);
       }
+    } finally {
+      upstream.stop();
+    }
+  });
+
+  test("uploads still in progress count toward the overall admission cap", async () => {
+    const upstream = startUpstream(false);
+    try {
+      expect(admissionLimit(64)).toBe(256);
+      const app = gateway(upstream, { ...byTestIp, maxConcurrency: () => 1, bodyTimeoutMs: () => 300 });
+      const slow = [1, 2, 3, 4].map((n) => app.handle(post("/echo/slow", `198.51.100.${n}`, stalledBody())));
+      await Bun.sleep(20);
+      const busy = await app.handle(new Request("http://gw.localhost/echo/fast", { headers: { "x-test-ip": "203.0.113.9" } }));
+      expect(busy.status).toBe(503);
+      expect((await busy.json()).code).toBe("PROXY_BUSY");
+      for (const pending of slow) {
+        expect((await pending).status).toBe(408);
+      }
+      // Admission is released once the uploads time out.
+      const after = await app.handle(new Request("http://gw.localhost/echo/fast", { headers: { "x-test-ip": "203.0.113.9" } }));
+      expect(after.status).toBe(200);
     } finally {
       upstream.stop();
     }
