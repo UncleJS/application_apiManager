@@ -487,6 +487,14 @@ fi
 # The backend unit no longer mounts a disabled bootstrap secret: drop it.
 if [ "$BOOTSTRAP_ON" != "true" ]; then secret_drop "$SECRET_BOOTSTRAP"; fi
 
+step "Waiting for the services to pass their healthchecks"
+health_ctrs=("$CTR_BACKEND" "$CTR_FRONTEND" "$CTR_EDGE")
+if [ "$ENABLE_PHPMYADMIN" = "true" ]; then health_ctrs+=("$CTR_PHPMYADMIN"); fi
+if ! wait_healthy "${health_ctrs[@]}"; then
+  red "Install finished, but the services above are not healthy. Check: journalctl --user -u $(svc backend)"
+  exit 1
+fi
+
 # ── done ──────────────────────────────────────────────────────────────────────
 green ""
 green "API Manager installed successfully${JOB:+ (job $JOB)}"

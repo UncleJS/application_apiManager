@@ -65,6 +65,7 @@ First-time setup, and the way to apply any later change. Idempotent: a re-run re
 11. Runs the Drizzle migrations in a one-shot container from the `migrate` image, as the migrator user
 12. Runs the seed when `SEED_DATA` or `SEED_ACCESS_LOGS` is `true` (see [`seed.sh`](#seedsh))
 13. Starts backend, frontend, edge (and phpMyAdmin when enabled)
+14. Waits until each of them passes its own Quadlet healthcheck (`APP_WAIT_SECONDS`, default 180). If one does not, it prints that service's last log lines and exits non-zero, so a backend that crash-loops (for example on an invalid `ACCESS_WINDOW_TZ`) fails the install instead of passing silently
 
 **Usage:**
 ```bash
@@ -102,7 +103,7 @@ The backend `Containerfile` has two final targets: the default runtime image (pr
 
 Start all production services.
 
-**What it does:** Starts the pod, MariaDB, backend, frontend, and Caddy. phpMyAdmin starts only when its unit is installed.
+**What it does:** Starts the pod, MariaDB, backend, frontend, and Caddy. phpMyAdmin starts only when its unit is installed. Then it waits for their healthchecks like `install.sh` (`APP_WAIT_SECONDS`, default 180) and exits non-zero, with the last log lines, if a service stays unhealthy.
 
 **Usage:**
 ```bash

@@ -18,6 +18,10 @@ if systemctl --user cat "$(svc phpmyadmin)" >/dev/null 2>&1; then
   systemctl --user start "$(svc phpmyadmin)"
   pma=true
 fi
+step "Waiting for the services to pass their healthchecks"
+health_ctrs=("$CTR_BACKEND" "$CTR_FRONTEND" "$CTR_EDGE")
+if [ "$pma" = "true" ]; then health_ctrs+=("$CTR_PHPMYADMIN"); fi
+wait_healthy "${health_ctrs[@]}"
 green "Started. Endpoints:"
 printf '  Admin UI + API: https://%s:%s  (API under /api)\n' "$ADMIN_HOST" "$WEB_PORT"
 printf '  Gateway:        https://%s:%s  (proxied APIs only)\n' "$GATEWAY_HOST" "$API_PORT"

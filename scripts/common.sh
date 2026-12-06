@@ -395,6 +395,43 @@ db_healthy() {
   podman exec "$CTR_MARIADB" healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1
 }
 
+# Wait until each named container passes its own healthcheck (HealthCmd in its
+# Quadlet unit). Fails after APP_WAIT_SECONDS (default 180), printing the last
+# log lines of each container that is not healthy, so a crash-looping service
+# (e.g. a bad ACCESS_WINDOW_TZ) makes install/start exit non-zero.
+wait_healthy() {
+  local timeout="${APP_WAIT_SECONDS:-180}" start pending ctr
+  start=$(date +%s)
+  pending=("$@")
+  while [ "${#pending[@]}" -gt 0 ]; do
+    local left=()
+    for ctr in "${pending[@]}"; do
+      podman healthcheck run "$ctr" >/dev/null 2>&1 || left+=("$ctr")
+    done
+    pending=("${left[@]+"${left[@]}"}")
+    [ "${#pending[@]}" -eq 0 ] && break
+    if [ $(( $(date +%s) - start )) -ge "$timeout" ]; then
+      printf '\r\033[K'
+      red "ERROR: not healthy after ${timeout}s: ${pending[*]}"
+      for ctr in "${pending[@]}"; do
+        yellow "  last log lines of $ctr:"
+        if podman container exists "$ctr"; then
+          podman logs --tail 20 "$ctr" 2>&1 | sed "s/^/    /" || true
+        else
+          # Crash-looping: the container is gone between restarts; use the unit journal.
+          journalctl --user -u "$ctr.service" -n 80 --no-pager -o cat 2>&1 \
+            | grep -vE "^(container|pod|image) [a-z]+ [0-9a-f]{12,}|^[[:space:]]*$" | tail -n 20 | sed "s/^/    /" || true
+        fi
+      done
+      return 1
+    fi
+    printf '  waiting for: %s\r' "${pending[*]}"
+    sleep 3
+  done
+  printf '\r\033[K'
+  green "  healthy: $*"
+}
+
 # Run the seed script in a one-shot backend container in the pod. Seed users'
 # password goes in on stdin (never argv, env file or podman inspect); DB and
 # bootstrap passwords come from the mounted secrets, as in the backend unit.
