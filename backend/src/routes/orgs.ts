@@ -12,6 +12,7 @@ import { requireRole } from "../middleware/requireRole";
 import { query, type QueryValue } from "../db/index";
 import { resolveListLimit } from "../utils/listLimit";
 import { revokeSessionsForOrg } from "../sessions";
+import { revokeGatewayTokensForOrg } from "../gatewayTokens";
 import type { ProtectedContext } from "../types/http";
 import { OrgList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -124,6 +125,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       // Archiving through PUT signs the org's users out, like POST /:id/archive.
       if (body.statusId && body.statusId === (await getStatusId("archived"))) {
         await revokeSessionsForOrg(orgId);
+        await revokeGatewayTokensForOrg(orgId, authUser.id);
       }
 
       await logAudit({
@@ -157,6 +159,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${orgId}`);
     // Users of an archived org cannot log in; end the sessions they already have.
     await revokeSessionsForOrg(orgId);
+    await revokeGatewayTokensForOrg(orgId, authUser.id);
     await logAudit({
       organizationId: orgId,
       userId: authUser.id,

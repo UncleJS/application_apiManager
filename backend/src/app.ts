@@ -13,6 +13,7 @@ import { permissionsPlugin } from "./routes/permissions";
 import { windowsPlugin } from "./routes/windows";
 import { reportsPlugin } from "./routes/reports";
 import { sessionsPlugin } from "./routes/sessions";
+import { tokensPlugin } from "./routes/tokens";
 import { lookupsPlugin } from "./routes/lookups";
 import { authenticatePlugin } from "./middleware/authenticate";
 import { csrfGuard } from "./middleware/csrf";
@@ -202,6 +203,7 @@ export function createAdminApp(options: { isReady: () => boolean; adminOrigin?: 
           .use(windowsPlugin)
           .use(reportsPlugin)
           .use(sessionsPlugin)
+          .use(tokensPlugin)
           .use(lookupsPlugin)
     );
 }

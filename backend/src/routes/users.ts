@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm";
 import { hashPassword, MAX_PASSWORD_BYTES, MIN_PASSWORD_LENGTH, passwordTooLong } from "../auth";
 import { normalizeRole } from "../middleware/authenticate";
 import { revokeSessionsForUser } from "../sessions";
+import { revokeGatewayTokensForUser } from "../gatewayTokens";
 import { resolveListLimit } from "../utils/listLimit";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
@@ -206,6 +207,12 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
         await revokeSessionsForUser(userId);
       }
+      // Gateway API tokens end with the account (archive) or its org membership.
+      // Password and role changes keep them: access is re-checked per request.
+      const tokensRevoked = orgChanged || archivedByStatus;
+      if (tokensRevoked) {
+        await revokeGatewayTokensForUser(userId, authUser.id);
+      }
 
       await logAudit({
         organizationId: targetOrganizationId,
@@ -215,7 +222,8 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         entityId: userId,
         metadata: {
           ...(body as Record<string, unknown>),
-          sessionsRevoked: passwordChanged || roleChanged || orgChanged || archivedByStatus
+          sessionsRevoked: passwordChanged || roleChanged || orgChanged || archivedByStatus,
+          gatewayTokensRevoked: tokensRevoked
         },
         createdAtUtc: nowUtc()
       });
@@ -250,6 +258,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const now = nowUtc();
     await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${userId}`);
     await revokeSessionsForUser(userId);
+    await revokeGatewayTokensForUser(userId, authUser.id);
     await logAudit({
       organizationId: targetOrganizationId,
       userId: authUser.id,

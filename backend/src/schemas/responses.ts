@@ -180,3 +180,29 @@ export const ReportResponse = obj({
   items: t.Array(ReportRow),
   totals: obj(reportMetrics)
 });
+
+// ── gateway API tokens ────────────────────────────────────────────────────────
+// No field here ever carries a token secret or hash; only the create response
+// (TokenCreated) holds the token, once.
+const TokenScope = obj({ id: Num, name: Str, base_path: Str });
+export const TokenItem = obj({
+  id: Num, // BIGINT → string under mysql2
+  name: Str,
+  token_prefix: Str,
+  user_id: Num,
+  username: Str,
+  organization_id: Num,
+  organization_name: Str,
+  created_at_utc: Utc,
+  expires_at_utc: Utc,
+  last_used_at_utc: UtcNull,
+  revoked_at_utc: UtcNull,
+  state: t.Union([t.Literal("active"), t.Literal("expired"), t.Literal("revoked")]),
+  apis: t.Array(TokenScope)
+});
+export const TokenList = obj({ items: t.Array(TokenItem) });
+export const MyTokenList = obj({ items: t.Array(TokenItem), max_ttl_days: Num });
+export const TokenScopeList = obj({
+  items: t.Array(obj({ id: Num, name: Str, base_path: Str, organization_id: Num, organization_name: Str }))
+});
+export const TokenCreated = obj({ id: Num, token: Str, token_prefix: Str, expires_at_utc: Utc });

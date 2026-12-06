@@ -26,6 +26,7 @@ const RESERVED_BASE_PATHS = [
   "/windows",
   "/reports",
   "/sessions",
+  "/tokens",
   "/lookups",
   "/docs",
   "/openapi.json",

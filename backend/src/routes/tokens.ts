@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
+/**
+ * Gateway API tokens on the admin API. Every signed-in user manages their own
+ * tokens (create, list, revoke). Admins list and revoke the tokens of the users
+ * they manage, under the same rules as sessions (authz.ts): a global admin all
+ * of them, an org admin those of plain users in their org and their own.
+ *
+ * The token itself appears in exactly one response: the one that creates it.
+ * Lists, audit rows and logs carry the id and the public prefix only.
+ */
+import { Elysia, t } from "elysia";
+import type { PoolConnection } from "mysql2/promise";
+import { checkUserManagement, type TargetUser } from "../authz";
+import { config } from "../config";
+import { pool } from "../db/client";
+import { query as dbQuery, type QueryValue } from "../db/index";
+import {
+  generateGatewayToken,
+  intersectScopes,
+  MAX_ACTIVE_TOKENS_PER_USER,
+  MAX_TOKEN_SCOPES,
+  ownerCanReach,
+  resolveTokenExpiry,
+  tokenState
+} from "../gatewayTokens";
+import { logSecurityEvent } from "../logging";
+import { requireRole } from "../middleware/requireRole";
+import { MyTokenList, TokenCreated, TokenList, TokenScopeList, OkResponse, ErrorResponse, authErrors } from "../schemas/responses";
+import type { ProtectedContext } from "../types/http";
+import type { AuthUser } from "../middleware/authenticate";
+import { nowUtc, serializeUtcFields, toUtcSql } from "../utils/datetime";
+import { buildError } from "../utils/errors";
+import { resolveListLimit } from "../utils/listLimit";
+
+export const TOKEN_NAME_MAX = 100;
+
+type TokenRow = {
+  id: number | string;
+  name: string;
+  token_prefix: string;
+  user_id: number | string;
+  username: string;
+  organization_id: number | string;
+  organization_name: string;
+  created_at_utc: string;
+  expires_at_utc: string;
+  last_used_at_utc: string | null;
+  revoked_at_utc: string | null;
+};
+
+type ScopeRow = { token_id: number | string; id: number | string; name: string; base_path: string };
+
+type CandidateApiRow = {
+  id: number | string;
+  name: string;
+  base_path: string;
+  organization_id: number | string;
+  organization_name: string;
+  is_public: number | string;
+  is_enabled: number | string;
+  assigned: number | string;
+};
+
+type CreateTokenBody = { name: string; apiIds: number[]; expiresAt: string };
+type TokenParams = { id: string };
+type TokensQuery = { userId?: string; orgId?: string; limit?: string };
+
+// Never select token_hash here: list rows go straight into responses.
+const TOKEN_COLUMNS =
+  "t.id, t.name, t.token_prefix, t.user_id, u.username, t.organization_id, o.name AS organization_name, t.created_UTC AS created_at_utc, t.expires_UTC AS expires_at_utc, t.last_used_UTC AS last_used_at_utc, t.revoked_UTC AS revoked_at_utc";
+const TOKEN_FROM =
+  "FROM gateway_tokens t JOIN users u ON t.user_id = u.id JOIN organizations o ON t.organization_id = o.id JOIN roles r ON u.role_id = r.id";
+
+/** Token rows with their scopes, as list items (UTC fields as ISO 8601 Z). */
+async function withScopes(rows: TokenRow[]) {
+  const ids = rows.map((row) => Number(row.id));
+  const scopes = ids.length
+    ? await dbQuery<ScopeRow[]>(
+        `SELECT ta.token_id, a.id, a.name, a.base_path FROM gateway_token_apis ta JOIN api_definitions a ON ta.api_id = a.id WHERE ta.token_id IN (${ids.map(() => "?").join(", ")}) ORDER BY a.name ASC`,
+        ids
+      )
+    : [];
+  const byToken = new Map<number, { id: number; name: string; base_path: string }[]>();
+  for (const scope of scopes) {
+    const list = byToken.get(Number(scope.token_id)) ?? [];
+    list.push({ id: Number(scope.id), name: scope.name, base_path: scope.base_path });
+    byToken.set(Number(scope.token_id), list);
+  }
+  return rows.map((row) => ({
+    ...serializeUtcFields(row),
+    id: Number(row.id),
+    user_id: Number(row.user_id),
+    organization_id: Number(row.organization_id),
+    state: tokenState({ revoked_utc: row.revoked_at_utc, expires_utc: row.expires_at_utc }),
+    apis: byToken.get(Number(row.id)) ?? []
+  }));
+}
+
+/** The APIs `user` may put in a token's scope right now (see ownerCanReach). */
+async function reachableApis(user: AuthUser) {
+  const global = user.role === "global_admin";
+  const rows = await dbQuery<CandidateApiRow[]>(
+    `SELECT a.id, a.name, a.base_path, a.organization_id, o.name AS organization_name, a.is_public, a.is_enabled, (p.id IS NOT NULL) AS assigned FROM api_definitions a JOIN organizations o ON a.organization_id = o.id LEFT JOIN user_api_permissions p ON p.api_id = a.id AND p.user_id = ? WHERE a.is_enabled = 1${global ? "" : " AND a.organization_id = ?"} ORDER BY a.name ASC`,
+    global ? [user.id] : [user.id, user.organizationId]
+  );
+  return rows
+    .filter((row) => ownerCanReach(user, row, Boolean(Number(row.assigned))))
+    .map((row) => ({
+      id: Number(row.id),
+      name: row.name,
+      base_path: row.base_path,
+      organization_id: Number(row.organization_id),
+      organization_name: row.organization_name
+    }));
+}
+
+async function insertToken(
+  user: AuthUser,
+  name: string,
+  apiIds: number[],
+  expiresUtc: string
+): Promise<{ id: number; token: string; prefix: string }> {
+  const generated = generateGatewayToken();
+  const conn: PoolConnection = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [result] = await conn.execute(
+      "INSERT INTO gateway_tokens (user_id, organization_id, name, token_prefix, token_hash, created_UTC, expires_UTC) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [user.id, user.organizationId, name, generated.prefix, generated.hash, nowUtc(), expiresUtc]
+    );
+    const id = Number((result as { insertId: number | string }).insertId);
+    await conn.execute(
+      `INSERT INTO gateway_token_apis (token_id, api_id) VALUES ${apiIds.map(() => "(?, ?)").join(", ")}`,
+      apiIds.flatMap((apiId) => [id, apiId])
+    );
+    await conn.commit();
+    return { id, token: generated.token, prefix: generated.prefix };
+  } catch (error) {
+    await conn.rollback().catch(() => {});
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+export const tokensPlugin = new Elysia({ prefix: "/tokens" })
+  // ── own tokens (every role) ────────────────────────────────────────────────
+  .get("/mine", async (context) => {
+    const { authUser, _authError, set } = context as unknown as ProtectedContext;
+    if (!authUser) { set.status = 401; return _authError; }
+    const rows = await dbQuery<TokenRow[]>(
+      `SELECT ${TOKEN_COLUMNS} ${TOKEN_FROM} WHERE t.user_id = ? ORDER BY t.created_UTC DESC, t.id DESC LIMIT ?`,
+      [authUser.id, resolveListLimit(undefined)]
+    );
+    return { items: await withScopes(rows), max_ttl_days: config.gatewayTokenMaxTtlDays };
+  }, { response: { 200: MyTokenList, ...authErrors } })
+  .get("/scopes", async (context) => {
+    const { authUser, _authError, set } = context as unknown as ProtectedContext;
+    if (!authUser) { set.status = 401; return _authError; }
+    return { items: await reachableApis(authUser) };
+  }, { response: { 200: TokenScopeList, ...authErrors } })
+  .post(
+    "/",
+    async (context) => {
+      const { body, authUser, _authError, set } = context as unknown as ProtectedContext<Record<string, unknown>, CreateTokenBody>;
+      if (!authUser) { set.status = 401; return _authError; }
+      const name = body.name.trim();
+      if (!name) { set.status = 400; return buildError("INVALID_REQUEST", "Name is required"); }
+      const expiry = resolveTokenExpiry(body.expiresAt, config.gatewayTokenMaxTtlDays);
+      if (!expiry.ok) { set.status = 400; return buildError("INVALID_REQUEST", expiry.message); }
+
+      const reachable = new Set((await reachableApis(authUser)).map((api) => api.id));
+      const { granted, refused } = intersectScopes(body.apiIds, reachable);
+      if (refused.length > 0) {
+        set.status = 403;
+        return buildError("FORBIDDEN", "A token can only include APIs you can reach", { apiIds: refused });
+      }
+      if (granted.length === 0) { set.status = 400; return buildError("INVALID_REQUEST", "Choose at least one API"); }
+
+      const active = await dbQuery<{ n: number | string }[]>(
+        "SELECT COUNT(*) AS n FROM gateway_tokens WHERE user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ?",
+        [authUser.id, nowUtc()]
+      );
+      if (Number(active[0]?.n ?? 0) >= MAX_ACTIVE_TOKENS_PER_USER) {
+        set.status = 409;
+        return buildError("TOKEN_LIMIT", `At most ${MAX_ACTIVE_TOKENS_PER_USER} active tokens per user. Revoke one first.`);
+      }
+
+      const expiresUtc = toUtcSql(expiry.expires);
+      const created = await insertToken(authUser, name, granted, expiresUtc);
+      await logSecurityEvent({
+        organizationId: authUser.organizationId,
+        userId: authUser.id,
+        actionCode: "GATEWAY_TOKEN_CREATE",
+        entityName: "gateway_token",
+        entityId: created.id,
+        metadata: { tokenId: created.id, tokenPrefix: created.prefix, name, apiIds: granted, expiresUtc: expiry.expires.toISO() }
+      });
+      set.status = 201;
+      return { id: created.id, token: created.token, token_prefix: created.prefix, expires_at_utc: expiry.expires.toISO() ?? "" };
+    },
+    {
+      body: t.Object({
+        name: t.String({ minLength: 1, maxLength: TOKEN_NAME_MAX }),
+        apiIds: t.Array(t.Integer({ minimum: 1 }), { minItems: 1, maxItems: MAX_TOKEN_SCOPES }),
+        expiresAt: t.String({ minLength: 1, maxLength: 40 })
+      }),
+      response: { 201: TokenCreated, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
+    }
+  )
+  .post("/:id/revoke", async (context) => {
+    const { params, authUser, _authError, set } = context as unknown as ProtectedContext<Record<string, unknown>, unknown, TokenParams>;
+    if (!authUser) { set.status = 401; return _authError; }
+    const tokenId = Number.parseInt(params.id, 10);
+    if (Number.isNaN(tokenId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid token id"); }
+
+    const rows = await dbQuery<(TargetUser & { token_prefix: string; revoked_at_utc: string | null })[]>(
+      "SELECT u.id, u.organization_id, r.name AS role, t.token_prefix, t.revoked_UTC AS revoked_at_utc FROM gateway_tokens t JOIN users u ON t.user_id = u.id JOIN roles r ON u.role_id = r.id WHERE t.id = ?",
+      [tokenId]
+    );
+    const owner = rows?.[0];
+    const isOwner = owner && Number(owner.id) === Number(authUser.id);
+    // Users who are not admins only ever see their own tokens.
+    if (!owner || (!isOwner && authUser.role !== "global_admin" && authUser.role !== "org_admin")) {
+      set.status = 404;
+      return buildError("NOT_FOUND", "Token not found");
+    }
+    if (!isOwner) {
+      const manageError = checkUserManagement(authUser, owner);
+      if (manageError) { set.status = manageError.status; return manageError.error; }
+    }
+    if (owner.revoked_at_utc) {
+      return { ok: true };
+    }
+
+    await dbQuery(
+      "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE id = ? AND revoked_UTC IS NULL",
+      [nowUtc(), authUser.id, tokenId]
+    );
+    await logSecurityEvent({
+      organizationId: Number(owner.organization_id),
+      userId: authUser.id,
+      actionCode: "GATEWAY_TOKEN_REVOKE",
+      entityName: "gateway_token",
+      entityId: tokenId,
+      metadata: { tokenId, tokenPrefix: owner.token_prefix, tokenUserId: Number(owner.id) }
+    });
+    return { ok: true };
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })
+  // ── admin list ─────────────────────────────────────────────────────────────
+  .get("/", async (context) => {
+    const { query, authUser, _authError, set } = context as unknown as ProtectedContext<TokensQuery>;
+    if (!authUser) { set.status = 401; return _authError; }
+    const roleError = requireRole(["global_admin", "org_admin"])(authUser);
+    if (roleError) { set.status = roleError.status; return roleError.error; }
+    const userId = query?.userId ? Number.parseInt(query.userId, 10) : null;
+    const orgId = query?.orgId ? Number.parseInt(query.orgId, 10) : null;
+    if (query?.userId && Number.isNaN(userId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid userId"); }
+    if (query?.orgId && Number.isNaN(orgId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid orgId"); }
+
+    const conditions: string[] = ["1=1"];
+    const params: QueryValue[] = [];
+    if (authUser.role !== "global_admin") {
+      // Same scope as the sessions list: plain users of the org, and oneself.
+      conditions.push("u.organization_id = ?", "(r.name = 'user' OR t.user_id = ?)");
+      params.push(authUser.organizationId, authUser.id);
+    } else if (orgId) {
+      conditions.push("t.organization_id = ?");
+      params.push(orgId);
+    }
+    if (userId) {
+      conditions.push("t.user_id = ?");
+      params.push(userId);
+    }
+    const rows = await dbQuery<TokenRow[]>(
+      `SELECT ${TOKEN_COLUMNS} ${TOKEN_FROM} WHERE ${conditions.join(" AND ")} ORDER BY t.created_UTC DESC, t.id DESC LIMIT ?`,
+      [...params, resolveListLimit(query?.limit)]
+    );
+    return { items: await withScopes(rows) };
+  }, { response: { 200: TokenList, 400: ErrorResponse, ...authErrors } });
