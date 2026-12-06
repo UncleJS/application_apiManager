@@ -59,3 +59,38 @@
     accent-color: #a3e635;
   }
 }
+
+/* Hides content visually but keeps it in the accessibility tree. Focusable
+   content (the skip link) becomes visible again while focused. */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.skip-link {
+  position: fixed;
+  inset-block-start: 0.5rem;
+  inset-inline-start: 0.5rem;
+  z-index: 100;
+  padding: 0.5rem 1rem;
+  border-radius: 0.375rem;
+  background-color: #a3e635;
+  color: #0a0a0a;
+  font-weight: 600;
+}
+
+/* Focus rings are drawn with box-shadow, which Forced Colors Mode removes.
+   Fall back to a system-coloured outline there. */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid CanvasText !important;
+    outline-offset: 2px;
+  }
+}

@@ -10,7 +10,7 @@ interface ErrorBannerProps {
 export default function ErrorBanner({ message, onRetry }: ErrorBannerProps) {
   return (
     <div className="flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-      <span>{message}</span>
+      <span role="alert">{message}</span>
       {onRetry ? (
         <Button type="button" variant="outline" size="sm" onClick={onRetry}>
           Retry
