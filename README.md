@@ -1,6 +1,6 @@
 # API Manager
 
-[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC_BY--NC--SA_4.0-lightgrey.svg)](LICENSE.md)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Bun](https://img.shields.io/badge/Bun-runtime-000000?logo=bun&logoColor=white)](backend/package.json)
 [![Elysia](https://img.shields.io/badge/Elysia-backend-f472b6)](backend/package.json)
 [![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)](frontend/package.json)
@@ -24,6 +24,7 @@ API gateway and admin console for managing proxied APIs with org-level access co
 - [Seeded dev/test users](#seeded-devtest-users)
 - [Documentation](#documentation)
 - [Current Gaps](#current-gaps)
+- [License](#license)
 
 ## Overview
 This project includes:
@@ -243,6 +244,13 @@ When you run `scripts/install.sh` with `SEED_DATA=true`, the script auto-generat
 
 [↑ Back to TOC](#table-of-contents)
 
+## License
+Copyright (C) 2026 UncleJS. This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+The full text is in [LICENSE](LICENSE). Source files carry an `SPDX-License-Identifier: AGPL-3.0-or-later` header; the SQL migrations in `backend/src/db/migrations/` are left without one because Drizzle records a hash of their contents.
+
+[↑ Back to TOC](#table-of-contents)
+
 ---
 
-© 2026 API Manager contributors — Licensed under [CC BY-NC-SA 4.0](LICENSE.md)
+© 2026 UncleJS — Licensed under [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.txt)
