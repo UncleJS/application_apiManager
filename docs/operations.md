@@ -85,14 +85,16 @@ Failed logins are counted in memory, per backend process, at three levels. A loc
 | Username (any address) | 30 | 15 minutes | 5 minutes | 1 hour |
 
 - Each repeat lock of the same key doubles its length, up to the longest lock. The username lock is shorter so that an attacker cannot keep a real user locked out for long. A successful login clears the address + username and username counters, not the address counter.
-- The client address is the TCP peer, or the last `X-Forwarded-For` hop when the peer is the in-pod Caddy. Earlier hops are client-supplied and ignored.
-- At most 10,000 keys are kept per level; stale ones are swept with the session purge.
-- Logins, failures, lockouts, logouts, session revokes and password changes are written to `audit_logs`.
+- Known-good addresses: a successful login marks that address + username pair as trusted for 30 days. A trusted pair is not blocked by the username lock, and its own failures do not count toward it, so an attacker who locks an account from elsewhere cannot lock out its owner. The address + username limit still applies to the trusted pair.
+- The client address is the TCP peer, or the last `X-Forwarded-For` hop when the peer is the in-pod Caddy. Earlier hops are client-supplied and ignored. IPv6 addresses are counted per /64, so rotating addresses inside one network share a limit.
+- At most 10,000 keys are kept per level (and 10,000 trusted pairs); stale ones are swept with the session purge.
+- Logins, failures, lockouts, logouts, session revokes and password changes are written to `audit_logs`. A failed login stores the username only when it belongs to an existing user; otherwise the row has `"unknownUser": true`, so a password typed into the username box is never logged. Attempts refused while locked are not written (only the lock itself is, once).
 
 Passwords:
-- Hashed with bcrypt, cost 12 (Bun's native implementation). Hashes made by the old bcryptjs library (`$2a$`) still verify.
-- New passwords are 12 to 72 bytes. bcrypt ignores everything after 72 bytes, so longer passwords are refused (400 `PASSWORD_TOO_LONG`), not truncated. A login with a longer password simply fails.
-- `POST /api/auth/password` with `{ "currentPassword": "...", "newPassword": "..." }` changes the caller's own password. It signs out every other session of that user and keeps the current one. Wrong current passwords count toward the login limits.
+- Hashed with bcrypt, cost 12 (Bun's native implementation). Hashes made by the old bcryptjs library (`$2a$`, cost 10) still verify, and are rehashed to `$2b$` cost 12 at the next successful login.
+- New passwords are 12 to 72 bytes. bcrypt ignores everything after 72 bytes, so longer new passwords are refused (400 `PASSWORD_TOO_LONG`), not truncated.
+- Older passwords longer than 72 bytes still work: bcryptjs only used their first 72 bytes, and login and `currentPassword` accept up to 1024 characters and check those same first 72 bytes.
+- `POST /api/auth/password` with `{ "currentPassword": "...", "newPassword": "..." }` changes the caller's own password. It signs out every other session of that user and keeps the current one. Wrong current passwords count only toward the address + username limit, so a username lock set by someone else does not block a signed-in user's password change.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -101,10 +103,12 @@ Passwords:
 - Validation errors (422) and unknown routes (404) keep their usual shapes.
 - Admin API responses carry `Cache-Control: no-store`.
 - Admin request bodies are limited to `ADMIN_MAX_REQUEST_BYTES` (default 1 MiB). The gateway listener accepts `PROXY_MAX_REQUEST_BYTES` plus 64 KiB; the proxy itself answers 413 `REQUEST_TOO_LARGE` above `PROXY_MAX_REQUEST_BYTES`.
-- At most `PROXY_MAX_CONCURRENCY` (default 16) requests are proxied at once. More get 503 `PROXY_BUSY` with `Retry-After: 1`.
+- At most `PROXY_MAX_CONCURRENCY` (default 64) requests are proxied at once, and one client address (IPv6: one /64) may use at most a quarter of them. More get 503 `PROXY_BUSY` with `Retry-After: 1`.
+- A proxied request body must arrive within `PROXY_BODY_TIMEOUT_MS` (default 15000), or the gateway answers 408 `REQUEST_TIMEOUT` and closes the connection. The body is read before a global slot is taken, so slow uploads cannot fill the slots.
 - Every upstream request carries `X-Api-Manager-Gateway: 1`. A request that arrives at the gateway with that header has looped back through it and gets 508 `LOOP_DETECTED`.
 - Every database connection runs `SET time_zone = '+00:00'`, so database-side timestamps are UTC whatever the server's zone.
-- The backend refuses to start when a numeric setting is not a whole number in range, or when the bootstrap password is shorter than 16 characters or longer than 72 bytes. The log lists every problem.
+- The backend refuses to start when a numeric setting is not a whole number in range, or when `SESSION_TOUCH_INTERVAL_SECONDS` is more than half of `SESSION_IDLE_SECONDS`. The log lists every problem.
+- A bootstrap password shorter than 16 characters or longer than 72 bytes is only a startup warning. Bootstrap refuses to use it, and stops startup, only when it actually has to create `global-admin`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -243,6 +247,7 @@ Enable access log seed generation (250k rows for 2025-01-01 to 2026-02-03):
 - With `SEED_DATA=true`, `global-admin` is also part of the seeded user set and uses the shared seeded-user password described above.
 - The bootstrap account is created only when no active global admin exists. A restart never re-activates, re-promotes or resets an existing `global-admin`, even if it was archived or demoted.
 - `BOOTSTRAP_ADMIN_PASSWORD` must be 16 to 72 bytes (`scripts/install.sh` generates 32 characters when it is a placeholder).
+- Upgrading: migration `0004_backend_hardening` sets `must_change_password` for an existing `global-admin` account, once, because it may still use the password from the env file. After the upgrade, that account must change its password at its next login.
 - The bootstrap account must change its password at first login. Until then `GET /api/auth/me` returns `"mustChangePassword": true`, `POST /api/auth/password` and `POST /api/auth/logout` work, and every other admin route answers 403 `PASSWORD_CHANGE_REQUIRED` (gateway requests too).
 - Changing `BOOTSTRAP_ADMIN_PASSWORD` does not rotate an existing `global-admin` password. Change it with `POST /api/auth/password`, or through the users API, which revokes that user's sessions.
 - Locked out (no active global admin left)? Re-activate one in the database, for example `UPDATE users SET status_id = (SELECT id FROM user_statuses WHERE name = 'active') WHERE username = 'global-admin';`, run through `podman exec` in the MariaDB container.
@@ -290,7 +295,7 @@ Backend:
 - `DB_PASSWORD` or `DB_PASSWORD_FILE` (the units use the file)
 - `DB_DATABASE` (default `api_manager`)
 - `BOOTSTRAP_ADMIN` (default `true`; `false` in any case disables it)
-- `BOOTSTRAP_ADMIN_PASSWORD` or `BOOTSTRAP_ADMIN_PASSWORD_FILE` (must be non-default, 16 to 72 bytes, when bootstrap admin is enabled)
+- `BOOTSTRAP_ADMIN_PASSWORD` or `BOOTSTRAP_ADMIN_PASSWORD_FILE` (must be non-default, 16 to 72 bytes, when bootstrap admin is enabled; a bad value is a warning until bootstrap has to create the account)
 - `SEED_DATA` (default `false`)
 - `SEED_ACCESS_LOGS` (default `false`)
 - `CORS_ORIGIN` (default `https://admin.localhost:1100`): the admin origin, used by CORS, the CSRF `Origin` check and the gateway's login redirect
@@ -301,9 +306,10 @@ Backend:
 - `SESSION_HARD_MAX_SECONDS` (default `10800`)
 - `PROXY_MAX_REQUEST_BYTES` (also Caddy's `request_body max_size` on the gateway host), `PROXY_MAX_RESPONSE_BYTES`
 - `PROXY_TIMEOUT_MS` (default `30000`)
-- `PROXY_MAX_CONCURRENCY` (default `16`): proxied requests in flight at once
+- `PROXY_MAX_CONCURRENCY` (default `64`): proxied requests in flight at once; one client may use a quarter
+- `PROXY_BODY_TIMEOUT_MS` (default `15000`): deadline for reading a proxied request body (408 after it)
 - `ADMIN_MAX_REQUEST_BYTES` (default `1048576`): largest admin API request body
-- `SESSION_TOUCH_INTERVAL_SECONDS` (default `60`), `SESSION_PURGE_INTERVAL_SECONDS` (default `3600`)
+- `SESSION_TOUCH_INTERVAL_SECONDS` (default `60`, at most half of `SESSION_IDLE_SECONDS`), `SESSION_PURGE_INTERVAL_SECONDS` (default `3600`)
 - `GATEWAY_ORIGIN` (optional, e.g. `https://gw.localhost:1101`): its host is refused as a proxy target. `*.localhost` hosts are refused anyway.
 
 Setup script:
