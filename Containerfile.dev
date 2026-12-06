@@ -1,24 +1,23 @@
-# Dev container for API Manager
-# Base: official Bun image with Node/npm already available
-FROM docker.io/oven/bun:1.2.15
+# Dev container for API Manager: backend and frontend sources with all
+# dependencies, for running tests and tools (scripts/dev.sh).
+# Bun is pinned to the same 1.x.y-alpine tag as the runtime images; see
+# "Image pinning" in docs/operations.md for how to bump it.
+FROM docker.io/oven/bun:1.4.5-alpine
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-      git \
-      openssl \
-      ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache git
 
+# Runs as the image's non-root "bun" user (uid 1000), which owns /workspace so
+# tests and tools can write caches and build output.
 WORKDIR /workspace
+RUN chown bun:bun /workspace
+USER bun
 
-# Bake source into the image at build time
-COPY . /workspace
+# Bake source into the image at build time (no bind mounts).
+COPY --chown=bun:bun backend/package.json backend/bun.lock /workspace/backend/
+RUN cd /workspace/backend && bun install --frozen-lockfile
+COPY --chown=bun:bun frontend/package.json frontend/bun.lock /workspace/frontend/
+RUN cd /workspace/frontend && bun install --frozen-lockfile
+COPY --chown=bun:bun . /workspace
 
-# Install backend deps
-RUN cd /workspace/backend && bun install
-
-# Install frontend deps
-RUN cd /workspace/frontend && bun install
-
-# Default: keep alive so podman exec can run arbitrary commands
+# Keep alive so podman exec can run arbitrary commands.
 CMD ["sleep", "infinity"]
