@@ -60,11 +60,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (signingOut) return;
       signingOut = true;
       const detail = (event as CustomEvent<AuthRequiredDetail | undefined>).detail;
-      // Only a 403 USER_ARCHIVED leaves a live cookie behind, so only then
+      // Only a 403 USER_ARCHIVED or ORG_ARCHIVED leaves a live cookie behind, so only then
       // sign out. On a 401 the session is already gone and the backend has
       // cleared the cookie; calling logout() then could revoke a NEW session
       // that another tab created in the meantime.
-      if (detail?.status === 403 && detail.code === "USER_ARCHIVED") {
+      if (detail?.status === 403 && (detail.code === "USER_ARCHIVED" || detail.code === "ORG_ARCHIVED")) {
         await logout().catch(() => undefined);
       }
       setUser(null);

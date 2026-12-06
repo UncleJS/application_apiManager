@@ -168,9 +168,11 @@ async function request<T = unknown>(
     }
 
     // The session is gone (401) or the user was archived while signed in
-    // (403 USER_ARCHIVED): sign out and send them to /login. A failed sign-in
+    // (403 USER_ARCHIVED) or their organization was (403 ORG_ARCHIVED): sign
+    // out and send them to /login. A failed sign-in
     // or sign-out is reported to the caller instead.
-    const sessionLost = res.status === 401 || (res.status === 403 && code === "USER_ARCHIVED");
+    const sessionLost =
+      res.status === 401 || (res.status === 403 && (code === "USER_ARCHIVED" || code === "ORG_ARCHIVED"));
     if (sessionLost && !AUTH_FLOW_PATHS.has(path) && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent<AuthRequiredDetail>("auth:required", { detail: { status: res.status, code } }));
     }
