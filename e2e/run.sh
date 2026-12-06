@@ -66,7 +66,7 @@ if [ -z "${E2E_ADMIN_NEW_PASSWORD:-}" ]; then
   if [ -e "$LAST_PW_FILE" ]; then
     printf '%s already holds the admin password from an earlier run; it is not replaced.\n' "$LAST_PW_FILE" >&2
     printf 'Reuse it:  E2E_ADMIN_NEW_PASSWORD="$(cat e2e/.last-admin-password)" e2e/run.sh ...\n' >&2
-    printf 'or delete the file if that install is gone (scripts/uninstall.sh removes it).\n' >&2
+    printf 'or delete the file if that install is gone (scripts/uninstall.sh --purge removes it).\n' >&2
     exit 1
   fi
   E2E_ADMIN_NEW_PASSWORD="e2e-$(random_secret 32)"

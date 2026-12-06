@@ -42,26 +42,32 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     expectEnforcedCsp(missing.headers()["content-security-policy"], "404 page");
   });
 
-  test("the default policy only lets this origin's /_next/static/ scripts through", async () => {
+  test("the default policy only lets this origin's /_next/static/ scripts and React's exact script HTML through", async () => {
     // Called directly, not through a DOM sink, so nothing is reported and the
-    // run's zero-violation checks stay meaningful.
+    // run's zero-violation checks stay meaningful. Refused input gets null
+    // (the policy never throws, so the browser can block and report it).
     await page.goto("/login");
     const result = await page.evaluate(() => {
       const policy = window.trustedTypes?.defaultPolicy;
       if (!policy) return "no default policy";
+      const inline = [...document.scripts].find((s) => !s.src && s.text.includes('createPolicy("default"'));
       const outcome = {};
       for (const [name, call] of /** @type {const} */ ([
         ["static chunk", () => policy.createScriptURL(`${location.origin}/_next/static/chunks/x.js`)],
         ["relative static chunk", () => policy.createScriptURL("/_next/static/chunks/x.js")],
         ["foreign script URL", () => policy.createScriptURL("https://example.com/_next/static/x.js")],
         ["same-origin non-static URL", () => policy.createScriptURL("/api/x.js")],
-        ["HTML", () => policy.createHTML("<b>x</b>")],
+        ["empty script HTML", () => policy.createHTML("<script></script>")],
+        ["inline layout script HTML", () => policy.createHTML(inline?.text ?? "missing")],
+        ["other HTML", () => policy.createHTML("<b>x</b>")],
         ["script text", () => policy.createScript("1")],
       ])) {
         try {
-          outcome[name] = call() ? "allowed" : "null";
+          // A direct call wraps the policy's null as an empty Trusted value;
+          // at a sink, null blocks the call (and reports it).
+          outcome[name] = String(call()) === "" ? "refused" : "allowed";
         } catch (e) {
-          outcome[name] = e instanceof TypeError ? "blocked" : String(e);
+          outcome[name] = `threw ${e}`;
         }
       }
       return outcome;
@@ -69,10 +75,12 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     expect(result).toEqual({
       "static chunk": "allowed",
       "relative static chunk": "allowed",
-      "foreign script URL": "blocked",
-      "same-origin non-static URL": "blocked",
-      HTML: "blocked",
-      "script text": "blocked",
+      "foreign script URL": "refused",
+      "same-origin non-static URL": "refused",
+      "empty script HTML": "allowed",
+      "inline layout script HTML": "allowed",
+      "other HTML": "refused",
+      "script text": "refused",
     });
   });
 
