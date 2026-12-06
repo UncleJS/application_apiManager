@@ -387,6 +387,9 @@ export const auditLogs = mysqlTable(
     createdUtc: datetime("created_UTC").notNull()
   },
   (t) => ({
+    // Migration 0008: one organisation's audit rows, newest first. Also serves
+    // fk_audit_org (organization_id is its leading column).
+    idxAuditOrgTime: index("idx_audit_org_time").on(t.organizationId, t.createdUtc),
     fkAuditOrg: foreignKey({
       name: "fk_audit_org",
       columns: [t.organizationId],
