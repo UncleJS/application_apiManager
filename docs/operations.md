@@ -36,6 +36,7 @@
 - [Environment variables](#environment-variables)
 - [Ports](#ports)
 - [Reverse proxy usage](#reverse-proxy-usage)
+- [Gateway API tokens](#gateway-api-tokens)
 - [Base path ownership](#base-path-ownership)
 - [Reports date range](#reports-date-range)
 - [Timestamps and UTC columns](#timestamps-and-utc-columns)
@@ -66,16 +67,16 @@ Notes:
 
 ## Sessions
 - Browser sessions use the cookie `__Host-api_manager_session` (`Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`). It is valid on the admin host only.
-- On the admin API, clients can send the session token as the cookie or as `Authorization: Bearer <token>`. On the gateway host, only `Authorization: Bearer <token>` is accepted.
+- On the admin API, clients can send the session token as the cookie or as `Authorization: Bearer <token>`. Gateway API tokens (`amgw_...`) are never accepted there (401 `INVALID_TOKEN`). On the gateway host, only `Authorization: Bearer <token>` is accepted: a gateway API token, or a session token while the deprecated `GATEWAY_ACCEPT_SESSION_TOKENS` is `true`. See [Gateway API tokens](#gateway-api-tokens).
 - Idle timeout: 60 minutes. Hard max: 180 minutes. Last activity is written at most every `SESSION_TOUCH_INTERVAL_SECONDS` (default 60), so the idle timeout is accurate to within that interval.
 - Revoked and expired sessions are deleted 24 hours after they end, by a timer that runs every `SESSION_PURGE_INTERVAL_SECONDS` (default 3600).
-- Sessions are revoked when a user is archived, changes organization, changes role or gets a new password, and when an organization is archived (all its users). Users of an archived organization cannot log in, and their existing sessions are refused with 403 `ORG_ARCHIVED` on the admin API and the gateway.
+- Sessions are revoked when a user is archived, changes organization, changes role or gets a new password, and when an organization is archived (all its users). Users of an archived organization cannot log in, and their existing sessions are refused with 403 `ORG_ARCHIVED` on the admin API and the gateway. Archiving a user, moving a user to another org, or archiving an org also revokes their gateway API tokens.
 
 API client usage:
 - `POST https://admin.localhost:1100/api/auth/login` with JSON `{ "username": "...", "password": "..." }`, plus `Content-Type: application/json` and an `X-Requested-With` header (any value).
 - Response sets the auth cookie and returns `{ "ok": true }`
 - The login JSON body does **not** include the session token.
-- Non-browser clients that want bearer auth must extract the `__Host-api_manager_session` value from the `Set-Cookie` header, then send it as `Authorization: Bearer <token>`.
+- Non-browser clients that want bearer auth on the admin API must extract the `__Host-api_manager_session` value from the `Set-Cookie` header, then send it as `Authorization: Bearer <token>`. For the gateway, use a gateway API token instead.
 
 CSRF rules on the admin API (checked before authentication):
 - `Sec-Fetch-Site`, when sent, must be `same-origin` or `none` (otherwise 403 `CROSS_SITE_REQUEST`).
@@ -270,6 +271,7 @@ Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migra
 
 - `backend/src/db/schema.ts` must describe exactly the schema that the migrations create on MariaDB 11.8: column names and types, nullability, defaults, index and key names, foreign keys (`RESTRICT`). `drizzle-kit generate` diffs `schema.ts` against the newest snapshot, so any drift between the two ends up in the next migration.
 - Migrations 0000-0005 were written by hand. `meta/0005_snapshot.json` is the baseline: it was generated from `schema.ts` after `schema.ts` was checked against a database built by 0000-0005 (`SHOW CREATE TABLE` and `drizzle-kit pull`). There are no snapshots for 0000-0004; drizzle-kit does not need them.
+- 0006 (`gateway_tokens`, `gateway_token_apis`, `access_logs.gateway_token_id`) was generated with `db:generate` as described below; 0007 (lookup rows for the token deny reasons and audit actions) with `db:generate --custom`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -464,6 +466,8 @@ Backend:
 - `ADMIN_MAX_REQUEST_BYTES` (default `1048576`): largest admin API request body
 - `SESSION_TOUCH_INTERVAL_SECONDS` (default `60`, at most half of `SESSION_IDLE_SECONDS`), `SESSION_PURGE_INTERVAL_SECONDS` (default `3600`)
 - `GATEWAY_ORIGIN` (optional, e.g. `https://gw.localhost:1101`): its host is refused as a proxy target. `*.localhost` hosts are refused anyway.
+- `GATEWAY_TOKEN_MAX_TTL_DAYS` (default `90`, 1 to 3650): the longest lifetime of a gateway API token.
+- `GATEWAY_ACCEPT_SESSION_TOKENS` (default `true`, **deprecated**): whether the gateway still accepts session tokens as bearer tokens. Set it to `false` once all clients use gateway API tokens; a later release will make `false` the default.
 
 Setup script:
 - `MARIADB_ROOT_PASSWORD` (required; root password, secret for MariaDB only)
@@ -491,7 +495,7 @@ Requests to the gateway host `https://gw.localhost:1101` are routed by longest-p
 The suffix after `base_path` is appended to `target_url`.
 Each configured `base_path` must be globally unique across all organisations.
 
-Gateway authentication is bearer-only: send `Authorization: Bearer <session token>`. The gateway never reads cookies, and Caddy strips any `Cookie` header on that host.
+Gateway authentication is bearer-only: send `Authorization: Bearer <gateway API token>` (see [Gateway API tokens](#gateway-api-tokens)). The gateway never reads cookies, and Caddy strips any `Cookie` header on that host. Session tokens are still accepted while the deprecated `GATEWAY_ACCEPT_SESSION_TOKENS` is `true` (the default).
 
 Proxied responses are treated as untrusted:
 - Forced: `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`.
@@ -502,9 +506,9 @@ Browser login flow:
 - If a restricted API is opened in a browser without a token, the user is redirected to the admin host's `/login` (`https://admin.localhost:1100/login`).
 - Browsers do not send a bearer token by themselves, so restricted APIs are meant for API clients; public APIs work in a browser.
 
-API client login flow:
-- `POST https://admin.localhost:1100/api/auth/login` returns `{ ok: true }` and sets the auth cookie.
-- Take the token from `Set-Cookie` and send it to the gateway as `Authorization: Bearer <token>`.
+API client flow:
+- Create a gateway API token on the admin host's **API tokens** page, or with `POST https://admin.localhost:1100/api/tokens`, and send it to the gateway as `Authorization: Bearer <token>`.
+- Deprecated, while `GATEWAY_ACCEPT_SESSION_TOKENS=true`: `POST https://admin.localhost:1100/api/auth/login` returns `{ ok: true }` and sets the auth cookie; the session token from `Set-Cookie` also works as the bearer token.
 
 Example 1 (simple passthrough):
 - `base_path`: `/acme/orders`
@@ -524,11 +528,67 @@ curl -k --resolve gw.localhost:1101:127.0.0.1 https://gw.localhost:1101/global/p
 ```
 
 Example 4 (restricted API):
-- Send `Authorization: Bearer <token>`, where the token is the `__Host-api_manager_session` value from the login `Set-Cookie`; the login JSON response does not include it.
+```bash
+curl -k --resolve gw.localhost:1101:127.0.0.1 -H "Authorization: Bearer amgw_..." \
+  https://gw.localhost:1101/acme/orders/123
+```
 
 Notes:
 - The API must be enabled and within its allowed hours (unless global admin).
 - Users can only access APIs in their org that are assigned to them.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Gateway API tokens
+A gateway API token lets a client call chosen APIs on the gateway host without a session. It belongs to one user and is limited to the APIs picked when it was made.
+
+Format and storage:
+- `amgw_<12 hex>_<43 base64url chars>` (256 random bits after the prefix). `amgw_<12 hex>` is the public prefix, shown in lists and logs; the rest is the secret.
+- The full token is returned **once**, in the create response, and shown once in the UI with a copy button. Only its SHA-256 hash is stored; the gateway finds the row by prefix and compares hashes in constant time.
+- Access logs record the token id (`access_logs.gateway_token_id`), never the token. Create and revoke are audit-logged (`GATEWAY_TOKEN_CREATE`, `GATEWAY_TOKEN_REVOKE`) with the id and prefix only.
+
+Effective access is the token's scopes **intersected with** what the owner may do now, checked on every request:
+- The API must be in the token's scope, even for a public API and for a global admin's token (403 `TOKEN_SCOPE_DENIED`).
+- Then the owner's normal rules apply: own org, API assignment, enabled, access windows. Removing a user's permission for an API stops their tokens for it at once.
+- `last_used_at_utc` is written at most once a minute per token.
+- Each token may hold at most a quarter of `PROXY_MAX_CONCURRENCY` requests in flight, like each client address.
+
+| Request | Result |
+|---|---|
+| `amgw_` token, unknown prefix or wrong secret | 401 `INVALID_TOKEN` |
+| Token revoked | 401 `TOKEN_REVOKED` |
+| Token expired | 401 `TOKEN_EXPIRED` |
+| Owner archived | 403 `USER_ARCHIVED` |
+| Owner's org archived | 403 `ORG_ARCHIVED` |
+| Owner moved to another org | 401 `INVALID_TOKEN` (the token is also revoked when the move is saved) |
+| Owner must change their password | 403 `PASSWORD_CHANGE_REQUIRED` |
+| API not in the token's scope | 403 `TOKEN_SCOPE_DENIED` |
+| In scope | the normal checks for the owner (assignment, org, enabled, windows) |
+| Session token, `GATEWAY_ACCEPT_SESSION_TOKENS=false` | 401 `SESSION_TOKEN_NOT_ACCEPTED` |
+| Session token, `GATEWAY_ACCEPT_SESSION_TOKENS=true` (deprecated default) | the normal session checks |
+| `amgw_` token on the admin API (cookie or bearer) | 401 `INVALID_TOKEN`, before any lookup |
+
+Lifetime:
+- `expiresAt` is required and may be at most `GATEWAY_TOKEN_MAX_TTL_DAYS` days ahead (default 90). The UI offers 7, 30, 60, 90, 180 and 365 days, up to that maximum.
+- Archiving a user, moving a user to another org, or archiving an org revokes their tokens. Password and role changes keep them; access is re-checked per request anyway.
+- A user may have at most 50 active tokens (409 `TOKEN_LIMIT`).
+
+Admin API (session auth only; all `POST` rules of the admin API apply):
+
+| Method and path | Who | Does |
+|---|---|---|
+| `GET /api/tokens/mine` | any user | Own tokens: `{ items, max_ttl_days }` |
+| `GET /api/tokens/scopes` | any user | APIs the caller may put in a token: enabled APIs of their own org that they may call (global admins: all enabled APIs) |
+| `POST /api/tokens` | any user | Body `{ "name", "apiIds": [..], "expiresAt": "2026-12-31T00:00:00Z" }`. 201 `{ id, token, token_prefix, expires_at_utc }`. 403 `FORBIDDEN` with `details.apiIds` when an API is out of reach; 400 on a bad name or expiry |
+| `POST /api/tokens/:id/revoke` | owner, or an admin who manages the owner | Sets `revoked_at_utc`. Revoking twice is a no-op. Someone else's token answers 404 to non-admins |
+| `GET /api/tokens` | `global_admin` (`?orgId=`, `?userId=`, `?limit=`), `org_admin` (users of their org, and their own) | Tokens in the caller's scope |
+
+List items carry `id`, `name`, `token_prefix`, `user_id`, `username`, `organization_id`, `organization_name`, `apis` (`id`, `name`, `base_path`), `state` (`active`, `expired` or `revoked`) and the `*_at_utc` times. They never carry the token or its hash.
+
+Migrating clients off session tokens:
+1. Create a gateway API token for each client and switch it to `Authorization: Bearer amgw_...`.
+2. Watch the access logs: rows without a `gateway_token_id` and with a user are session-token calls.
+3. Set `GATEWAY_ACCEPT_SESSION_TOKENS=false` in `.env` and run `scripts/install.sh` (it rewrites `.env.runtime`). A later release will make `false` the default.
 
 [↑ Back to TOC](#table-of-contents)
 

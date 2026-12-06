@@ -43,7 +43,8 @@ This project includes:
 - Longest-prefix reverse proxy routing from `base_path` to `target_url`.
 - API `base_path` values are globally unique across all organisations.
 - Role-based access control (`global_admin`, `org_admin`, `user`).
-- DB-backed sessions with the host-only cookie `__Host-api_manager_session` on the admin host, and bearer token support using the same session token.
+- DB-backed sessions with the host-only cookie `__Host-api_manager_session` on the admin host, and bearer token support using the same session token on the admin API.
+- Scoped, revocable gateway API tokens (`amgw_...`): each one is limited to chosen APIs and has an expiry; only its SHA-256 hash is stored. Users manage their own on the **API tokens** page; admins list and revoke the tokens in their scope.
 - Proxied responses are sandboxed: forced `Content-Security-Policy: sandbox`, `nosniff` and `Cross-Origin-Resource-Policy`, with dangerous upstream headers dropped.
 - CSRF defence on the admin API (Fetch Metadata, Origin check, `X-Requested-With`, JSON-only bodies).
 - Time-window access constraints for APIs and users.
@@ -171,6 +172,8 @@ Important values:
 - `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` keeps it on the published web port.
 - `NEXT_PUBLIC_API_URL` is no longer used: the UI always calls same-origin `/api`. Remove it from older `.env` files.
 - `SESSION_IDLE_SECONDS`, `SESSION_HARD_MAX_SECONDS`
+- `GATEWAY_TOKEN_MAX_TTL_DAYS` (default `90`, 1 to 3650): the longest lifetime a gateway API token may be given.
+- `GATEWAY_ACCEPT_SESSION_TOKENS` (default `true`, **deprecated**): whether the gateway still accepts session tokens. Set it to `false` once clients use gateway API tokens.
 - `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`): IANA time zone of access windows, DST included. An unknown name stops the backend at startup. See [docs/operations.md](docs/operations.md#access-windows-schema-note).
 - `SEED_DATA`, `SEED_ACCESS_LOGS`
 
@@ -196,14 +199,13 @@ If you moved from an older install, update bookmarks, API clients and upstream c
   - `Origin`, when sent, must equal `CORS_ORIGIN`.
   - `POST`, `PUT`, `PATCH` and `DELETE` must send an `X-Requested-With` header (any value; the UI sends `XMLHttpRequest`), and a body must be `Content-Type: application/json`.
   - Responses carry `Vary: Origin, Sec-Fetch-Site`.
-- Gateway (`https://gw.localhost:1101`) authentication is **bearer-only**: send `Authorization: Bearer <session token>`. Non-browser clients take the token from the login `Set-Cookie` header. The session cookie is never accepted on the gateway, and Caddy strips any `Cookie` header there. Public APIs need no token. A browser that opens a non-public API without a token is redirected to the admin host's `/login`.
+- Gateway (`https://gw.localhost:1101`) authentication is **bearer-only**: send `Authorization: Bearer <gateway API token>`. The session cookie is never accepted on the gateway, and Caddy strips any `Cookie` header there. Public APIs need no token. A browser that opens a non-public API without a token is redirected to the admin host's `/login`.
+- Gateway API tokens: create one on the **API tokens** page (or `POST /api/tokens`), choose the APIs it may call and when it expires (at most `GATEWAY_TOKEN_MAX_TTL_DAYS`, default 90). The token (`amgw_<12 hex>_<43 chars>`) is shown **once**; only its SHA-256 hash is stored. A request with it is allowed only when the API is in the token's scope **and** the owner may still call that API today, so removing a permission, archiving the user or org, or revoking the token stops it at once. Gateway tokens are never accepted on the admin API. Details: [docs/operations.md](docs/operations.md#gateway-api-tokens).
+- **Deprecated:** session tokens on the gateway. While `GATEWAY_ACCEPT_SESSION_TOKENS=true` (the default, kept for existing clients), the gateway still accepts a session token taken from the login `Set-Cookie`. Move clients to gateway API tokens and set it to `false`; a later release will turn it off by default.
 
 ```bash
-A=https://admin.localhost:1100
-curl -sk --resolve admin.localhost:1100:127.0.0.1 -c jar.txt \
-  -H 'Content-Type: application/json' -H 'X-Requested-With: curl' \
-  -d '{"username":"global-admin","password":"<password>"}' "$A/api/auth/login"
-TOKEN="$(awk '$6=="__Host-api_manager_session"{print $7}' jar.txt)"
+# The token comes from the API tokens page; it is shown only once.
+TOKEN='amgw_...'
 curl -sk --resolve gw.localhost:1101:127.0.0.1 -H "Authorization: Bearer $TOKEN" \
   https://gw.localhost:1101/acme/orders/123
 ```
