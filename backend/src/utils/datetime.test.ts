@@ -46,7 +46,8 @@ describe("datetime serialization", () => {
     try {
       expect(toUtcIso("2026-12-06 10:15:30")).toBe("2026-12-06T10:15:30.000Z");
     } finally {
-      process.env.TZ = before;
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
     }
   });
 });

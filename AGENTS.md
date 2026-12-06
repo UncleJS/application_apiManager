@@ -168,8 +168,8 @@ All in the dev container (`scripts/dev.sh` first):
 - None found at the time of writing.
 
 # Data / Time Conventions
-·	Database stores UTC timestamps.
-·	Frontend displays SAST in YYYY-MM-DD HH:mm.
+·	Database stores UTC timestamps in `*_UTC` columns (e.g. `created_UTC`); APIs send ISO 8601 with Z.
+·	Frontend displays the viewer's local time as yyyy-MM-dd HH:mm:ss (24-hour). Access windows (start/end times) are wall-clock times in `ACCESS_WINDOW_TZ` (default Africa/Johannesburg).
 ·	Never store local time in DB.
 ·	Access logs include response header bytes (response_header_bytes).
 ·	Frontend date inputs use YYYY-MM-DD format.

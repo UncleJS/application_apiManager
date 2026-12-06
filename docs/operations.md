@@ -420,6 +420,7 @@ All report endpoints accept optional `from` and `to` query params. Ranges are co
   Example: `/reports/orgs/weekly?from=2025-01-01&to=2026-02-03`
 - An ISO 8601 instant with `Z` or an offset, e.g. `2026-12-05T22:00:00.000Z` or `2026-12-06T00:00:00+02:00`. Offsets are converted to UTC. Use this to ask for a local day: a viewer in UTC+2 sends `from=2026-12-05T22:00:00Z&to=2026-12-06T21:59:59Z` for 2026-12-06.
 - A date-time without a zone (`2026-12-06T10:00:00`) is ambiguous and answers 400, as do impossible dates.
+- `to` alone: a date-only `to` means that UTC day; an instant `to` needs `from` too (otherwise 400 `from is required when to is an ISO 8601 instant`). `from` alone runs to now.
 - If omitted, the current UTC week (ISO, Monday first) or UTC month is used.
 - Timestamps in report and list responses are ISO 8601 UTC with `Z` (e.g. `2026-12-06T10:15:30.000Z`).
 

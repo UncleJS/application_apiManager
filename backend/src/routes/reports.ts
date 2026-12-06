@@ -93,7 +93,7 @@ export function parseReportBound(value: string, boundary: "start" | "end"): Date
   return instant.isValid ? instant.toUTC() : null;
 }
 
-function resolveRange(queryParams: ReportsQuery, fallback: { start: DateTime; end: DateTime }) {
+export function resolveRange(queryParams: ReportsQuery, fallback: { start: DateTime; end: DateTime }) {
   const fromRaw = typeof queryParams?.from === "string" ? queryParams.from : undefined;
   const toRaw = typeof queryParams?.to === "string" ? queryParams.to : undefined;
 
@@ -121,6 +121,11 @@ function resolveRange(queryParams: ReportsQuery, fallback: { start: DateTime; en
   }
 
   if (toRaw && !fromRaw) {
+    // A date-only `to` is a whole UTC day, so the range is that day. An instant
+    // has no day of its own (its local day is the client's), so `from` is required.
+    if (!DATE_ONLY.test(toRaw.trim())) {
+      return { error: buildError("INVALID_REQUEST", "from is required when to is an ISO 8601 instant") };
+    }
     start = end.startOf("day");
   }
 
