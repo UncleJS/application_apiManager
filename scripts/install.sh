@@ -39,7 +39,7 @@ done
 normalize_env_file() {
   local file="$1" enable_pma="${2:-false}"
   local db_placeholders=("" change_me api_manager_password root_password '010203!@')
-  local root_new=false pass_new=false seed current pw
+  local root_new=false pass_new=false seed pw
   env_load "$file"
   env_normalize_base
 
@@ -64,16 +64,7 @@ normalize_env_file() {
 
   if [ "$enable_pma" = "true" ]; then env_set ENABLE_PHPMYADMIN true; fi
 
-  # CORS_ORIGIN is the admin origin (UI + /api); the backend's CSRF check
-  # rejects any other Origin. Keep it on the admin host and the web port this
-  # install publishes. Only empty values and plain local values
-  # (http(s)://[admin.]localhost:<port>) are rewritten; custom hosts are kept.
-  current="$(env_get CORS_ORIGIN)"
-  if [ -z "$current" ] || [[ "$current" =~ ^https?://(admin\.)?localhost:[0-9]+/?$ ]]; then
-    env_set CORS_ORIGIN "https://$ADMIN_HOST:$WEB_PORT"
-  fi
-  # NEXT_PUBLIC_API_URL is no longer read: the UI always calls same-origin /api.
-
+  # CORS_ORIGIN is rewritten in env_normalize_base (common.sh), shared with dev.sh.
   env_save "$file"
 }
 

@@ -244,4 +244,14 @@ env_normalize_base() {
     local pw; pw="$(random_secret 32)"
     env_set BOOTSTRAP_ADMIN_PASSWORD "$pw"
   fi
+  # CORS_ORIGIN is the admin origin (UI + /api); the backend's CSRF check
+  # rejects any other Origin. Keep it on the admin host and the web port this
+  # install publishes. Only empty values and plain local values
+  # (http(s)://[admin.]localhost:<port>) are rewritten; custom hosts are kept.
+  # NEXT_PUBLIC_API_URL is no longer read: the UI always calls same-origin /api.
+  local origin
+  origin="$(env_get CORS_ORIGIN)"
+  if [ -z "$origin" ] || [[ "$origin" =~ ^https?://(admin\.)?localhost:[0-9]+/?$ ]]; then
+    env_set CORS_ORIGIN "https://$ADMIN_HOST:$WEB_PORT"
+  fi
 }

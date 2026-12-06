@@ -47,6 +47,14 @@ https://localhost:1100 {
 # here (it is a host-only __Host- cookie of the admin host) nor read.
 https://gw.localhost:1101 {
   import security_headers
+  # Belt and braces: the backend forces these on every gateway response; Caddy
+  # forces them too, so even a response the backend never produced (a 502 from
+  # Caddy itself) is sandboxed.
+  header {
+    defer
+    Content-Security-Policy "sandbox; default-src 'none'; frame-ancestors 'none'"
+    Cross-Origin-Resource-Policy same-origin
+  }
   reverse_proxy 127.0.0.1:3002 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
