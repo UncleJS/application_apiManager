@@ -12,7 +12,7 @@ import {
 import { buildError } from "../utils/errors";
 import { parseCookies } from "../utils/cookies";
 import { config } from "../config";
-import { loginClientIp, loginLimiter } from "../utils/loginLimit";
+import { loginClientIp, loginLimiter, normalizeLoginUsername } from "../utils/loginLimit";
 import {
   buildSessionCookie,
   clearSessionCookie,
@@ -78,8 +78,13 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         return buildError("RATE_LIMITED", "Too many login attempts. Try again later.");
       }
 
+      // Limiter key. Once the user row is found it becomes the stored
+      // username, so case or accent variants that the collation matches to
+      // the same account share one bucket.
+      let limitName = body.username;
+
       const recordFailure = async (userId: number | null, organizationId: number | null, reason: string) => {
-        const locked = loginLimiter.recordFailure(clientIp, body.username);
+        const locked = loginLimiter.recordFailure(clientIp, limitName);
         await logSecurityEvent({
           organizationId,
           userId,
@@ -121,6 +126,15 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       }
 
       const user = data[0];
+      if (normalizeLoginUsername(user.username) !== normalizeLoginUsername(body.username)) {
+        limitName = user.username;
+        const canonicalLimit = loginLimiter.check(clientIp, limitName);
+        if (canonicalLimit.limited) {
+          set.status = 429;
+          set.headers["retry-after"] = String(canonicalLimit.retryAfterSeconds);
+          return buildError("RATE_LIMITED", "Too many login attempts. Try again later.");
+        }
+      }
       const valid = await verifyPassword(body.password, user.password_hash);
       if (!valid) {
         return recordFailure(user.id, user.organization_id, "bad_password");
@@ -132,7 +146,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         return recordFailure(user.id, user.organization_id, "org_archived");
       }
 
-      loginLimiter.recordSuccess(clientIp, body.username);
+      loginLimiter.recordSuccess(clientIp, limitName);
 
       const userAgent = firstHeader(headers["user-agent"]);
       const token = await createSession({

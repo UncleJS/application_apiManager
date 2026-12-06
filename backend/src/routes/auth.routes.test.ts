@@ -59,7 +59,9 @@ function run(rawSql: string, params: unknown[]): unknown {
   const s = rawSql.replace(/\s+/g, " ").trim();
 
   if (s.startsWith("SELECT u.id, u.username, u.password_hash, u.organization_id, r.name as role, s.name as status, os.name as organization_status FROM users u")) {
-    const u = state.users.find((x) => x.username === params[0]);
+    // Like MariaDB's default collation: case and accent insensitive.
+    const fold = (value: unknown) => String(value).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+    const u = state.users.find((x) => fold(x.username) === fold(params[0]));
     return u ? [{ ...u, organization_status: ORG_STATUS[u.organization_id] }] : [];
   }
   if (s.startsWith("INSERT INTO sessions ")) {
@@ -206,6 +208,15 @@ describe("login", () => {
     expect(locked.status).toBe(429);
     expect(Number(locked.headers.get("retry-after"))).toBeGreaterThan(0);
     expect(state.audits).toContain("LOGIN_RATE_LIMITED");
+  });
+
+  test("case and accent variants of a username share the stored name's limit", async () => {
+    const variants = ["ada", "ADA", "Ada", "ádá", "àda", "adÄ", "aDa", "áda", "adá", "ÁDA"];
+    for (const [attempt, name] of variants.entries()) {
+      expect((await login(name, `bad-${attempt}`)).status).toBe(401);
+    }
+    expect((await login("ãda", PASSWORDS.ada)).status).toBe(429);
+    expect((await login("ada", PASSWORDS.ada)).status).toBe(429);
   });
 });
 
