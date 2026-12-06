@@ -1,23 +1,48 @@
-import { config } from "./config";
+import { assertValidConfig, config } from "./config";
 import { runBootstrap } from "./bootstrap";
-import { createAdminApp, createGatewayApp } from "./app";
+import { adminServeOptions, createAdminApp, createGatewayApp, gatewayServeOptions } from "./app";
 import { pool } from "./db/client";
+import { purgeSessions } from "./sessions";
+import { loginLimiter } from "./utils/loginLimit";
 
 // Flipped true once bootstrap completes and the server is listening; gates /readyz.
 let ready = false;
 
+/** Periodic housekeeping: old session rows and stale login-limit buckets. */
+function startHousekeeping(): ReturnType<typeof setInterval> {
+  const run = async () => {
+    try {
+      const removed = await purgeSessions();
+      if (removed > 0) {
+        console.log(`Purged ${removed} expired or revoked session(s)`);
+      }
+    } catch (error) {
+      console.error("session purge failed:", error instanceof Error ? error.message : error);
+    }
+    loginLimiter.sweep();
+  };
+  void run();
+  const timer = setInterval(() => void run(), config.sessionPurgeIntervalSeconds * 1000);
+  timer.unref?.();
+  return timer;
+}
+
 async function start() {
+  // Refuse to start on a bad setting rather than run with a limit disabled.
+  assertValidConfig();
   await runBootstrap();
 
   // Admin API (behind the admin host's /api) and the gateway (behind the gateway
   // host) listen on separate ports; see app.ts.
   const admin = createAdminApp({ isReady: () => ready }).listen({
     port: config.port,
-    hostname: config.host
+    hostname: config.host,
+    ...adminServeOptions()
   });
   const gateway = createGatewayApp().listen({
     port: config.gatewayPort,
-    hostname: config.host
+    hostname: config.host,
+    ...gatewayServeOptions()
   });
 
   console.log(`API Manager admin API listening at http://${config.host}:${config.port}`);
@@ -28,6 +53,7 @@ async function start() {
       : "Swagger is disabled. Set DOCS_ENABLED=true to expose /docs"
   );
 
+  const housekeeping = startHousekeeping();
   ready = true;
 
   // Graceful shutdown: stop accepting new requests, give in-flight work a brief
@@ -40,6 +66,7 @@ async function start() {
     }
     shuttingDown = true;
     ready = false;
+    clearInterval(housekeeping);
     console.log(`Received ${signal}, shutting down gracefully…`);
     try {
       await Promise.all([admin.stop(), gateway.stop()]);

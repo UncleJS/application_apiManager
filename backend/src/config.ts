@@ -82,5 +82,72 @@ export const config = {
   proxyMaxRequestBytes: Number.parseInt(process.env.PROXY_MAX_REQUEST_BYTES ?? "10485760", 10),
   proxyMaxResponseBytes: Number.parseInt(process.env.PROXY_MAX_RESPONSE_BYTES ?? "10485760", 10),
   proxyTimeoutMs: Number.parseInt(process.env.PROXY_TIMEOUT_MS ?? "30000", 10),
-  docsEnabled: process.env.DOCS_ENABLED === "true"
+  docsEnabled: process.env.DOCS_ENABLED === "true",
+  // ── Phase 2 hardening limits (checked by validateConfig below) ──────────────
+  adminMaxRequestBytes: Number.parseInt(process.env.ADMIN_MAX_REQUEST_BYTES ?? "1048576", 10),
+  proxyMaxConcurrency: Number.parseInt(process.env.PROXY_MAX_CONCURRENCY ?? "16", 10),
+  sessionTouchIntervalSeconds: Number.parseInt(process.env.SESSION_TOUCH_INTERVAL_SECONDS ?? "60", 10),
+  sessionPurgeIntervalSeconds: Number.parseInt(process.env.SESSION_PURGE_INTERVAL_SECONDS ?? "3600", 10),
+  // Public gateway origin, refused as a proxy target (loop guard). Optional.
+  gatewayOrigin: (process.env.GATEWAY_ORIGIN ?? "").trim().replace(/\/+$/, "")
 };
+
+export type AppConfig = typeof config;
+
+export const MIN_BOOTSTRAP_PASSWORD_LENGTH = 16;
+
+/**
+ * Startup check: every numeric setting must be a finite, in-range integer, so a
+ * typo (NaN) or a negative value can never silently disable a limit. Returns the
+ * list of problems; `assertValidConfig` throws on any.
+ */
+export function validateConfig(cfg: AppConfig): string[] {
+  const errors: string[] = [];
+  const checks: [string, number, number, number][] = [
+    // [ENV name, value, min, max]
+    ["PORT", cfg.port, 1, 65535],
+    ["GATEWAY_PORT", cfg.gatewayPort, 1, 65535],
+    ["DB_PORT", cfg.db.port, 1, 65535],
+    ["SESSION_IDLE_SECONDS", cfg.sessionIdleSeconds, 60, 31_536_000],
+    ["SESSION_HARD_MAX_SECONDS", cfg.sessionHardMaxSeconds, 60, 31_536_000],
+    ["PROXY_MAX_REQUEST_BYTES", cfg.proxyMaxRequestBytes, 0, 1_073_741_824],
+    ["PROXY_MAX_RESPONSE_BYTES", cfg.proxyMaxResponseBytes, 0, 1_073_741_824],
+    ["PROXY_TIMEOUT_MS", cfg.proxyTimeoutMs, 100, 600_000],
+    ["ADMIN_MAX_REQUEST_BYTES", cfg.adminMaxRequestBytes, 1024, 104_857_600],
+    ["PROXY_MAX_CONCURRENCY", cfg.proxyMaxConcurrency, 1, 10_000],
+    ["SESSION_TOUCH_INTERVAL_SECONDS", cfg.sessionTouchIntervalSeconds, 0, 3600],
+    ["SESSION_PURGE_INTERVAL_SECONDS", cfg.sessionPurgeIntervalSeconds, 60, 604_800]
+  ];
+  for (const [name, value, min, max] of checks) {
+    if (!Number.isInteger(value) || value < min || value > max) {
+      errors.push(`${name} must be an integer between ${min} and ${max}`);
+    }
+  }
+  if (Number.isInteger(cfg.port) && cfg.port === cfg.gatewayPort) {
+    errors.push("PORT and GATEWAY_PORT must differ");
+  }
+  if (cfg.bootstrapAdmin && cfg.bootstrapPassword.length < MIN_BOOTSTRAP_PASSWORD_LENGTH) {
+    errors.push(`BOOTSTRAP_ADMIN_PASSWORD must be at least ${MIN_BOOTSTRAP_PASSWORD_LENGTH} characters`);
+  }
+  if (cfg.bootstrapAdmin && Buffer.byteLength(cfg.bootstrapPassword, "utf8") > 72) {
+    errors.push("BOOTSTRAP_ADMIN_PASSWORD must be at most 72 bytes (the bcrypt limit)");
+  }
+  for (const [name, value] of [["CORS_ORIGIN", cfg.adminOrigin], ["GATEWAY_ORIGIN", cfg.gatewayOrigin]] as const) {
+    if (!value) {
+      continue;
+    }
+    try {
+      new URL(value);
+    } catch {
+      errors.push(`${name} must be an absolute URL`);
+    }
+  }
+  return errors;
+}
+
+export function assertValidConfig(cfg: AppConfig = config): void {
+  const errors = validateConfig(cfg);
+  if (errors.length > 0) {
+    throw new Error(`Invalid configuration:\n- ${errors.join("\n- ")}`);
+  }
+}

@@ -163,10 +163,10 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     {
       body: t.Object({
         subjectType: t.Union([t.Literal("user"), t.Literal("api")]),
-        subjectId: t.Number(),
-        dayOfWeek: t.Number({ minimum: 1, maximum: 7 }),
-        startTime: t.String(),
-        endTime: t.String()
+        subjectId: t.Integer({ minimum: 1 }),
+        dayOfWeek: t.Integer({ minimum: 1, maximum: 7 }),
+        startTime: t.String({ maxLength: 8 }),
+        endTime: t.String({ maxLength: 8 })
       }),
       response: { 201: IdResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors }
     }
@@ -211,9 +211,9 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     },
     {
       body: t.Object({
-        dayOfWeek: t.Optional(t.Number({ minimum: 1, maximum: 7 })),
-        startTime: t.Optional(t.String()),
-        endTime: t.Optional(t.String()),
+        dayOfWeek: t.Optional(t.Integer({ minimum: 1, maximum: 7 })),
+        startTime: t.Optional(t.String({ maxLength: 8 })),
+        endTime: t.Optional(t.String({ maxLength: 8 })),
         isActive: t.Optional(t.Boolean())
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors }

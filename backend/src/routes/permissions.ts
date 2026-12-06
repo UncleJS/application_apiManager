@@ -84,7 +84,7 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       return { ok: true };
     },
     {
-      body: t.Object({ userId: t.Number(), apiId: t.Number() }),
+      body: t.Object({ userId: t.Integer({ minimum: 1 }), apiId: t.Integer({ minimum: 1 }) }),
       response: { 200: OkResponse, 404: ErrorResponse, ...authErrors }
     }
   )
@@ -117,7 +117,7 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       return { ok: true };
     },
     {
-      body: t.Object({ userId: t.Number(), apiId: t.Number() }),
+      body: t.Object({ userId: t.Integer({ minimum: 1 }), apiId: t.Integer({ minimum: 1 }) }),
       response: { 200: OkResponse, 404: ErrorResponse, ...authErrors }
     }
   );

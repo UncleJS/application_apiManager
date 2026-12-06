@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Elysia } from "elysia";
 import { swagger } from "@elysiajs/swagger";
 import { cors } from "@elysiajs/cors";
@@ -27,25 +28,110 @@ import { RootResponse, StatusResponse } from "./schemas/responses";
 // Caddy routes each host to its own port, so the split does not depend on the
 // Host header.
 
-export function createAdminApp(options: { isReady: () => boolean; adminOrigin?: string }) {
+// Caddy serves the admin API under /api (handle_path strips the prefix), so the
+// docs page must load its spec from /api/openapi.json, not /openapi.json.
+export const DOCS_SPEC_PUBLIC_URL = "/api/openapi.json";
+
+/** Bun.serve limits for the admin listener: small JSON bodies only. */
+export function adminServeOptions(cfg: Pick<typeof config, "adminMaxRequestBytes"> = config) {
+  return { maxRequestBodySize: cfg.adminMaxRequestBytes };
+}
+
+// Headroom over PROXY_MAX_REQUEST_BYTES so the proxy's own streaming check (which
+// answers with the forced gateway headers) is what normally rejects a large body.
+const GATEWAY_BODY_HEADROOM_BYTES = 64 * 1024;
+
+/** Bun.serve limits for the gateway listener, sized to the proxy's own body limit. */
+export function gatewayServeOptions(cfg: Pick<typeof config, "proxyMaxRequestBytes"> = config) {
+  return { maxRequestBodySize: cfg.proxyMaxRequestBytes + GATEWAY_BODY_HEADROOM_BYTES };
+}
+
+/**
+ * Admin error handler. Unexpected errors are logged server-side with a request
+ * id and answered with a fixed body, so no driver or stack message reaches the
+ * client. Validation (422) and not-found keep Elysia's default shapes.
+ */
+export function adminErrorHandler({
+  code,
+  error,
+  set,
+  request
+}: {
+  code: unknown;
+  error: unknown;
+  set: { status?: number | string; headers: Record<string, string | number> };
+  request: Request;
+}) {
+  if (code === "VALIDATION" || code === "NOT_FOUND") {
+    return;
+  }
+  set.headers["cache-control"] = "no-store";
+  if (code === "PARSE") {
+    set.status = 400;
+    return buildError("BAD_REQUEST", "Request body could not be parsed");
+  }
+  const requestId = crypto.randomUUID();
+  let path = "";
+  try {
+    path = new URL(request.url).pathname;
+  } catch {
+    // Keep the log line even for an unparsable URL.
+  }
+  console.error(
+    `admin error requestId=${requestId} code=${String(code)} method=${request.method} path=${path}`,
+    error
+  );
+  set.status = 500;
+  set.headers["x-request-id"] = requestId;
+  return { code: "INTERNAL_ERROR", message: "Internal server error", requestId };
+}
+
+/**
+ * Gate in front of every protected admin route. Returns an error body (and sets
+ * the status) to refuse the request, or undefined to let it through.
+ */
+export function protectedRouteGate(context: Pick<ProtectedContext, "authUser" | "_authError" | "_authStatus" | "set">) {
+  const { authUser, _authError, _authStatus, set } = context;
+  if (!authUser) {
+    set.status = _authStatus && _authStatus >= 400 ? _authStatus : 401;
+    return _authError;
+  }
+  if (authUser.mustChangePassword) {
+    set.status = 403;
+    return buildError("PASSWORD_CHANGE_REQUIRED", "Change your password before continuing");
+  }
+  return undefined;
+}
+
+export function createAdminApp(options: { isReady: () => boolean; adminOrigin?: string; docsEnabled?: boolean }) {
   const adminOrigin = options.adminOrigin ?? config.adminOrigin;
-  const app = new Elysia({ name: "admin-app" }).use(
-    cors({
-      origin: adminOrigin,
-      credentials: true,
-      allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-    })
-  )
+  const docsEnabled = options.docsEnabled ?? config.docsEnabled;
+  const app = new Elysia({ name: "admin-app" })
+    .onError(adminErrorHandler)
+    .use(
+      cors({
+        origin: adminOrigin,
+        credentials: true,
+        allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+        methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+      })
+    )
     // Fetch Metadata + CSRF checks, before routing, body parsing and
     // authentication. Registered after CORS so its Vary merges with CORS's.
-    .onRequest(csrfGuard(adminOrigin));
+    .onRequest(csrfGuard(adminOrigin))
+    // Admin responses carry session-scoped data: never store them in any cache.
+    .onRequest(({ set }) => {
+      set.headers["cache-control"] = "no-store";
+    });
 
-  if (config.docsEnabled) {
+  if (docsEnabled) {
     app.use(
       swagger({
         path: "/docs",
         specPath: "/openapi.json",
+        // Default provider (Scalar). Its default spec URL is relative and breaks
+        // at /api/docs/ (trailing slash); pin it to the public path.
+        scalarConfig: { spec: { url: DOCS_SPEC_PUBLIC_URL } },
         documentation: {
           info: {
             title: "API Manager",
@@ -95,18 +181,13 @@ export function createAdminApp(options: { isReady: () => boolean; adminOrigin?: 
     // but cannot itself abort. This guard short-circuits any request that failed
     // authentication BEFORE the handler runs, so a route that forgets its own
     // `if (!authUser)` check can never reach handler logic with a null user.
-    // Per-route checks remain as defense-in-depth. The status (401/403) is
-    // already set by the derive.
+    // Per-route checks remain as defense-in-depth.
+    // It also holds back every protected route while the account must change its
+    // password; only /auth/me, /auth/password and /auth/logout stay open.
     .guard(
       {
         beforeHandle(context) {
-          const { authUser, _authError, set } = context as unknown as ProtectedContext;
-          if (!authUser) {
-            if (!set.status || Number(set.status) < 400) {
-              set.status = 401;
-            }
-            return _authError;
-          }
+          return protectedRouteGate(context as unknown as ProtectedContext);
         }
       },
       (group) =>

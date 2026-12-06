@@ -274,10 +274,10 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
     },
     {
       body: t.Object({
-        organizationId: t.Number(),
-        name: t.String({ minLength: 2 }),
-        basePath: t.String({ minLength: 2 }),
-        targetUrl: t.String({ format: "uri" }),
+        organizationId: t.Integer({ minimum: 1 }),
+        name: t.String({ minLength: 2, maxLength: 120 }),
+        basePath: t.String({ minLength: 2, maxLength: 200 }),
+        targetUrl: t.String({ format: "uri", maxLength: 500 }),
         isPublic: t.Boolean(),
         isEnabled: t.Optional(t.Boolean()),
         alwaysOn: t.Optional(t.Boolean())
@@ -384,13 +384,13 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
     },
     {
       body: t.Object({
-        name: t.Optional(t.String({ minLength: 2 })),
-        basePath: t.Optional(t.String({ minLength: 2 })),
-        targetUrl: t.Optional(t.String({ format: "uri" })),
+        name: t.Optional(t.String({ minLength: 2, maxLength: 120 })),
+        basePath: t.Optional(t.String({ minLength: 2, maxLength: 200 })),
+        targetUrl: t.Optional(t.String({ format: "uri", maxLength: 500 })),
         isPublic: t.Optional(t.Boolean()),
         isEnabled: t.Optional(t.Boolean()),
         alwaysOn: t.Optional(t.Boolean()),
-        organizationId: t.Optional(t.Number())
+        organizationId: t.Optional(t.Integer({ minimum: 1 }))
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, 503: ErrorResponse, ...authErrors }
     }
