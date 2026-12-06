@@ -4,6 +4,7 @@ import { toUtcIso, toUtcSql } from "../utils/datetime";
 import { buildError } from "../utils/errors";
 import { query as dbQuery, type QueryValue } from "../db/index";
 import type { ProtectedContext } from "../types/http";
+import type { AuthUser } from "../middleware/authenticate";
 import { ReportResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
 const REPORT_TZ = "Africa/Johannesburg";
@@ -174,6 +175,21 @@ function withTotals(rows: AggregateRow[]) {
   };
 }
 
+/**
+ * Report scope, bound to the `(? = 'global_admin' OR org = ?) AND (? IS NULL OR
+ * l.user_id = ?)` filter in both queries:
+ * - global_admin: every org and user.
+ * - org_admin: every row in their own org.
+ * - plain user: only their own requests in their own org. The Reports page is
+ *   shown to plain users, so they keep a working page but see only their own
+ *   traffic, not their colleagues' or the org's totals.
+ */
+export function reportScope(authUser: AuthUser): QueryValue[] {
+  const isAdmin = authUser.role === "global_admin" || authUser.role === "org_admin";
+  const ownUserId = isAdmin ? null : authUser.id;
+  return [authUser.role, authUser.organizationId, ownUserId, ownUserId];
+}
+
 const ORG_QUERY =
   `SELECT o.id as organization_id, o.name as organization_name, ` +
   `SUM(CASE WHEN l.deny_reason_id IS NULL THEN 1 ELSE 0 END) as allowed_count, ` +
@@ -187,7 +203,7 @@ const ORG_QUERY =
   `SUM(CASE WHEN l.deny_reason_id IS NOT NULL THEN l.response_header_bytes ELSE 0 END) as response_header_bytes_denied, ` +
   `SUM(l.request_bytes) as request_bytes_total, SUM(l.response_bytes) as response_bytes_total, SUM(l.response_header_bytes) as response_header_bytes_total ` +
   `FROM access_logs l JOIN organizations o ON l.organization_id = o.id ` +
-  `WHERE l.created_at_utc BETWEEN ? AND ? AND (? = 'global_admin' OR l.organization_id = ?) GROUP BY o.id, o.name`;
+  `WHERE l.created_at_utc BETWEEN ? AND ? AND (? = 'global_admin' OR l.organization_id = ?) AND (? IS NULL OR l.user_id = ?) GROUP BY o.id, o.name`;
 
 const USER_QUERY =
   `SELECT u.id as user_id, u.username, ` +
@@ -202,7 +218,7 @@ const USER_QUERY =
   `SUM(CASE WHEN l.deny_reason_id IS NOT NULL THEN l.response_header_bytes ELSE 0 END) as response_header_bytes_denied, ` +
   `SUM(l.request_bytes) as request_bytes_total, SUM(l.response_bytes) as response_bytes_total, SUM(l.response_header_bytes) as response_header_bytes_total ` +
   `FROM access_logs l JOIN users u ON l.user_id = u.id ` +
-  `WHERE l.created_at_utc BETWEEN ? AND ? AND (? = 'global_admin' OR u.organization_id = ?) GROUP BY u.id, u.username`;
+  `WHERE l.created_at_utc BETWEEN ? AND ? AND (? = 'global_admin' OR u.organization_id = ?) AND (? IS NULL OR l.user_id = ?) GROUP BY u.id, u.username`;
 
 export const reportsPlugin = new Elysia({ prefix: "/reports" })
   .get("/orgs/weekly", async (context) => {
@@ -212,7 +228,7 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
     const range = resolveRange(queryParams, getWeekRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
-    const rows = await dbQuery<AggregateRow[]>(ORG_QUERY, [toUtcSql(start), toUtcSql(end), authUser.role, authUser.organizationId] as QueryValue[]);
+    const rows = await dbQuery<AggregateRow[]>(ORG_QUERY, [toUtcSql(start), toUtcSql(end), ...reportScope(authUser)]);
     return { range: { start: toUtcIso(toUtcSql(start)), end: toUtcIso(toUtcSql(end)) }, ...withTotals(rows) };
   }, { response: { 200: ReportResponse, 400: ErrorResponse, ...authErrors } })
   .get("/orgs/monthly", async (context) => {
@@ -222,7 +238,7 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
     const range = resolveRange(queryParams, getMonthRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
-    const rows = await dbQuery<AggregateRow[]>(ORG_QUERY, [toUtcSql(start), toUtcSql(end), authUser.role, authUser.organizationId] as QueryValue[]);
+    const rows = await dbQuery<AggregateRow[]>(ORG_QUERY, [toUtcSql(start), toUtcSql(end), ...reportScope(authUser)]);
     return { range: { start: toUtcIso(toUtcSql(start)), end: toUtcIso(toUtcSql(end)) }, ...withTotals(rows) };
   }, { response: { 200: ReportResponse, 400: ErrorResponse, ...authErrors } })
   .get("/users/weekly", async (context) => {
@@ -232,7 +248,7 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
     const range = resolveRange(queryParams, getWeekRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
-    const rows = await dbQuery<AggregateRow[]>(USER_QUERY, [toUtcSql(start), toUtcSql(end), authUser.role, authUser.organizationId] as QueryValue[]);
+    const rows = await dbQuery<AggregateRow[]>(USER_QUERY, [toUtcSql(start), toUtcSql(end), ...reportScope(authUser)]);
     return { range: { start: toUtcIso(toUtcSql(start)), end: toUtcIso(toUtcSql(end)) }, ...withTotals(rows) };
   }, { response: { 200: ReportResponse, 400: ErrorResponse, ...authErrors } })
   .get("/users/monthly", async (context) => {
@@ -242,6 +258,6 @@ export const reportsPlugin = new Elysia({ prefix: "/reports" })
     const range = resolveRange(queryParams, getMonthRange(now));
     if (range.error) { set.status = 400; return range.error; }
     const { start, end } = range;
-    const rows = await dbQuery<AggregateRow[]>(USER_QUERY, [toUtcSql(start), toUtcSql(end), authUser.role, authUser.organizationId] as QueryValue[]);
+    const rows = await dbQuery<AggregateRow[]>(USER_QUERY, [toUtcSql(start), toUtcSql(end), ...reportScope(authUser)]);
     return { range: { start: toUtcIso(toUtcSql(start)), end: toUtcIso(toUtcSql(end)) }, ...withTotals(rows) };
   }, { response: { 200: ReportResponse, 400: ErrorResponse, ...authErrors } });
