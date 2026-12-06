@@ -41,6 +41,18 @@
   }
 }
 
+# Admin host only, on top of security_headers. The UI's CSP is set per
+# request by Next (frontend/proxy.ts, it needs a nonce), so it is not here.
+# Not for the gateway: proxied APIs may legitimately be used cross-origin.
+(admin_headers) {
+  header {
+    defer
+    Cross-Origin-Opener-Policy same-origin
+    Cross-Origin-Resource-Policy same-origin
+    Permissions-Policy "accelerometer=(), autoplay=(), bluetooth=(), browsing-topics=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()"
+  }
+}
+
 # One JSON access log line per request, to stdout (journald via LogDriver).
 (access_log) {
   log {
@@ -53,12 +65,34 @@
 # backend's admin listener (3001), which has no proxy catch-all.
 https://admin.localhost:1100 {
   import security_headers
+  import admin_headers
   import access_log
   encode zstd gzip
   request_body {
     max_size 2MB
   }
   route {
+    # Sign-out: a successful one also tells the browser to drop this host's
+    # cache, cookies and storage. Only on a 2xx, so a rejected (cross-site)
+    # request can never wipe a signed-in user's data.
+    @logout {
+      method POST
+      path /api/auth/logout
+    }
+    handle @logout {
+      uri strip_prefix /api
+      reverse_proxy 127.0.0.1:3001 {
+        header_up Host {host}
+        header_up X-Forwarded-Proto https
+        @ok status 2xx
+        handle_response @ok {
+          header Clear-Site-Data "\"cache\", \"cookies\", \"storage\""
+          copy_response_headers
+          copy_response
+        }
+      }
+    }
+
     handle_path /api/* {
       reverse_proxy 127.0.0.1:3001 {
         header_up Host {host}
