@@ -6,6 +6,7 @@ import { query } from "./db/index";
 import { nowUtc, toUtcSql } from "./utils/datetime";
 import { buildCookie } from "./utils/cookies";
 import { truncateChars } from "./utils/text";
+import { GATEWAY_TOKEN_SCHEME } from "./utils/tokenScheme";
 
 // `__Host-` prefix: browsers accept it only with Secure, Path=/ and no Domain,
 // so the cookie is pinned to the exact admin host that set it. Another host
@@ -54,8 +55,14 @@ export function hashToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+/** A new session token. It never starts with the gateway token scheme. */
 export function generateSessionToken(): string {
-  return crypto.randomBytes(32).toString("base64url");
+  for (;;) {
+    const token = crypto.randomBytes(32).toString("base64url");
+    if (!token.startsWith(GATEWAY_TOKEN_SCHEME)) {
+      return token;
+    }
+  }
 }
 
 export async function createSession(params: {

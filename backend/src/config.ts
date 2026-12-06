@@ -81,6 +81,24 @@ function accessWindowTimeZone(): string {
   return new Intl.DateTimeFormat("en-GB", { timeZone: zone }).resolvedOptions().timeZone;
 }
 
+/**
+ * A true/false environment variable (any case). Unset or empty gives the
+ * default; any other value gives null, which validateConfig reports.
+ */
+function booleanEnv(name: string, fallback: boolean): boolean | null {
+  const value = (process.env[name] ?? "").trim().toLowerCase();
+  if (!value) {
+    return fallback;
+  }
+  if (value === "true") {
+    return true;
+  }
+  if (value === "false") {
+    return false;
+  }
+  return null;
+}
+
 function adminOrigin(): string {
   const value = (process.env.CORS_ORIGIN ?? "").trim().replace(/\/+$/, "");
   return value || "https://admin.localhost:1100";
@@ -125,7 +143,11 @@ export const config = {
   gatewayOrigin: (process.env.GATEWAY_ORIGIN ?? "").trim().replace(/\/+$/, ""),
   // IANA zone the access windows (day of week + start/end time, stored without
   // a zone) are evaluated in. DST follows the zone's own rules.
-  accessWindowTimeZone: accessWindowTimeZone()
+  accessWindowTimeZone: accessWindowTimeZone(),
+  // Gateway API tokens (gatewayTokens.ts). Session tokens on the gateway are
+  // deprecated and kept only for backward compatibility.
+  gatewayAcceptSessionTokens: booleanEnv("GATEWAY_ACCEPT_SESSION_TOKENS", true),
+  gatewayTokenMaxTtlDays: Number.parseInt(process.env.GATEWAY_TOKEN_MAX_TTL_DAYS ?? "90", 10)
 };
 
 export type AppConfig = typeof config;
@@ -153,12 +175,16 @@ export function validateConfig(cfg: AppConfig): string[] {
     ["PROXY_MAX_CONCURRENCY", cfg.proxyMaxConcurrency, 1, 10_000],
     ["PROXY_BODY_TIMEOUT_MS", cfg.proxyBodyTimeoutMs, 100, 600_000],
     ["SESSION_TOUCH_INTERVAL_SECONDS", cfg.sessionTouchIntervalSeconds, 0, 3600],
-    ["SESSION_PURGE_INTERVAL_SECONDS", cfg.sessionPurgeIntervalSeconds, 60, 604_800]
+    ["SESSION_PURGE_INTERVAL_SECONDS", cfg.sessionPurgeIntervalSeconds, 60, 604_800],
+    ["GATEWAY_TOKEN_MAX_TTL_DAYS", cfg.gatewayTokenMaxTtlDays, 1, 3650]
   ];
   for (const [name, value, min, max] of checks) {
     if (!Number.isInteger(value) || value < min || value > max) {
       errors.push(`${name} must be an integer between ${min} and ${max}`);
     }
+  }
+  if (cfg.gatewayAcceptSessionTokens === null) {
+    errors.push("GATEWAY_ACCEPT_SESSION_TOKENS must be true or false");
   }
   if (Number.isInteger(cfg.port) && cfg.port === cfg.gatewayPort) {
     errors.push("PORT and GATEWAY_PORT must differ");

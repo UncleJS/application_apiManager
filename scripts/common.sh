@@ -334,6 +334,9 @@ env_normalize_base() {
 # secret, token or the phpMyAdmin basic_auth hash. Those reach containers only
 # as Podman secrets (or not at all).
 SECRET_KEY_RE='(PASSWORD|_PW$|SECRET|TOKEN|PMA_AUTH_)'
+# Settings that match SECRET_KEY_RE by name only (they hold no secret) and must
+# reach the backend through $RUNTIME_ENV_FILE.
+NON_SECRET_KEY_RE='^(GATEWAY_ACCEPT_SESSION_TOKENS|GATEWAY_TOKEN_MAX_TTL_DAYS)$'
 
 # Write the non-secret keys of the loaded .env (env_load) to $1 (mode 600).
 # Returns 0 when the file content changed, 1 when it was already up to date.
@@ -346,7 +349,7 @@ env_write_runtime() {
     for i in "${!_ENV_KEY[@]}"; do
       key="${_ENV_KEY[$i]}"
       [ -n "$key" ] || continue
-      [[ "$key" =~ $SECRET_KEY_RE ]] && continue
+      if [[ "$key" =~ $SECRET_KEY_RE ]] && ! [[ "$key" =~ $NON_SECRET_KEY_RE ]]; then continue; fi
       # Skip a key that appears again later (the last line wins, as in env_get).
       [ "${_ENV_POS[$key]}" = "$i" ] || continue
       printf '%s=%s\n' "$key" "${_ENV_VAL[$i]}"
