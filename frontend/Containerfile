@@ -15,6 +15,9 @@ RUN bun run build
 # Stage 2 — runtime (Next.js standalone on Bun)
 FROM docker.io/oven/bun:1.4.5-alpine AS runner
 
+# Take Alpine package fixes the bun image does not carry yet (see backend/Containerfile).
+RUN apk upgrade --no-cache
+
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1

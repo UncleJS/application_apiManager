@@ -6,7 +6,7 @@ After=api-manager-mariadb.service
 Requires=api-manager-mariadb.service
 
 [Container]
-Image=docker.io/library/phpmyadmin:5.2
+Image=docker.io/library/phpmyadmin:5.2.3
 ContainerName=api-manager-phpmyadmin
 Pod=api-manager-pod.pod
 # Reached only through Caddy (https://pma.localhost:1102, basic_auth in front).

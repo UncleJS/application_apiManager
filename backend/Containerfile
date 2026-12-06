@@ -8,6 +8,9 @@
 # Bun is pinned to the same 1.x.y-alpine tag in every Containerfile; see
 # "Image pinning" in docs/operations.md for how to bump it.
 FROM docker.io/oven/bun:1.4.5-alpine AS base
+# oven/bun 1.4.5-alpine (the newest 1.x) still ships Alpine packages that have
+# published fixes (busybox, openssl). Take them; drop this once the image has them.
+RUN apk upgrade --no-cache
 WORKDIR /app
 
 # All dependencies (drizzle-kit, eslint, types): only the migrate target uses them.

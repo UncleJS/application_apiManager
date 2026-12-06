@@ -6,7 +6,7 @@
 # "Image pinning" in docs/operations.md for how to bump it.
 FROM docker.io/oven/bun:1.4.5-alpine
 
-RUN apk add --no-cache git
+RUN apk upgrade --no-cache && apk add --no-cache git
 
 # Runs as the image's non-root "bun" user (uid 1000), which owns /workspace so
 # tests and tools can write caches and build output.

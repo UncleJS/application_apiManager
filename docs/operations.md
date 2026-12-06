@@ -194,9 +194,9 @@ Third-party images are pinned to a release line, not `latest`:
 | Image | Tag | Where |
 |-------|-----|-------|
 | `docker.io/oven/bun` | `1.4.5-alpine` | `backend/Containerfile`, `frontend/Containerfile`, `Containerfile.dev`, `BUN_IMAGE` |
-| `docker.io/library/mariadb` | `11.8` (LTS) | `quadlet/api-manager-mariadb.container`, `MARIADB_IMAGE` |
-| `docker.io/library/caddy` | `2.11` | `quadlet/api-manager-edge.container`, `CADDY_IMAGE` |
-| `docker.io/library/phpmyadmin` | `5.2` | `quadlet/api-manager-phpmyadmin.container`, `PHPMYADMIN_IMAGE` |
+| `docker.io/library/mariadb` | `11.8.10` (11.8 LTS) | `quadlet/api-manager-mariadb.container`, `MARIADB_IMAGE` |
+| `docker.io/library/caddy` | `2.11.9` | `quadlet/api-manager-edge.container`, `CADDY_IMAGE` |
+| `docker.io/library/phpmyadmin` | `5.2.3` | `quadlet/api-manager-phpmyadmin.container`, `PHPMYADMIN_IMAGE` |
 | `docker.io/library/busybox` | `1.37` | `BUSYBOX_IMAGE` (Caddyfile writes, backups) |
 | `docker.io/aquasec/trivy` | `0.77.0` | `TRIVY_IMAGE` (`scan.sh`) |
 

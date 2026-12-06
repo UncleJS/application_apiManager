@@ -115,9 +115,9 @@ IMAGE_LABEL="app=api-manager$SFX"
 # Third-party images, pinned (see "Image pinning" in docs/operations.md). Keep
 # these in step with the FROM lines and the Image= lines in quadlet/.
 BUN_IMAGE=docker.io/oven/bun:1.4.5-alpine
-MARIADB_IMAGE=docker.io/library/mariadb:11.8
-CADDY_IMAGE=docker.io/library/caddy:2.11
-PHPMYADMIN_IMAGE=docker.io/library/phpmyadmin:5.2
+MARIADB_IMAGE=docker.io/library/mariadb:11.8.10
+CADDY_IMAGE=docker.io/library/caddy:2.11.9
+PHPMYADMIN_IMAGE=docker.io/library/phpmyadmin:5.2.3
 BUSYBOX_IMAGE=docker.io/library/busybox:1.37
 TRIVY_IMAGE=docker.io/aquasec/trivy:0.77.0
 # Where scan.sh fetches the vulnerability DB from, tried in order.
@@ -133,6 +133,9 @@ BASE_IMAGES=(
   docker.io/oven/bun:1-alpine
   docker.io/oven/bun:1.2.15
   docker.io/library/mariadb:11.4
+  docker.io/library/mariadb:11.8
+  docker.io/library/caddy:2.11
+  docker.io/library/phpmyadmin:5.2
   docker.io/library/caddy:2.9
   docker.io/library/busybox:latest
 )
