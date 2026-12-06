@@ -4,7 +4,7 @@
 [![Bun](https://img.shields.io/badge/Bun-runtime-000000?logo=bun&logoColor=white)](backend/package.json)
 [![Elysia](https://img.shields.io/badge/Elysia-backend-f472b6)](backend/package.json)
 [![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)](frontend/package.json)
-[![MariaDB](https://img.shields.io/badge/MariaDB-11.4-003545?logo=mariadb&logoColor=white)](quadlet/api-manager-mariadb.container)
+[![MariaDB](https://img.shields.io/badge/MariaDB-11.8_LTS-003545?logo=mariadb&logoColor=white)](quadlet/api-manager-mariadb.container)
 [![Podman Quadlet](https://img.shields.io/badge/Podman-Quadlet-892CA0?logo=podman&logoColor=white)](quadlet/)
 
 API gateway and admin console for managing proxied APIs with org-level access control, session auth, and usage reporting.
@@ -55,10 +55,10 @@ This project includes:
 - `backend/`: Bun + Elysia + Drizzle ORM API/proxy
 - `frontend/`: Next.js 16 App Router (React 19) admin UI
 - `quadlet/`: Podman Quadlet pod/volume/container units (systemd user services)
-- `infra/`: Caddyfile templates (seeded into the Caddy config volume by `install.sh`) and DB reference SQL
-- `scripts/`: install/build/start/stop/restart/rebuild/uninstall/dev/logs/seed helpers; shared names and ports live in `scripts/common.sh`
+- `infra/`: Caddyfile templates (seeded into the Caddy config volume by `install.sh`)
+- `scripts/`: install/build/start/stop/restart/rebuild/uninstall/dev/logs/seed/backup/restore/scan helpers; shared names and ports live in `scripts/common.sh`
 - `docs/`: operations and plan guides
-- `Containerfile.dev`: Bun dev container (`oven/bun:1.2.15`)
+- `Containerfile.dev`: Bun dev container (`oven/bun:1.4.5-alpine`, isolated: not in the pod, no `.env`, no secrets)
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -83,7 +83,7 @@ scripts/install.sh
 3. Open:
    - Admin UI: `https://admin.localhost:1100` (admin API under `/api`, Swagger at `/api/docs` when `DOCS_ENABLED=true`)
    - Gateway (proxied APIs): `https://gw.localhost:1101`
-   - phpMyAdmin: `https://localhost:1102` only after `scripts/install.sh --enable-phpmyadmin`
+   - phpMyAdmin: `https://pma.localhost:1102` only after `scripts/install.sh --enable-phpmyadmin`, behind basic auth (`PMA_AUTH_USER` / `PMA_AUTH_PASSWORD` in `.env`)
 
 Notes:
 - Certificates come from Caddy's internal CA and are not trusted by the browser; accept the warning once per host.
@@ -101,33 +101,36 @@ All lifecycle and helper scripts live in `scripts/`. They drive only `podman` an
 
 | Script | Purpose |
 |--------|---------|
-| `scripts/install.sh` | Check prerequisites, normalise `.env`, build images, copy Quadlet units to `~/.config/containers/systemd/`, start the pod, migrate and optionally seed. Options: `--enable-linger`, `--no-linger`, `--enable-phpmyadmin` |
-| `scripts/build.sh` | Build or rebuild the backend and frontend images |
+| `scripts/install.sh` | Check prerequisites, normalise `.env`, build images, copy Quadlet units to `~/.config/containers/systemd/`, start the pod, migrate and optionally seed. Writes the Podman secrets and `.env.runtime`, sets least-privilege DB accounts, and on re-runs restarts only what changed. Options: `--enable-linger`, `--no-linger`, `--enable-phpmyadmin`, `--disable-phpmyadmin` |
+| `scripts/build.sh` | Build or rebuild the backend (runtime and migrate targets) and frontend images |
 | `scripts/start.sh` | Start the pod and services, then print the URLs |
 | `scripts/stop.sh` | Stop the pod and services |
 | `scripts/restart.sh` | Stop, then start |
 | `scripts/rebuild.sh [backend\|frontend]` | Rebuild images and restart those services |
 | `scripts/uninstall.sh` | Remove services, containers, pod, repo-built images and build layers, unused base images and leftover state. Keeps volumes and Quadlet units unless `--purge` (asks you to type `YES` unless `JOB` is set) or `--remove-quadlets` is given. It ends with a leftover check and exits non-zero if anything that should be gone remains; with both flags nothing from the install is left. `JOB=<slug> PORT_OFFSET=<n>` targets a parallel job install |
-| `scripts/dev.sh` | Build the dev container image and restart the dev unit |
+| `scripts/dev.sh` | Build the isolated dev container image and restart the dev unit |
 | `scripts/logs.sh [service]` | Follow service logs |
 | `scripts/seed.sh` | Run the one-shot seed |
+| `scripts/backup.sh` | Dump the database and archive Caddy's data into the backups volume (`--list` shows them) |
+| `scripts/restore.sh [--yes] <file>` | Restore a database dump or Caddy archive from the backups volume |
+| `scripts/scan.sh` | Scan the repo-built images with Trivy in a container; removes Trivy afterwards unless `--keep` |
 | `scripts/common.sh` | Shared names and ports, sourced by the other scripts (not run directly) |
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Local Development
-All project runtimes run inside the dev container. Build/start it with:
+All project runtimes run inside the dev container. It runs as the non-root `bun` user, outside the pod, with no `.env` and no secrets, so it cannot reach the runtime database. Build/start it with:
 ```bash
 scripts/dev.sh
 ```
 
 Then run commands inside the container:
 ```bash
-# Backend
-podman exec -it api-manager-dev sh -lc 'cd /workspace/backend && bun run dev'
+# Backend tests
+podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun test'
 
-# Frontend
-podman exec -it api-manager-dev sh -lc 'cd /workspace/frontend && bun run dev'
+# Frontend tests
+podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun test'
 ```
 
 Common commands (run inside container):
@@ -135,17 +138,19 @@ Common commands (run inside container):
 - Backend lint: `bun run lint` (from `backend/`)
 - Frontend build: `bun run build` (from `frontend/`)
 - Frontend lint: `bun run lint` (from `frontend/`)
-- Seed DB: `bun run seed` (from `backend/`)
+- Seed the runtime DB: `scripts/seed.sh` on the host (runs a one-shot container in the pod)
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Environment Variables
-Set env in root `.env` (see `.env.example`).
+Set env in root `.env` (see `.env.example`). `.env` stays the source of truth; containers never read it. `install.sh` turns the passwords into Podman secrets (mounted as `*_FILE`) and writes the rest to `.env.runtime`. See [docs/operations.md](docs/operations.md#secrets).
 
 Important values:
-- `MARIADB_DATABASE`, `MARIADB_USER`, `MARIADB_PASSWORD`, `DB_ROOT_PASSWORD` — database credentials.
-- `BOOTSTRAP_ADMIN_PASSWORD` — required non-default bootstrap admin password; helper scripts now auto-generate one if the file still uses a placeholder.
-- `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` and `dev.sh` keep it on the published web port.
+- `MARIADB_DATABASE`, `MARIADB_USER`, `MARIADB_PASSWORD`, `MARIADB_ROOT_PASSWORD`: database credentials. Only the MariaDB container gets the root password.
+- `DB_MIGRATE_USER`, `DB_MIGRATE_PASSWORD`: the migrator account (all rights on the app database, used only by the one-shot migrate container). The app user gets `SELECT`, `INSERT`, `UPDATE` and `DELETE` only.
+- `BOOTSTRAP_ADMIN` (`false` in any case turns it off) and `BOOTSTRAP_ADMIN_PASSWORD`: the bootstrap admin password must not be a default; `install.sh` generates one if the file still has a placeholder.
+- `ENABLE_PHPMYADMIN`, `PMA_AUTH_USER`, `PMA_AUTH_PASSWORD`: phpMyAdmin and the basic auth in front of it.
+- `CORS_ORIGIN=https://admin.localhost:1100`: the admin origin. CORS and the CSRF `Origin` check accept only this origin, and the gateway's HTML login redirect points here. `install.sh` keeps it on the published web port.
 - `NEXT_PUBLIC_API_URL` is no longer used: the UI always calls same-origin `/api`. Remove it from older `.env` files.
 - `SESSION_IDLE_SECONDS`, `SESSION_HARD_MAX_SECONDS`
 - `SEED_DATA`, `SEED_ACCESS_LOGS`
@@ -157,8 +162,8 @@ Registered range: `1100-1109` (`PORT_RANGE` in `scripts/common.sh`).
 All published ports listen on `127.0.0.1` only (`PublishPort=127.0.0.1:<port>:<port>`).
 - `1100` admin host `https://admin.localhost:1100`: UI, and the admin API under `/api` (Caddy HTTPS)
 - `1101` gateway host `https://gw.localhost:1101`: proxied APIs only (Caddy HTTPS)
-- `1102` phpMyAdmin (via Caddy HTTPS, opt-in; the pod unit carries `#PublishPort=127.0.0.1:1102:1102` commented out and `install.sh --enable-phpmyadmin` enables it)
-- Pod-internal only (never published): frontend 3000, backend admin API 3001, backend gateway 3002, MariaDB 3306
+- `1102` phpMyAdmin host `https://pma.localhost:1102` (via Caddy HTTPS with basic auth, opt-in; the pod unit carries `#PublishPort=127.0.0.1:1102:1102` commented out and `install.sh --enable-phpmyadmin` enables it)
+- Pod-internal only (never published): frontend 3000, backend admin API 3001, backend gateway 3002, MariaDB 3306, phpMyAdmin 8080, Caddy health 2080
 
 If you moved from an older install, update bookmarks, API clients and upstream callers: admin API calls now go to `https://admin.localhost:1100/api/...`, proxied API calls to `https://gw.localhost:1101/...`, and a custom `CORS_ORIGIN` must be the admin origin. A second copy can run beside the main install with `JOB=<slug> PORT_OFFSET=<n>` (every published port becomes its base port + `PORT_OFFSET`) (see [scripts/README.md](scripts/README.md#shared-names-and-ports-commonsh)).
 

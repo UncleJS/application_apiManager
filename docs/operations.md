@@ -4,12 +4,19 @@
 [![Bun](https://img.shields.io/badge/Bun-runtime-000000?logo=bun&logoColor=white)](../backend/package.json)
 [![Next.js](https://img.shields.io/badge/Next.js-14-000000?logo=nextdotjs&logoColor=white)](../frontend/package.json)
 [![Podman Quadlet](https://img.shields.io/badge/Podman-Quadlet-892CA0?logo=podman&logoColor=white)](../quadlet/)
+[![MariaDB 11.8](https://img.shields.io/badge/MariaDB-11.8_LTS-003545?logo=mariadb&logoColor=white)](../quadlet/api-manager-mariadb.container)
 
 ## Table of Contents
 
 - [Quickstart (Podman Quadlet)](#quickstart-podman-quadlet)
 - [Sessions](#sessions)
 - [Health checks](#health-checks)
+- [Secrets](#secrets)
+- [Database accounts](#database-accounts)
+- [Container hardening](#container-hardening)
+- [Image pinning](#image-pinning)
+- [Backups and restore](#backups-and-restore)
+- [Vulnerability scanning](#vulnerability-scanning)
 - [Seed data (dev/test)](#seed-data-devtest)
 - [Default admin (dev/test)](#default-admin-devtest)
 - [phpMyAdmin login](#phpmyadmin-login)
@@ -22,16 +29,16 @@
 - [Base path ownership](#base-path-ownership)
 - [Reports date range](#reports-date-range)
 - [Access windows schema note](#access-windows-schema-note)
-- [TLS](#tls)
+- [TLS and Caddy settings](#tls-and-caddy-settings)
 
 ## Quickstart (Podman Quadlet)
 1. Copy `.env.example` to `.env`.
 2. Run `scripts/install.sh`.
-3. After code changes, use `scripts/rebuild.sh`.
+3. After code changes, use `scripts/rebuild.sh` (or `scripts/install.sh` when the change adds a migration or touches units or `.env`).
 4. Open the UI:
    - Admin UI and admin API (`/api`): `https://admin.localhost:1100`
    - Gateway (proxied APIs only): `https://gw.localhost:1101`
-   - phpMyAdmin (only when enabled): `https://localhost:1102`
+   - phpMyAdmin (only when enabled): `https://pma.localhost:1102`
 
 Notes:
 - The helper scripts need only bash, `podman` and `systemctl --user` on the host; `.env` normalisation is plain bash.
@@ -65,11 +72,111 @@ CSRF rules on the admin API (checked before authentication):
 [↑ Back to TOC](#table-of-contents)
 
 ## Health checks
-Container healthchecks are configured in Quadlet container units for:
-- MariaDB (ping)
-- Backend (HTTP `/readyz` inside the pod)
-- Frontend (HTTP root)
-- Edge (Caddy process check)
+Every container unit has a healthcheck with a start period, and `HealthOnFailure=kill`: a container that stays unhealthy is killed and systemd restarts it (`Restart=always`, `RestartSec=5`).
+- MariaDB: the image's `healthcheck.sh --connect --innodb_initialized`. The unit uses `Notify=healthy`, so units ordered after it start only once MariaDB answers.
+- Backend: HTTP `/readyz` inside the pod (database reachable).
+- Frontend: HTTP root.
+- Edge: HTTP `http://127.0.0.1:2080/healthz`, a site Caddy serves on the pod loopback only (never published), so the check proves Caddy is serving requests rather than just running.
+- phpMyAdmin (when enabled): HTTP root on its pod-internal port 8080.
+- Dev container: `bun --version`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Secrets
+`.env` in the repo checkout (mode 600, git-ignored) stays the single source of truth for every password. It has to: `uninstall.sh` removes the Podman secrets by default but keeps the volumes, so the passwords MariaDB was initialised with must survive somewhere. On every run `install.sh` derives two things from it:
+
+- **Podman secrets** (values passed on stdin, never in argv), JOB-suffixed for job installs:
+
+  | Secret | From `.env` | Mounted in |
+  |--------|-------------|------------|
+  | `api-manager-db-root-pw` | `MARIADB_ROOT_PASSWORD` | MariaDB only (`MARIADB_ROOT_PASSWORD_FILE`) |
+  | `api-manager-db-app-pw` | `DB_PASSWORD` (= `MARIADB_PASSWORD`) | MariaDB (`MARIADB_PASSWORD_FILE`), backend and seed (`DB_PASSWORD_FILE`) |
+  | `api-manager-db-migrate-pw` | `DB_MIGRATE_PASSWORD` | the one-shot migrate container only |
+  | `api-manager-bootstrap-pw` | `BOOTSTRAP_ADMIN_PASSWORD` | backend, only while `BOOTSTRAP_ADMIN` is not `false`; removed otherwise |
+
+  Secrets are mounted as files under `/run/secrets/` (mode 0400, owned by the container's user). The backend reads any `*_FILE` variable in `backend/src/config.ts`; `drizzle.config.ts` does the same for the migrator.
+- **`.env.runtime`**: the remaining, non-secret keys (mode 600, git-ignored), used as the units' `EnvironmentFile=`. A key is treated as secret when its name contains `PASSWORD`, `SECRET` or `TOKEN`, ends in `_PW`, or starts with `PMA_AUTH_`.
+
+So `podman inspect` shows only file paths, never a password, and no container but MariaDB can read the root password. The scripts that need root (grants, backup, restore) run the `mariadb` client inside the MariaDB container and read the password there from the mounted secret, so it never appears in a host process's argv.
+
+```mermaid
+flowchart LR
+  env[".env (repo, mode 600)"] -->|install.sh| rt[".env.runtime (no passwords)"]
+  env -->|"podman secret create (stdin)"| sec["Podman secrets"]
+  rt -->|EnvironmentFile| units["backend, MariaDB units"]
+  sec -->|"Secret=, type=mount"| units
+  sec -->|"--secret"| oneshot["migrate / seed one-shots"]
+```
+
+Changing a password: edit `.env` and re-run `scripts/install.sh`. It updates the secret and restarts what uses it. A changed `MARIADB_ROOT_PASSWORD` is first applied with `ALTER USER` (authenticated with the old secret while MariaDB is still running); app and migrator passwords are applied in the grants step.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Database accounts
+`install.sh` sets the accounts as root on every run (idempotent):
+
+| Account | Host | Rights | Used by |
+|---------|------|--------|---------|
+| `root` | `localhost` only (`MARIADB_ROOT_HOST=localhost`) | all | `install.sh`, `backup.sh`, `restore.sh`, via `podman exec` |
+| `DB_USER` (`api_manager`) | `%` (pod only) | `SELECT, INSERT, UPDATE, DELETE` on the app database | backend, seed |
+| `DB_MIGRATE_USER` (`api_manager_migrate`) | `%` (pod only) | all privileges on the app database | the one-shot migrate container |
+| `healthcheck` | loopback | `USAGE` | the image's `healthcheck.sh` |
+
+Each run revokes everything from the app and migrator users before granting, so stale rights do not survive. MariaDB 11.8 runs with `--default-time-zone=+00:00`, `utf8mb4` and `utf8mb4_uca1400_ai_ci`, and `MARIADB_AUTO_UPGRADE=1` upgrades the system tables when an older data volume (11.4) is started with 11.8.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Container hardening
+All containers run with `DropCapability=ALL`, `NoNewPrivileges=true`, a `Memory=` and `PidsLimit=` cap, `Timezone=UTC` and `LogDriver=journald`. The table lists what each one needed beyond that, and why.
+
+| Container | User | Capabilities added | Read-only root | Writable paths | Why |
+|-----------|------|--------------------|----------------|----------------|-----|
+| MariaDB | `999:999` (`User=`/`Group=`) | none | yes | volume `/var/lib/mysql`, tmpfs `/run/mysqld` (socket, pid) and `/tmp` | Running as `mysql` from the start means the entrypoint never needs `SETUID`/`SETGID`/`CHOWN` to drop root. The data volume is created owned by 999 (`User=`/`Group=` in `api-manager-db.volume`). |
+| Backend | `10001` (image) | none | yes | tmpfs `/tmp` (`HOME=/tmp` for bun's cache) | Code is root-owned and read-only; nothing is written at runtime. |
+| Frontend | `nextjs` (image) | none | yes | tmpfs `/app/.next/cache`, `/tmp` | Next.js writes only its cache. |
+| Edge (Caddy) | root in the user namespace | none | yes | volume `/data` (CA, certs), tmpfs `/config` and `/tmp`; `/etc/caddy` mounted read-only | Caddy listens on 1100-1102 inside the pod, above 1024, so it needs no `NET_BIND_SERVICE`. The binary's file capability is permitted-only, so it runs with all caps dropped and `NoNewPrivileges`. |
+| phpMyAdmin (opt-in) | root, Apache workers `www-data` | `SETUID`, `SETGID` | no | container layer | Apache starts as root and switches its workers to `www-data`; without `SETUID`/`SETGID` the workers stay root. `APACHE_PORT=8080` removes the need for `NET_BIND_SERVICE`. The entrypoint edits `/etc/apache2` at start, so the root filesystem cannot be read-only. |
+| Migrate, seed (one-shot) | `10001` | none | yes (`--read-only`) | tmpfs `/tmp` | `drizzle-kit` writes under `$HOME` (`/tmp`). |
+| Backup/restore helpers (`busybox`) | root in the user namespace | none | no | the backups volume | `--network=none`; only reads/writes the backups volume. |
+| Dev (isolated) | `bun` (1000) | none | no | container layer | Tests and tools write caches; not in the pod, no `.env`, no secrets. |
+
+[↑ Back to TOC](#table-of-contents)
+
+## Image pinning
+Third-party images are pinned to a release line, not `latest`:
+
+| Image | Tag | Where |
+|-------|-----|-------|
+| `docker.io/oven/bun` | `1.4.5-alpine` | `backend/Containerfile`, `frontend/Containerfile`, `Containerfile.dev`, `BUN_IMAGE` |
+| `docker.io/library/mariadb` | `11.8` (LTS) | `quadlet/api-manager-mariadb.container`, `MARIADB_IMAGE` |
+| `docker.io/library/caddy` | `2.11` | `quadlet/api-manager-edge.container`, `CADDY_IMAGE` |
+| `docker.io/library/phpmyadmin` | `5.2` | `quadlet/api-manager-phpmyadmin.container`, `PHPMYADMIN_IMAGE` |
+| `docker.io/library/busybox` | `1.37` | `BUSYBOX_IMAGE` (Caddyfile writes, backups) |
+| `docker.io/aquasec/trivy` | `0.77.0` | `TRIVY_IMAGE` (`scan.sh`) |
+
+To bump one:
+1. Change the tag in every place listed above, and in `scripts/common.sh`.
+2. Move the old tag into the "tags older installs pulled" part of `BASE_IMAGES` in `common.sh`, so `uninstall.sh` still cleans it up.
+3. Re-run `scripts/install.sh` (it pulls, rebuilds, and restarts what changed), then `scripts/scan.sh` and the backend tests (`scripts/dev.sh`, then `bun test` in the dev container).
+4. For MariaDB, stay on an LTS line and take a backup first (`scripts/backup.sh`); `MARIADB_AUTO_UPGRADE=1` upgrades the data directory on the first start.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Backups and restore
+`scripts/backup.sh` writes into the named volume `systemd-api-manager-backups` (JOB-suffixed for job installs), with UTC time stamps in the names:
+- `db_<yyyy-MM-dd_HHmmss>.sql.gz`: `mariadb-dump --single-transaction` run with `podman exec` in the MariaDB container, gzipped in a `busybox` container.
+- `caddy-data_<yyyy-MM-dd_HHmmss>.tar`: `podman volume export` of the Caddy data volume (internal CA and certificates).
+
+`scripts/backup.sh --list` lists them. `scripts/restore.sh <file>` restores one: a database dump with the backend stopped meanwhile, a Caddy archive with the edge stopped meanwhile. It asks for `YES` unless `--yes` is given.
+
+To keep a copy outside Podman: `podman volume export systemd-api-manager-backups > api-manager-backups.tar`.
+
+> `scripts/uninstall.sh --purge` deletes the backups volume with every backup in it.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Vulnerability scanning
+`scripts/scan.sh` runs Trivy in a container against the images the repo builds (`localhost/api-manager-*`). Images reach Trivy as `podman save` archives in its cache volume, so no Podman socket is shared. The vulnerability DB is downloaded once per run (30 minute timeout, from `TRIVY_DB_REPOSITORIES` in `common.sh`: the `mirror.gcr.io` copy, then GHCR) and every image is then scanned with `--skip-db-update`. By default it reports `HIGH` and `CRITICAL` findings and then removes the Trivy image and its cache volume; `--keep` keeps both for faster re-runs, `--fail` exits non-zero on findings, `--severity=` changes the levels.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -78,9 +185,9 @@ Container healthchecks are configured in Quadlet container units for:
 
 Enable dev/test seed data during install:
 - Set `SEED_DATA=true` in `.env`, then run `scripts/install.sh`.
-- Install runs seed once with `ALLOW_SEED=true`. The long-running production backend ignores `SEED_DATA` and `SEED_ACCESS_LOGS` unless that one-shot flag is set, so a leftover seed flag does not crash the API.
+- Install runs seed once in a one-shot container with `ALLOW_SEED=true`. The long-running production backend ignores `SEED_DATA` and `SEED_ACCESS_LOGS` unless that one-shot flag is set, so a leftover seed flag does not crash the API.
 - Seeded users: `global-admin`, `acme-admin`, `acme-user`, `globex-admin`, `globex-user`.
-- All seeded users share the same password from `SEED_USER_PASSWORD`.
+- All seeded users share the same password from `SEED_USER_PASSWORD`. It is passed to the seed container on stdin, never as an environment variable.
 - If `SEED_USER_PASSWORD` is blank or still `change_this_for_seeded_users`, `scripts/install.sh` auto-generates a non-placeholder value in `.env`.
 - Manual seed refuses `NODE_ENV=production` unless `ALLOW_SEED=true`, and refuses known default passwords. `scripts/seed.sh` sets `ALLOW_SEED=true` for that one-shot run. Set `SEED_USER_PASSWORD` to a unique value. There is no built-in default password.
 
@@ -94,25 +201,25 @@ Enable access log seed generation (250k rows for 2025-01-01 to 2026-02-03):
 ## Default admin (dev/test)
 - Username: `global-admin`
 - Without `SEED_DATA`, the bootstrap admin password comes from `BOOTSTRAP_ADMIN_PASSWORD` and must not be left at a placeholder value.
+- `BOOTSTRAP_ADMIN=false` (any case) turns the bootstrap admin off; `install.sh` then stops mounting the bootstrap secret and removes it.
 - With `SEED_DATA=true`, `global-admin` is also part of the seeded user set and uses the shared seeded-user password described above.
 - Changing `BOOTSTRAP_ADMIN_PASSWORD` does not rotate an existing `global-admin` password. Change it through the users API, which revokes that user's sessions.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## phpMyAdmin login
-- Off by default. Enable with `ENABLE_PHPMYADMIN=true` in `.env` or `scripts/install.sh --enable-phpmyadmin`. The CLI flag is written back into `.env` so a later install keeps phpMyAdmin.
-- URL when enabled: `https://localhost:1102`
-- Login is required (no auto-login).
-- Use the MariaDB credentials from `.env` (`MARIADB_USER` / `MARIADB_PASSWORD`).
+- Off by default. Enable with `ENABLE_PHPMYADMIN=true` in `.env` or `scripts/install.sh --enable-phpmyadmin`; turn it off with `scripts/install.sh --disable-phpmyadmin`, which stops the container, removes its unit and closes the port. The CLI flag is written back into `.env`.
+- URL when enabled: `https://pma.localhost:1102` (127.0.0.1 only; plain `https://localhost:1102` redirects there).
+- Caddy asks for HTTP basic auth first: `PMA_AUTH_USER` / `PMA_AUTH_PASSWORD` from `.env`. `install.sh` generates the password when it is a placeholder, and makes its bcrypt hash with `caddy hash-password` inside the Caddy image (password on stdin). The hash is cached in `.env` as `PMA_AUTH_HASH`, with a fingerprint of the password in `PMA_AUTH_HASH_FOR`, so it is only remade when the password changes.
+- Then phpMyAdmin's own login form (cookie auth): use a MariaDB account, normally `MARIADB_USER` / `MARIADB_PASSWORD` from `.env`. Root can only log in from `localhost` inside the MariaDB container, so it is not usable here.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Rebuild / remove
 ### install.sh vs rebuild.sh
-- `scripts/install.sh` installs runtime Quadlet units, normalizes the repo-local `.env` in place, builds images, starts services, waits for DB, runs migrations, and optionally seeds.
+- `scripts/install.sh` normalises the repo-local `.env`, writes `.env.runtime` and the secrets, installs the runtime Quadlet units, builds images, renders the Caddyfile, restarts whatever changed, sets the DB accounts, runs migrations, and optionally seeds. Re-run it after changing `.env`, units, the Caddyfile or migrations.
 - `scripts/dev.sh` installs/rebuilds only the dev Quadlet and restarts the dev container.
-- `scripts/rebuild.sh` rebuilds backend and/or frontend images and restarts those services.
-- Use `scripts/rebuild.sh` when you need code changes to take effect immediately.
+- `scripts/rebuild.sh` rebuilds backend and/or frontend images and restarts those services. It does not run migrations.
 - Neither script removes volumes or deletes data.
 
 [↑ Back to TOC](#table-of-contents)
@@ -120,28 +227,28 @@ Enable access log seed generation (250k rows for 2025-01-01 to 2026-02-03):
 ### Rebuild and remove commands
 - Rebuild containers: `scripts/rebuild.sh`
 - Stop services: `scripts/stop.sh`
-- Remove services, containers, pod, repo-built images and unused base images (keeps volumes and Quadlet units): `scripts/uninstall.sh`
+- Remove services, containers, pod, secrets, `.env.runtime`, repo-built images and unused base images (keeps volumes and Quadlet units): `scripts/uninstall.sh`
 - Also delete volumes: `scripts/uninstall.sh --purge` (asks you to type `YES` unless `JOB` is set)
 - Also remove the Quadlet units: `scripts/uninstall.sh --remove-quadlets`
 - Leave nothing behind: `scripts/uninstall.sh --purge --remove-quadlets`. Every run ends with a leftover check and exits non-zero if anything that should be gone remains.
 - Parallel job install: `JOB=<slug> PORT_OFFSET=<n> scripts/uninstall.sh` targets only that job's install.
-- Without `JOB`, `--purge` first asks you to type `YES`; any other answer aborts before anything is removed. Purge deletes the named volumes `api-manager-db`, `api-manager-tls`, `api-manager-jwt`, `api-manager-caddy-config`, `api-manager-caddy-data`, and `api-manager-dev`, including the `systemd-` prefixed copies when they exist.
+- Without `JOB`, `--purge` first asks you to type `YES`; any other answer aborts before anything is removed. Purge deletes the named volumes `api-manager-db`, `api-manager-caddy-config`, `api-manager-caddy-data` and `api-manager-backups` (all backups), plus the legacy `api-manager-tls`, `api-manager-jwt` and `api-manager-dev` volumes from older installs, including the `systemd-` prefixed copies when they exist.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Environment variables
 Create a `.env` file at repo root (see `.env.example`).
-Scripts load `.env` automatically, even when run from `scripts/`.
+Scripts load `.env` automatically, even when run from `scripts/`. Containers never see `.env` itself: they get `.env.runtime` (no passwords) and the secrets described in [Secrets](#secrets).
 
 Backend:
 - `PORT` (internal backend port; Quadlet sets the pod-internal backend port)
 - `DB_HOST` (default `127.0.0.1`)
 - `DB_PORT` (default: the standard MariaDB port, pod-internal only)
 - `DB_USER` (default `api_manager`)
-- `DB_PASSWORD` (default `api_manager_password`)
+- `DB_PASSWORD` or `DB_PASSWORD_FILE` (the units use the file)
 - `DB_DATABASE` (default `api_manager`)
-- `BOOTSTRAP_ADMIN` (default `true`)
-- `BOOTSTRAP_ADMIN_PASSWORD` (must be non-default when bootstrap admin is enabled)
+- `BOOTSTRAP_ADMIN` (default `true`; `false` in any case disables it)
+- `BOOTSTRAP_ADMIN_PASSWORD` or `BOOTSTRAP_ADMIN_PASSWORD_FILE` (must be non-default when bootstrap admin is enabled)
 - `SEED_DATA` (default `false`)
 - `SEED_ACCESS_LOGS` (default `false`)
 - `CORS_ORIGIN` (default `https://admin.localhost:1100`): the admin origin, used by CORS, the CSRF `Origin` check and the gateway's login redirect
@@ -150,12 +257,13 @@ Backend:
 - `DB_WAIT_DELAY_MS` (default `2000`)
 - `SESSION_IDLE_SECONDS` (default `3600`)
 - `SESSION_HARD_MAX_SECONDS` (default `10800`)
-- `PROXY_MAX_REQUEST_BYTES`, `PROXY_MAX_RESPONSE_BYTES`
+- `PROXY_MAX_REQUEST_BYTES` (also Caddy's `request_body max_size` on the gateway host), `PROXY_MAX_RESPONSE_BYTES`
 
 Setup script:
-- `MARIADB_ROOT_PASSWORD` (required; used by MariaDB and by `scripts/install.sh` readiness checks)
+- `MARIADB_ROOT_PASSWORD` (required; root password, secret for MariaDB only)
 - `DB_ROOT_PASSWORD` (compatibility alias present in `.env.example`)
-- `DB_HOST` (default `127.0.0.1`)
+- `DB_MIGRATE_USER`, `DB_MIGRATE_PASSWORD` (migrator account, see [Database accounts](#database-accounts))
+- `ENABLE_PHPMYADMIN`, `PMA_AUTH_USER`, `PMA_AUTH_PASSWORD` (phpMyAdmin and its basic auth)
 
 Frontend:
 - None. The UI always calls same-origin `/api`; `NEXT_PUBLIC_API_URL` is no longer read and can be removed from older `.env` files.
@@ -167,8 +275,8 @@ Registered range `1100-1109`; the numbers live in `scripts/common.sh`.
 All published ports listen on `127.0.0.1` only.
 - Admin host (UI + `/api`): `1100`
 - Gateway host (proxied APIs): `1101`
-- phpMyAdmin: `1102` (only when enabled)
-- Pod-internal only: frontend 3000, admin API 3001, gateway 3002, MariaDB 3306
+- phpMyAdmin (`pma.localhost`): `1102` (only when enabled)
+- Pod-internal only: frontend 3000, admin API 3001, gateway 3002, MariaDB 3306, phpMyAdmin 8080, Caddy health 2080
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -266,9 +374,13 @@ MariaDB cannot enforce a single FK across multiple tables, so validation is hand
 
 [↑ Back to TOC](#table-of-contents)
 
-## TLS
-- Public HTTPS is terminated by Caddy with `tls internal` (a local CA) for `admin.localhost`, `gw.localhost` and `localhost`. `skip_install_trust` keeps the CA out of any trust store, and `admin off` disables the Caddy admin API. The backend listens on plain HTTP inside the pod (admin API 3001, gateway 3002).
-- The `api-manager-tls` and `api-manager-jwt` volumes are unused by the current units. They remain so existing purge scripts keep a stable volume list. Caddy certificates live in `api-manager-caddy-data`.
+## TLS and Caddy settings
+- Public HTTPS is terminated by Caddy with `tls internal` (a local CA) for `admin.localhost`, `gw.localhost`, `pma.localhost` and `localhost`. `skip_install_trust` keeps the CA out of any trust store, and `admin off` disables the Caddy admin API. The backend listens on plain HTTP inside the pod (admin API 3001, gateway 3002).
+- Caddy's CA and certificates live in the `api-manager-caddy-data` volume (backed up by `scripts/backup.sh`). The old `api-manager-tls` and `api-manager-jwt` volumes are gone; `uninstall.sh --purge` still removes them from older installs.
+- The Caddyfile in `infra/caddy/` is rendered by `install.sh` (ports, request size, phpMyAdmin site), checked with `caddy validate`, and written into the `api-manager-caddy-config` volume only when it changed; the edge restarts then.
+- Server settings: HTTP/1.1 and HTTP/2 only (the pod publishes TCP only, so no HTTP/3 and no `Alt-Svc` header), timeouts `read_header 10s`, `read_body 60s`, `write 90s`, `idle 2m`.
+- Admin host: `encode zstd gzip`, request bodies up to 2 MB. Gateway host: request bodies up to `PROXY_MAX_REQUEST_BYTES`, no compression (proxied bodies pass through as they are). phpMyAdmin: up to 64 MB for imports.
+- Every site drops the `Server` header and writes a JSON access log to stdout, which ends up in the journal (`scripts/logs.sh edge`).
 
 [↑ Back to TOC](#table-of-contents)
 
