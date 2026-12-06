@@ -271,7 +271,7 @@ Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migra
 
 - `backend/src/db/schema.ts` must describe exactly the schema that the migrations create on MariaDB 11.8: column names and types, nullability, defaults, index and key names, foreign keys (`RESTRICT`). `drizzle-kit generate` diffs `schema.ts` against the newest snapshot, so any drift between the two ends up in the next migration.
 - Migrations 0000-0005 were written by hand. `meta/0005_snapshot.json` is the baseline: it was generated from `schema.ts` after `schema.ts` was checked against a database built by 0000-0005 (`SHOW CREATE TABLE` and `drizzle-kit pull`). There are no snapshots for 0000-0004; drizzle-kit does not need them.
-- 0006 (`gateway_tokens`, `gateway_token_apis`, `access_logs.gateway_token_id`) was generated with `db:generate` as described below; 0007 (lookup rows for the token deny reasons and audit actions) with `db:generate --custom`.
+- 0006 (`gateway_tokens`, `gateway_token_apis`, `access_logs.gateway_token_id`, indexed but deliberately without a foreign key so the column is added without an `ALGORITHM=COPY` rebuild of `access_logs`) was generated with `db:generate` as described below; 0007 (lookup rows for the token deny reasons and audit actions) with `db:generate --custom`.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -550,7 +550,7 @@ Format and storage:
 Effective access is the token's scopes **intersected with** what the owner may do now, checked on every request:
 - The API must be in the token's scope, even for a public API and for a global admin's token (403 `TOKEN_SCOPE_DENIED`).
 - Then the owner's normal rules apply: own org, API assignment, enabled, access windows. Removing a user's permission for an API stops their tokens for it at once.
-- `last_used_at_utc` is written at most once a minute per token.
+- `last_used_at_utc` is written at most once a minute per token, and only for requests that pass every check; refused attempts do not touch it.
 - Each token may hold at most a quarter of `PROXY_MAX_CONCURRENCY` requests in flight, like each client address.
 
 | Request | Result |
@@ -569,9 +569,24 @@ Effective access is the token's scopes **intersected with** what the owner may d
 | `amgw_` token on the admin API (cookie or bearer) | 401 `INVALID_TOKEN`, before any lookup |
 
 Lifetime:
-- `expiresAt` is required and may be at most `GATEWAY_TOKEN_MAX_TTL_DAYS` days ahead (default 90). The UI offers 7, 30, 60, 90, 180 and 365 days, up to that maximum.
-- Archiving a user, moving a user to another org, or archiving an org revokes their tokens. Password and role changes keep them; access is re-checked per request anyway.
-- A user may have at most 50 active tokens (409 `TOKEN_LIMIT`).
+- Send `ttlDays` (whole days, 1 to `GATEWAY_TOKEN_MAX_TTL_DAYS`, default maximum 90); the server adds it to its own clock. The UI does this, offering 7, 30, 60, 90, 180 and 365 days up to that maximum, so a fast or slow browser clock cannot push a token past the limit.
+- API clients may send an absolute `expiresAt` instead (exactly one of the two). It may be at most `GATEWAY_TOKEN_MAX_TTL_DAYS` days ahead; up to 10 minutes past that is clamped to the maximum (clock skew), further is 400.
+- Archiving a user, moving a user to another org, an admin password reset (`PUT /api/users/:id` with `password`), or archiving an org revokes their tokens; the user cases are audited as `GATEWAY_TOKEN_REVOKE` with the count and reason. A role change keeps them; access is re-checked per request anyway.
+- A user's own password change keeps their tokens unless they tick **Also revoke my API tokens** (API: `"revokeApiTokens": true` on `POST /api/auth/password`). It is unchecked by default so a routine change does not break their clients.
+- A user may have at most 50 active tokens (409 `TOKEN_LIMIT`). The count and the insert run in one transaction that first locks the owner's `users` row; it also re-checks that the owner is still active, in an active org and in the caller's org (403 `USER_ARCHIVED`, 403 `ORG_ARCHIVED`, 401 `INVALID_TOKEN`). Concurrent creates cannot exceed the limit, and no token slips through while its owner is being archived or moved.
+
+Compromised account: resetting the password is not enough if the attacker made gateway API tokens. An admin's password reset revokes all of the user's tokens. Otherwise revoke them explicitly: the user ticks **Also revoke my API tokens** when changing their password, or an admin revokes each token on the **API tokens** page (`POST /api/tokens/:id/revoke`; find them with `GET /api/tokens?userId=<id>`), or archives the user. Then look up the token ids in `access_logs.gateway_token_id` to see what they were used for.
+
+Purging old tokens: revoked and expired rows are kept (for the lists and the audit trail) and are not purged automatically. `access_logs.gateway_token_id` is indexed but has no foreign key, so old tokens can be deleted while their log rows stay (the id then points at nothing). To delete tokens revoked or expired more than 180 days ago, remove their scopes first:
+
+```sql
+DELETE a FROM gateway_token_apis a JOIN gateway_tokens t ON a.token_id = t.id
+  WHERE (t.revoked_UTC IS NOT NULL AND t.revoked_UTC < UTC_TIMESTAMP() - INTERVAL 180 DAY)
+     OR t.expires_UTC < UTC_TIMESTAMP() - INTERVAL 180 DAY;
+DELETE FROM gateway_tokens
+  WHERE (revoked_UTC IS NOT NULL AND revoked_UTC < UTC_TIMESTAMP() - INTERVAL 180 DAY)
+     OR expires_UTC < UTC_TIMESTAMP() - INTERVAL 180 DAY;
+```
 
 Admin API (session auth only; all `POST` rules of the admin API apply):
 
@@ -579,9 +594,9 @@ Admin API (session auth only; all `POST` rules of the admin API apply):
 |---|---|---|
 | `GET /api/tokens/mine` | any user | Own tokens: `{ items, max_ttl_days }` |
 | `GET /api/tokens/scopes` | any user | APIs the caller may put in a token: enabled APIs of their own org that they may call (global admins: all enabled APIs) |
-| `POST /api/tokens` | any user | Body `{ "name", "apiIds": [..], "expiresAt": "2026-12-31T00:00:00Z" }`. 201 `{ id, token, token_prefix, expires_at_utc }`. 403 `FORBIDDEN` with `details.apiIds` when an API is out of reach; 400 on a bad name or expiry |
+| `POST /api/tokens` | any user | Body `{ "name", "apiIds": [..], "ttlDays": 30 }`, or `"expiresAt": "2026-12-31T00:00:00Z"` instead of `ttlDays`. 201 `{ id, token, token_prefix, expires_at_utc }`. 403 `FORBIDDEN` with `details.apiIds` when an API is out of reach; 400 on a bad name or expiry; 409 `TOKEN_LIMIT` |
 | `POST /api/tokens/:id/revoke` | owner, or an admin who manages the owner | Sets `revoked_at_utc`. Revoking twice is a no-op. Someone else's token answers 404 to non-admins |
-| `GET /api/tokens` | `global_admin` (`?orgId=`, `?userId=`, `?limit=`), `org_admin` (users of their org, and their own) | Tokens in the caller's scope |
+| `GET /api/tokens` | `global_admin` (`?orgId=`, `?userId=`, `?limit=`), `org_admin` (tokens issued in their org to plain users, and their own) | Tokens in the caller's scope. The org is the token's, not the owner's current one: a user who moved does not show their old org's tokens to the new org's admin |
 
 List items carry `id`, `name`, `token_prefix`, `user_id`, `username`, `organization_id`, `organization_name`, `apis` (`id`, `name`, `base_path`), `state` (`active`, `expired` or `revoked`) and the `*_at_utc` times. They never carry the token or its hash.
 
