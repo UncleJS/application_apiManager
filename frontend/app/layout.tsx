@@ -24,7 +24,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
     <html lang="en" data-theme="dark" suppressHydrationWarning>
       <head>
         <meta name="color-scheme" content="dark light" />
-        {/* The Trusted Types default policy must exist before any script assigns a script URL. */}
+        {/* The Trusted Types default policy must exist before any script assigns a script URL.
+            When the layout remounts on the client, React writes this script with innerHTML;
+            the policy lets exactly this text through (lib/trustedTypes.ts). */}
         <script
           nonce={nonce}
           dangerouslySetInnerHTML={{ __html: `${trustedTypesPolicyScript()}\n${THEME_PRE_PAINT_SCRIPT}` }}

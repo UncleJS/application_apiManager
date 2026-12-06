@@ -7,7 +7,7 @@ import { TRUSTED_TYPES_MODE, trustedTypesDirectives, trustedTypesPolicyScript, t
 type Policy = { createHTML: (s: string) => unknown; createScript: (s: string) => unknown; createScriptURL: (s: string) => unknown };
 
 /** Run the inline policy script against a stub trustedTypes and return the policy it created. */
-function loadPolicy(mode: TrustedTypesMode): { name?: string; policy?: Policy } {
+function loadPolicy(mode: TrustedTypesMode, inlineText?: string): { name?: string; policy?: Policy } {
   const created: { name?: string; policy?: Policy } = {};
   const trustedTypes = {
     createPolicy(name: string, policy: Policy) {
@@ -15,11 +15,24 @@ function loadPolicy(mode: TrustedTypesMode): { name?: string; policy?: Policy } 
       created.policy = policy;
     },
   };
+  const script = trustedTypesPolicyScript(mode);
   const window = { trustedTypes };
   const location = { href: "https://admin.localhost:1100/users", origin: "https://admin.localhost:1100" };
-  new Function("window", "trustedTypes", "location", trustedTypesPolicyScript(mode))(window, trustedTypes, location);
+  const document = { currentScript: { text: inlineText ?? script } };
+  new Function("window", "trustedTypes", "location", "document", script)(window, trustedTypes, location, document);
   return created;
 }
+
+const REFUSED_URLS = [
+  "https://evil.example/_next/static/a.js",
+  "/api/a.js",
+  "/_next/static/../../api/a.js",
+  "/_next/static/%2e%2e/%2e%2e/api/a.js",
+  "javascript:alert(1)",
+  "data:text/javascript,1",
+  "//evil.example/_next/static/a.js",
+  "not a url :://",
+];
 
 describe("Trusted Types", () => {
   test("enforced by default, allowing only the default policy", () => {
@@ -27,33 +40,42 @@ describe("Trusted Types", () => {
     expect(trustedTypesDirectives()).toEqual(["require-trusted-types-for 'script'", "trusted-types default"]);
   });
 
-  test("enforce: the default policy passes same-origin /_next/static/ URLs and throws for anything else", () => {
-    const { name, policy } = loadPolicy("enforce");
-    expect(name).toBe("default");
-    expect(policy!.createScriptURL("/_next/static/chunks/a.js")).toBe("/_next/static/chunks/a.js");
-    const abs = "https://admin.localhost:1100/_next/static/chunks/a.js";
-    expect(policy!.createScriptURL(abs)).toBe(abs);
-    for (const url of [
-      "https://evil.example/_next/static/a.js",
-      "/api/a.js",
-      "/_next/static/../../api/a.js",
-      "/_next/static/%2e%2e/%2e%2e/api/a.js",
-      "javascript:alert(1)",
-      "data:text/javascript,1",
-      "//evil.example/_next/static/a.js",
-    ]) {
-      expect(() => policy!.createScriptURL(url)).toThrow(TypeError);
-    }
-    expect(() => policy!.createHTML("<b>x</b>")).toThrow(TypeError);
-    expect(() => policy!.createScript("alert(1)")).toThrow(TypeError);
+  for (const mode of ["enforce", "report-only"] as const) {
+    test(`${mode}: the default policy passes same-origin /_next/static/ URLs and refuses (null, no throw) anything else`, () => {
+      const { name, policy } = loadPolicy(mode);
+      expect(name).toBe("default");
+      expect(policy!.createScriptURL("/_next/static/chunks/a.js")).toBe("/_next/static/chunks/a.js");
+      const abs = "https://admin.localhost:1100/_next/static/chunks/a.js";
+      expect(policy!.createScriptURL(abs)).toBe(abs);
+      for (const url of REFUSED_URLS) expect(policy!.createScriptURL(url)).toBeNull();
+      expect(policy!.createHTML("<b>x</b>")).toBeNull();
+      expect(policy!.createScript("alert(1)")).toBeNull();
+    });
+  }
+
+  test("HTML: only an empty <script> and the exact inline script text pass", () => {
+    const inline = `${trustedTypesPolicyScript("enforce")}\ntry{theme()}catch(e){}`;
+    const { policy } = loadPolicy("enforce", inline);
+    expect(policy!.createHTML("<script></script>")).toBe("<script></script>");
+    expect(policy!.createHTML(inline)).toBe(inline);
+    expect(policy!.createHTML(`${inline} `)).toBeNull();
+    expect(policy!.createHTML("<script>alert(1)</script>")).toBeNull();
+    expect(policy!.createHTML("<SCRIPT></SCRIPT>")).toBeNull();
+    expect(policy!.createHTML("")).toBeNull();
+    // The inline text never passes as script text.
+    expect(policy!.createScript(inline)).toBeNull();
   });
 
-  test("report-only: the same checks return null instead of throwing", () => {
-    const { policy } = loadPolicy("report-only");
-    expect(policy!.createScriptURL("/_next/static/chunks/a.js")).toBe("/_next/static/chunks/a.js");
-    expect(policy!.createScriptURL("/api/a.js")).toBeNull();
-    expect(policy!.createHTML("<b>x</b>")).toBeNull();
-    expect(policy!.createScript("1")).toBeNull();
+  test("HTML: with no current script, only the empty <script> passes", () => {
+    const { policy } = loadPolicy("enforce", "");
+    expect(policy!.createHTML("<script></script>")).toBe("<script></script>");
+    expect(policy!.createHTML("")).toBeNull();
+  });
+
+  test("the inline script cannot end its <script> element early", () => {
+    for (const mode of ["enforce", "report-only"] as const) {
+      expect(trustedTypesPolicyScript(mode)).not.toMatch(/<\/script|<!--/i);
+    }
   });
 
   test("off: no policy script", () => {
