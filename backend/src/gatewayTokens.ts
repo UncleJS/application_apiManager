@@ -18,7 +18,8 @@
  */
 import crypto from "node:crypto";
 import { DateTime } from "luxon";
-import { query, type Query } from "./db/index";
+import { query, withTransaction, type Query } from "./db/index";
+import { loggableError } from "./db/errors";
 import { nowUtc, toUtcSql } from "./utils/datetime";
 import { normalizeRole } from "./middleware/authenticate";
 import { GATEWAY_TOKEN_SCHEME, isGatewayTokenFormat } from "./utils/tokenScheme";
@@ -305,4 +306,112 @@ export async function revokeGatewayTokensForOrg(organizationId: number, byUserId
     "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE organization_id = ? AND revoked_UTC IS NULL",
     [nowUtc(), byUserId, organizationId]
   ));
+}
+
+// ── purge of old tokens ───────────────────────────────────────────────────────
+
+/** Most tokens deleted per transaction by purgeOldGatewayTokens. */
+export const TOKEN_PURGE_BATCH_SIZE = 500;
+/** Upper bound on batches per run, so one run can never loop forever. */
+export const TOKEN_PURGE_MAX_BATCHES = 1000;
+
+// "Dead long enough": revoked, or expired, before the cutoff. A live token, or
+// one that ended inside the retention window, never matches.
+const DEAD_BEFORE_CUTOFF = "((revoked_UTC IS NOT NULL AND revoked_UTC < ?) OR expires_UTC < ?)";
+
+export type TokenPurgeDeps = {
+  /** Plain statement outside any transaction (the candidate scan). */
+  query: Query;
+  /** Runs one batch in a transaction (withTransaction in production). */
+  transaction: <T>(fn: (q: Query) => Promise<T>) => Promise<T>;
+  now?: DateTime;
+  batchSize?: number;
+  maxBatches?: number;
+};
+
+/**
+ * Deletes gateway tokens revoked or expired more than `retentionDays` days ago,
+ * with their scope rows. `retentionDays` 0 deletes nothing. Returns how many
+ * tokens were deleted.
+ *
+ * Batched: each batch picks at most `batchSize` ids with a plain (non-locking)
+ * read, then in one short transaction locks just those token rows by primary
+ * key (re-checking the cutoff), deletes their scopes, then the tokens
+ * (gateway_token_apis.token_id has a RESTRICT foreign key, not a cascade).
+ * Locks are taken on tokens, then scopes, and never on `users`, so the purge
+ * cannot deadlock with token create or a password reset (users row first,
+ * then tokens). access_logs.gateway_token_id has no foreign key: log rows stay.
+ */
+export async function purgeOldGatewayTokens(retentionDays: number, deps: TokenPurgeDeps): Promise<number> {
+  if (!Number.isInteger(retentionDays) || retentionDays <= 0) {
+    return 0;
+  }
+  const batchSize = deps.batchSize ?? TOKEN_PURGE_BATCH_SIZE;
+  const maxBatches = deps.maxBatches ?? TOKEN_PURGE_MAX_BATCHES;
+  const cutoff = toUtcSql((deps.now ?? DateTime.utc()).minus({ days: retentionDays }));
+  let total = 0;
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const candidates = await deps.query<{ id: number | string }[]>(
+      `SELECT id FROM gateway_tokens WHERE ${DEAD_BEFORE_CUTOFF} ORDER BY id LIMIT ${Number(batchSize)}`,
+      [cutoff, cutoff]
+    );
+    const ids = candidates.map((row) => Number(row.id));
+    if (ids.length === 0) {
+      break;
+    }
+    const deleted = await deps.transaction(async (q) => {
+      const locked = await q<{ id: number | string }[]>(
+        `SELECT id FROM gateway_tokens WHERE id IN (${placeholders(ids)}) AND ${DEAD_BEFORE_CUTOFF} FOR UPDATE`,
+        [...ids, cutoff, cutoff]
+      );
+      const lockedIds = locked.map((row) => Number(row.id));
+      if (lockedIds.length === 0) {
+        return 0;
+      }
+      await q(`DELETE FROM gateway_token_apis WHERE token_id IN (${placeholders(lockedIds)})`, lockedIds);
+      return affectedRows(await q(`DELETE FROM gateway_tokens WHERE id IN (${placeholders(lockedIds)})`, lockedIds));
+    });
+    total += deleted;
+    // A short batch was the last one; a batch that deleted nothing would only
+    // find the same rows again.
+    if (ids.length < batchSize || deleted === 0) {
+      break;
+    }
+  }
+  return total;
+}
+
+function placeholders(values: unknown[]): string {
+  return values.map(() => "?").join(", ");
+}
+
+export type TokenPurgeRunDeps = Partial<TokenPurgeDeps> & {
+  log?: (message: string) => void;
+  logError?: (...args: unknown[]) => void;
+};
+
+/**
+ * Housekeeping entry point: runs the purge on the app database, logs the count
+ * when anything was deleted, and logs (never throws) a failure. Returns the
+ * count, or null when it failed.
+ */
+export async function runGatewayTokenPurge(retentionDays: number, deps: TokenPurgeRunDeps = {}): Promise<number | null> {
+  const log = deps.log ?? console.log;
+  const logError = deps.logError ?? console.error;
+  try {
+    const removed = await purgeOldGatewayTokens(retentionDays, {
+      query: deps.query ?? query,
+      transaction: deps.transaction ?? withTransaction,
+      now: deps.now,
+      batchSize: deps.batchSize,
+      maxBatches: deps.maxBatches
+    });
+    if (removed > 0) {
+      log(`Purged ${removed} gateway API token(s) revoked or expired more than ${retentionDays} day(s) ago`);
+    }
+    return removed;
+  } catch (error) {
+    logError("gateway token purge failed:", loggableError(error));
+    return null;
+  }
 }

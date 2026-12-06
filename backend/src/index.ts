@@ -5,13 +5,17 @@ import { runBootstrap } from "./bootstrap";
 import { adminServeOptions, createAdminApp, createGatewayApp, gatewayServeOptions } from "./app";
 import { pool } from "./db/client";
 import { dbErrorMessage, loggableError } from "./db/errors";
+import { runGatewayTokenPurge } from "./gatewayTokens";
 import { purgeSessions } from "./sessions";
 import { loginLimiter } from "./utils/loginLimit";
 
 // Flipped true once bootstrap completes and the server is listening; gates /readyz.
 let ready = false;
 
-/** Periodic housekeeping: old session rows and stale login-limit buckets. */
+/**
+ * Periodic housekeeping, at startup and every SESSION_PURGE_INTERVAL_SECONDS:
+ * old session rows, old gateway API tokens and stale login-limit buckets.
+ */
 function startHousekeeping(): ReturnType<typeof setInterval> {
   const run = async () => {
     try {
@@ -22,6 +26,8 @@ function startHousekeeping(): ReturnType<typeof setInterval> {
     } catch (error) {
       console.error("session purge failed:", dbErrorMessage(error));
     }
+    // Logs its own count and failures; never throws.
+    await runGatewayTokenPurge(config.gatewayTokenRetentionDays);
     loginLimiter.sweep();
   };
   void run();

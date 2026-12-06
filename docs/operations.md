@@ -470,6 +470,7 @@ Backend:
 - `SESSION_TOUCH_INTERVAL_SECONDS` (default `60`, at most half of `SESSION_IDLE_SECONDS`), `SESSION_PURGE_INTERVAL_SECONDS` (default `3600`)
 - `GATEWAY_ORIGIN` (optional, e.g. `https://gw.localhost:1101`): its host is refused as a proxy target. `*.localhost` hosts are refused anyway.
 - `GATEWAY_TOKEN_MAX_TTL_DAYS` (default `90`, 1 to 3650): the longest lifetime of a gateway API token.
+- `GATEWAY_TOKEN_RETENTION_DAYS` (default `180`, 0 to 3650): days after which revoked or expired gateway API tokens are deleted automatically; `0` never deletes them (see [Gateway API tokens](#gateway-api-tokens)).
 - `GATEWAY_ACCEPT_SESSION_TOKENS` (default `true`, **deprecated**): whether the gateway still accepts session tokens as bearer tokens. Set it to `false` once all clients use gateway API tokens; a later release will make `false` the default.
 
 Setup script:
@@ -580,7 +581,13 @@ Lifetime:
 
 Compromised account: resetting the password is not enough if the attacker made gateway API tokens. An admin's password reset revokes all of the user's tokens. Otherwise revoke them explicitly: the user ticks **Also revoke my API tokens** when changing their password, or an admin revokes each token on the **API tokens** page (`POST /api/tokens/:id/revoke`; find them with `GET /api/tokens?userId=<id>`), or archives the user. Then look up the token ids in `access_logs.gateway_token_id` to see what they were used for.
 
-Purging old tokens: revoked and expired rows are kept (for the lists and the audit trail) and are not purged automatically. `access_logs.gateway_token_id` is indexed but has no foreign key, so old tokens can be deleted while their log rows stay (the id then points at nothing). To delete tokens revoked or expired more than 180 days ago, remove their scopes first:
+Purging old tokens: revoked and expired rows are kept for a while (for the lists and the audit trail), then deleted automatically.
+- The backend's housekeeping timer (the one that purges sessions: at startup, then every `SESSION_PURGE_INTERVAL_SECONDS`, default 3600) deletes tokens revoked, or expired, more than `GATEWAY_TOKEN_RETENTION_DAYS` days ago (default 180), together with their scope rows in `gateway_token_apis`. `GATEWAY_TOKEN_RETENTION_DAYS=0` turns the purge off. A token that ended inside the window stays listed as `revoked` or `expired`.
+- It works in batches of 500 tokens. Each batch is one short transaction that locks only those token rows, deletes their scopes, then the tokens. It never locks `users` rows, so it does not hold up token creation or password resets.
+- When it deleted anything it logs `Purged <n> gateway API token(s) revoked or expired more than <days> day(s) ago`. A failure is logged as `gateway token purge failed: ...` and retried on the next run; the backend keeps running. No audit row is written: the purge is not done by a user.
+- `access_logs.gateway_token_id` is indexed but has no foreign key, so access log rows stay (the id then points at nothing).
+
+To purge on demand (for example after lowering the retention, without waiting for the timer), restart the backend: the first run happens at startup. Or run the same deletes by hand, scopes first (`180` is the retention in days):
 
 ```sql
 DELETE a FROM gateway_token_apis a JOIN gateway_tokens t ON a.token_id = t.id

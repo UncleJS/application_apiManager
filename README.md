@@ -182,6 +182,7 @@ Important values:
 - `NEXT_PUBLIC_API_URL` is no longer used: the UI always calls same-origin `/api`. Remove it from older `.env` files.
 - `SESSION_IDLE_SECONDS`, `SESSION_HARD_MAX_SECONDS`
 - `GATEWAY_TOKEN_MAX_TTL_DAYS` (default `90`, 1 to 3650): the longest lifetime a gateway API token may be given.
+- `GATEWAY_TOKEN_RETENTION_DAYS` (default `180`, 0 to 3650): revoked or expired gateway API tokens are deleted automatically this many days after they ended; `0` keeps them forever. See [docs/operations.md](docs/operations.md#gateway-api-tokens).
 - `GATEWAY_ACCEPT_SESSION_TOKENS` (default `true`, **deprecated**): whether the gateway still accepts session tokens. Set it to `false` once clients use gateway API tokens.
 - `ACCESS_WINDOW_TZ` (default `Africa/Johannesburg`): IANA time zone of access windows, DST included. An unknown name stops the backend at startup. See [docs/operations.md](docs/operations.md#access-windows-schema-note).
 - `SEED_DATA`, `SEED_ACCESS_LOGS`

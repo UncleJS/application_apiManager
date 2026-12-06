@@ -338,7 +338,7 @@ env_normalize_base() {
 SECRET_KEY_RE='(PASSWORD|_PW$|SECRET|TOKEN|PMA_AUTH_)'
 # Settings that match SECRET_KEY_RE by name only (they hold no secret) and must
 # reach the backend through $RUNTIME_ENV_FILE.
-NON_SECRET_KEY_RE='^(GATEWAY_ACCEPT_SESSION_TOKENS|GATEWAY_TOKEN_MAX_TTL_DAYS)$'
+NON_SECRET_KEY_RE='^(GATEWAY_ACCEPT_SESSION_TOKENS|GATEWAY_TOKEN_MAX_TTL_DAYS|GATEWAY_TOKEN_RETENTION_DAYS)$'
 
 # Write the non-secret keys of the loaded .env (env_load) to $1 (mode 600).
 # Returns 0 when the file content changed, 1 when it was already up to date.

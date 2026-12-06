@@ -147,7 +147,10 @@ export const config = {
   // Gateway API tokens (gatewayTokens.ts). Session tokens on the gateway are
   // deprecated and kept only for backward compatibility.
   gatewayAcceptSessionTokens: booleanEnv("GATEWAY_ACCEPT_SESSION_TOKENS", true),
-  gatewayTokenMaxTtlDays: Number.parseInt(process.env.GATEWAY_TOKEN_MAX_TTL_DAYS ?? "90", 10)
+  gatewayTokenMaxTtlDays: Number.parseInt(process.env.GATEWAY_TOKEN_MAX_TTL_DAYS ?? "90", 10),
+  // Revoked or expired gateway tokens are deleted this many days after they
+  // ended (housekeeping, every SESSION_PURGE_INTERVAL_SECONDS). 0 = never.
+  gatewayTokenRetentionDays: Number.parseInt(process.env.GATEWAY_TOKEN_RETENTION_DAYS ?? "180", 10)
 };
 
 export type AppConfig = typeof config;
@@ -176,7 +179,9 @@ export function validateConfig(cfg: AppConfig): string[] {
     ["PROXY_BODY_TIMEOUT_MS", cfg.proxyBodyTimeoutMs, 100, 600_000],
     ["SESSION_TOUCH_INTERVAL_SECONDS", cfg.sessionTouchIntervalSeconds, 0, 3600],
     ["SESSION_PURGE_INTERVAL_SECONDS", cfg.sessionPurgeIntervalSeconds, 60, 604_800],
-    ["GATEWAY_TOKEN_MAX_TTL_DAYS", cfg.gatewayTokenMaxTtlDays, 1, 3650]
+    ["GATEWAY_TOKEN_MAX_TTL_DAYS", cfg.gatewayTokenMaxTtlDays, 1, 3650],
+    // 0 turns the purge off; otherwise at least one day.
+    ["GATEWAY_TOKEN_RETENTION_DAYS", cfg.gatewayTokenRetentionDays, 0, 3650]
   ];
   for (const [name, value, min, max] of checks) {
     if (!Number.isInteger(value) || value < min || value > max) {

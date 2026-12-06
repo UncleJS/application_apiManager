@@ -136,10 +136,19 @@ describe("validateConfig", () => {
     ["touch interval over half the idle time", { sessionIdleSeconds: 100, sessionTouchIntervalSeconds: 51 }, "half of SESSION_IDLE_SECONDS"],
     ["bad gateway origin", { gatewayOrigin: "not a url" }, "GATEWAY_ORIGIN"],
     ["unknown access window zone", { accessWindowTimeZone: "Mars/Olympus_Mons" }, "ACCESS_WINDOW_TZ"],
-    ["fixed-offset access window zone", { accessWindowTimeZone: "+02:00" }, "ACCESS_WINDOW_TZ"]
+    ["fixed-offset access window zone", { accessWindowTimeZone: "+02:00" }, "ACCESS_WINDOW_TZ"],
+    ["negative token retention", { gatewayTokenRetentionDays: -1 }, "GATEWAY_TOKEN_RETENTION_DAYS"],
+    ["NaN token retention", { gatewayTokenRetentionDays: Number.NaN }, "GATEWAY_TOKEN_RETENTION_DAYS"],
+    ["fractional token retention", { gatewayTokenRetentionDays: 1.5 }, "GATEWAY_TOKEN_RETENTION_DAYS"]
   ] as [string, Partial<AppConfig>, string][])("rejects %s", (_name, change, fragment) => {
     const errors = validateConfig({ ...valid, ...change });
     expect(errors.some((error) => error.includes(fragment))).toBe(true);
+  });
+
+  test("GATEWAY_TOKEN_RETENTION_DAYS defaults to 180 and accepts 0 (never purge)", () => {
+    expect(config.gatewayTokenRetentionDays).toBe(180);
+    expect(validateConfig({ ...valid, gatewayTokenRetentionDays: 0 })).toEqual([]);
+    expect(validateConfig({ ...valid, gatewayTokenRetentionDays: 1 })).toEqual([]);
   });
 
   test("the bootstrap password is not checked when bootstrap is off", () => {
