@@ -13,7 +13,8 @@ import { sessionsPlugin } from "./routes/sessions";
 import { lookupsPlugin } from "./routes/lookups";
 import { authenticatePlugin } from "./middleware/authenticate";
 import { csrfGuard } from "./middleware/csrf";
-import { handleProxy } from "./proxy";
+import { applyForcedProxyHeaders, handleProxy, type ProxyContext } from "./proxy";
+import { buildError } from "./utils/errors";
 import type { ProtectedContext } from "./types/http";
 import { pool } from "./db/client";
 import { RootResponse, StatusResponse } from "./schemas/responses";
@@ -121,6 +122,27 @@ export function createAdminApp(options: { isReady: () => boolean; adminOrigin?: 
     );
 }
 
-export function createGatewayApp(proxy: typeof handleProxy = handleProxy) {
-  return new Elysia({ name: "gateway-app" }).all("/*", (context) => proxy(context as Parameters<typeof handleProxy>[0]));
+export function createGatewayApp(proxy: (context: ProxyContext) => unknown = handleProxy) {
+  return (
+    new Elysia({ name: "gateway-app" })
+      // Every gateway response carries the forced headers, including Elysia's
+      // own errors and unexpected 500s, not only what the proxy handler returns.
+      .onRequest(({ set }) => {
+        applyForcedProxyHeaders(set.headers as Record<string, string | number>);
+      })
+      .onError(({ code, error, set }) => {
+        applyForcedProxyHeaders(set.headers as Record<string, string | number>);
+        const status = code === "NOT_FOUND" ? 404 : code === "VALIDATION" || code === "PARSE" ? 400 : 500;
+        set.status = status;
+        console.error("gateway error", code, error);
+        return status === 404
+          ? buildError("NOT_FOUND", "Not found")
+          : status === 400
+            ? buildError("BAD_REQUEST", "Bad request")
+            : buildError("INTERNAL_ERROR", "Internal gateway error");
+      })
+      // parse: "none": the proxy streams the raw body itself (with the size
+      // limit). Elysia must never consume it first.
+      .all("/*", (context) => proxy(context as unknown as ProxyContext), { parse: "none" })
+  );
 }

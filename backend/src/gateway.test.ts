@@ -6,7 +6,9 @@ import {
   gatewayBearerToken,
   gatewayLoginRedirect,
   PROXY_FORCED_RESPONSE_HEADERS,
-  type handleProxy
+  createProxyHandler,
+  type ProxyContext,
+  type ProxyDeps
 } from "./proxy";
 import { checkAdminRequest } from "./middleware/csrf";
 import { buildSessionCookie, clearSessionCookie, SESSION_COOKIE } from "./sessions";
@@ -21,11 +23,11 @@ function adminApp() {
 // A stand-in for handleProxy that records every call; no DB, no network.
 function stubGateway() {
   const calls: string[] = [];
-  const stub = (async (context: Parameters<typeof handleProxy>[0]) => {
+  const stub = async (context: ProxyContext) => {
     calls.push(new URL(context.request.url).pathname);
     applyForcedProxyHeaders(context.set.headers);
     return { proxied: true };
-  }) as unknown as typeof handleProxy;
+  };
   return { app: createGatewayApp(stub), calls };
 }
 
@@ -52,7 +54,14 @@ describe("proxied response headers", () => {
       "Keep-Alive": "timeout=5",
       "Transfer-Encoding": "chunked",
       Upgrade: "h2c",
-      "Proxy-Authenticate": "Basic"
+      "Proxy-Authenticate": "Basic",
+      NEL: "{\"report_to\":\"x\",\"max_age\":1}",
+      "Report-To": "{\"group\":\"x\"}",
+      "Reporting-Endpoints": "x=\"https://evil.example/r\"",
+      "Alt-Svc": "h3=\":443\"",
+      "Accept-CH": "Sec-CH-UA-Model",
+      "Critical-CH": "Sec-CH-UA-Model",
+      "Strict-Transport-Security": "max-age=63072000; includeSubDomains"
     });
 
     const headers = buildProxyResponseHeaders(upstream);
@@ -80,7 +89,14 @@ describe("proxied response headers", () => {
       "keep-alive",
       "transfer-encoding",
       "upgrade",
-      "proxy-authenticate"
+      "proxy-authenticate",
+      "nel",
+      "report-to",
+      "reporting-endpoints",
+      "alt-svc",
+      "accept-ch",
+      "critical-ch",
+      "strict-transport-security"
     ]) {
       expect(names).not.toContain(dropped);
     }
@@ -277,5 +293,131 @@ describe("session cookie", () => {
     expect(attrs).toContain("max-age=0");
     expect(attrs).toContain("secure");
     expect(attrs).toContain("path=/");
+  });
+});
+
+// The REAL proxy handler behind the real gateway app, against a local upstream
+// stub. Only the DB lookups, access logging and the private-address guard are
+// replaced (the stub listens on loopback, which the guard rightly refuses).
+describe("gateway request bodies (real handleProxy)", () => {
+  type Seen = { method: string; body: string; contentType: string | null };
+
+  async function withUpstream(run: (ctx: { app: ReturnType<typeof createGatewayApp>; seen: Seen[]; logged: number[] }) => Promise<void>, maxRequestBytes = 1024) {
+    const seen: Seen[] = [];
+    const logged: number[] = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        seen.push({ method: req.method, body: await req.text(), contentType: req.headers.get("content-type") });
+        return new Response(JSON.stringify({ echoed: true }), {
+          headers: {
+            "content-type": "application/json",
+            "set-cookie": "evil=1; Path=/",
+            "strict-transport-security": "max-age=63072000",
+            nel: "{}"
+          }
+        });
+      }
+    });
+    const deps: Partial<ProxyDeps> = {
+      getMatchingApi: async () => ({
+        id: 1,
+        organization_id: 1,
+        name: "echo",
+        base_path: "/echo",
+        target_url: `http://127.0.0.1:${upstream.port}/upstream`,
+        is_public: 1,
+        is_enabled: 1,
+        always_on: 1
+      }),
+      organizationIsActive: async () => true,
+      logAccess: (async (entry: { status: number }) => {
+        logged.push(entry.status);
+      }) as unknown as ProxyDeps["logAccess"],
+      assertSafeTargetUrl: async () => ({ ok: true as const, address: "127.0.0.1", family: 4 as const }),
+      maxRequestBytes: () => maxRequestBytes
+    };
+    try {
+      await run({ app: createGatewayApp(createProxyHandler(deps)), seen, logged });
+    } finally {
+      upstream.stop(true);
+    }
+  }
+
+  test("forwards a JSON POST body to the upstream byte for byte", async () => {
+    await withUpstream(async ({ app, seen }) => {
+      const payload = JSON.stringify({ order: 42, note: "héllo", items: [1, 2, 3] });
+      const res = await app.handle(
+        new Request("http://gw.localhost/echo/orders", {
+          method: "POST",
+          headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)) },
+          body: payload
+        })
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ echoed: true });
+      expect(seen).toHaveLength(1);
+      expect(seen[0].method).toBe("POST");
+      expect(seen[0].body).toBe(payload);
+      expect(seen[0].contentType).toBe("application/json");
+      expect(res.headers.get("content-security-policy")).toBe(FORCED_CSP);
+      expect(res.headers.get("set-cookie")).toBeNull();
+      expect(res.headers.get("strict-transport-security")).toBeNull();
+      expect(res.headers.get("nel")).toBeNull();
+    });
+  });
+
+  test("forwards a PUT body that is not JSON unchanged", async () => {
+    await withUpstream(async ({ app, seen }) => {
+      const res = await app.handle(
+        new Request("http://gw.localhost/echo/blob", {
+          method: "PUT",
+          headers: { "content-type": "text/plain" },
+          body: "raw bytes, {not json"
+        })
+      );
+      expect(res.status).toBe(200);
+      expect(seen[0].body).toBe("raw bytes, {not json");
+    });
+  });
+
+  test("rejects an oversized body with 413 REQUEST_TOO_LARGE and never calls upstream", async () => {
+    await withUpstream(async ({ app, seen, logged }) => {
+      const res = await app.handle(
+        new Request("http://gw.localhost/echo/orders", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ blob: "x".repeat(4096) })
+        })
+      );
+      expect(res.status).toBe(413);
+      expect((await res.json()).code).toBe("REQUEST_TOO_LARGE");
+      expect(res.headers.get("content-security-policy")).toBe(FORCED_CSP);
+      expect(seen).toHaveLength(0);
+      expect(logged).toEqual([413]);
+    }, 64);
+  });
+});
+
+describe("forced headers on every gateway response", () => {
+  test("an unexpected handler error is a 500 that still carries the forced headers", async () => {
+    const app = createGatewayApp(async () => {
+      throw new Error("boom");
+    });
+    const res = await app.handle(new Request("http://gw.localhost/anything"));
+    expect(res.status).toBe(500);
+    expect((await res.json()).code).toBe("INTERNAL_ERROR");
+    for (const [name, value] of Object.entries(PROXY_FORCED_RESPONSE_HEADERS)) {
+      expect(res.headers.get(name)).toBe(value);
+    }
+  });
+
+  test("a handler that forgets the headers still gets them", async () => {
+    const app = createGatewayApp(async () => ({ plain: true }));
+    const res = await app.handle(new Request("http://gw.localhost/anything"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-security-policy")).toBe(FORCED_CSP);
+    expect(res.headers.get("cross-origin-resource-policy")).toBe("same-origin");
   });
 });

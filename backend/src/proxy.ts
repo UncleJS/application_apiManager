@@ -29,6 +29,15 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "clear-site-data",
   "refresh",
   "link",
+  // Reporting, transport and client-hint policy an upstream must not set for
+  // the gateway origin.
+  "nel",
+  "report-to",
+  "reporting-endpoints",
+  "alt-svc",
+  "accept-ch",
+  "critical-ch",
+  "strict-transport-security",
   // Hop-by-hop.
   "transfer-encoding",
   "connection",
@@ -351,6 +360,7 @@ async function isAssigned(userId: number, apiId: number): Promise<boolean> {
 }
 
 async function authorize(
+  deps: ProxyDeps,
   api: ApiDefinition,
   headers: Record<string, string | string[] | undefined>
 ): Promise<{
@@ -387,7 +397,7 @@ async function authorize(
     await touchSession(sessionId);
   }
 
-  if (!(await organizationIsActive(api.organization_id))) {
+  if (!(await deps.organizationIsActive(api.organization_id))) {
     return { allowed: false, reason: { code: "ORG_ARCHIVED", status: 403, message: "Organization archived" }, user };
   }
 
@@ -448,26 +458,53 @@ async function authorize(
   return { allowed: true, user };
 }
 
-export async function handleProxy(context: {
+export type ProxyContext = {
   request: Request;
   set: { status?: number | string; headers: Record<string, string | number> };
   headers: Record<string, string | undefined>;
   server?: { requestIP?: (request: Request) => { address?: string } | null | undefined } | null;
-}) {
+};
+
+/** What the proxy reaches outside itself. Injectable so tests can run the real
+ * handler against a local upstream without a database. */
+export type ProxyDeps = {
+  getMatchingApi: (path: string) => Promise<ApiDefinition | null | undefined>;
+  organizationIsActive: (organizationId: number) => Promise<boolean>;
+  logAccess: typeof logAccess;
+  assertSafeTargetUrl: typeof assertSafeTargetUrl;
+  maxRequestBytes: () => number;
+};
+
+const defaultProxyDeps: ProxyDeps = {
+  getMatchingApi,
+  organizationIsActive,
+  logAccess,
+  assertSafeTargetUrl,
+  maxRequestBytes: () => config.proxyMaxRequestBytes
+};
+
+export function createProxyHandler(overrides: Partial<ProxyDeps> = {}) {
+  const deps: ProxyDeps = { ...defaultProxyDeps, ...overrides };
+  return (context: ProxyContext) => proxyRequest(context, deps);
+}
+
+export const handleProxy = createProxyHandler();
+
+async function proxyRequest(context: ProxyContext, deps: ProxyDeps) {
   const { request, set, headers, server } = context;
   // Forced first, so every exit path (404, deny, redirect, 5xx) carries them.
   applyForcedProxyHeaders(set.headers);
   const start = Date.now();
   const url = new URL(request.url);
   const remoteAddress = server?.requestIP?.(request)?.address;
-  const api = await getMatchingApi(url.pathname);
+  const api = await deps.getMatchingApi(url.pathname);
 
   if (!api) {
     set.status = 404;
     return buildError("API_NOT_FOUND", "API not found", { path: url.pathname });
   }
 
-  const decision = await authorize(api, headers);
+  const decision = await authorize(deps, api, headers);
   if (!decision.allowed) {
     const status = decision.reason!.status;
     if (
@@ -487,7 +524,7 @@ export async function handleProxy(context: {
 
     const errorPayload = buildError(decision.reason!.code, decision.reason!.message, decision.reason!.details ?? {});
     const responseBody = JSON.stringify(errorPayload);
-    await logAccess({
+    await deps.logAccess({
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
       apiId: api.id,
@@ -511,7 +548,7 @@ export async function handleProxy(context: {
   const resolvedTarget = resolveUpstreamUrl(api.target_url, suffix || "/");
   if (!resolvedTarget.ok) {
     const errorPayload = buildError("UPSTREAM_FORBIDDEN", resolvedTarget.message);
-    await logAccess({
+    await deps.logAccess({
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
       apiId: api.id,
@@ -541,19 +578,19 @@ export async function handleProxy(context: {
   let body: Buffer | undefined;
 
   try {
-    body = await readBodyWithLimit(request, config.proxyMaxRequestBytes);
+    body = await readBodyWithLimit(request, deps.maxRequestBytes());
     requestBytes = body?.length ?? 0;
   } catch (error) {
     if (error instanceof Error && error.message === "REQUEST_TOO_LARGE") {
       const errorPayload = buildError("REQUEST_TOO_LARGE", "Proxy request body exceeds the configured limit");
-      await logAccess({
+      await deps.logAccess({
         organizationId: api.organization_id,
         userId: decision.user?.id ?? null,
         apiId: api.id,
         method: request.method,
         path: url.pathname,
         status: 413,
-        requestBytes: config.proxyMaxRequestBytes,
+        requestBytes: deps.maxRequestBytes(),
         responseBytes: Buffer.byteLength(JSON.stringify(errorPayload)),
         responseHeaderBytes: 0,
         durationMs: Date.now() - start,
@@ -568,7 +605,7 @@ export async function handleProxy(context: {
   }
 
   try {
-    const targetSafety = await assertSafeTargetUrl(api.target_url);
+    const targetSafety = await deps.assertSafeTargetUrl(api.target_url);
     if (!targetSafety.ok) {
       throw new Error("UPSTREAM_FORBIDDEN");
     }
@@ -593,7 +630,7 @@ export async function handleProxy(context: {
       config.proxyMaxResponseBytes
     );
 
-    await logAccess({
+    await deps.logAccess({
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
       apiId: api.id,
@@ -631,7 +668,7 @@ export async function handleProxy(context: {
               : "Upstream request failed"
     );
     const status = 502;
-    await logAccess({
+    await deps.logAccess({
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
       apiId: api.id,
