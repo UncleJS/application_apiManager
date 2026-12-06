@@ -374,15 +374,17 @@ secret_drop() {
 # True when container $1 exists and mounts a secret whose current ID differs
 # from the one it was created with (replaced or removed since). Podman copies a
 # secret into the container at creation, so such a container still has the old
-# value until it is re-created.
+# value until it is re-created. Secrets named in $2... are not checked.
 container_secrets_stale() {
-  local name id current
-  podman container exists "$1" || return 1
+  local ctr="$1" name id current skip
+  shift
+  podman container exists "$ctr" || return 1
   while read -r name id; do
     [ -n "$name" ] || continue
+    for skip in "$@"; do [ "$name" = "$skip" ] && continue 2; done
     current="$(podman secret inspect --format '{{.ID}}' "$name" 2>/dev/null || true)"
     if [ "$current" != "$id" ]; then return 0; fi
-  done < <(podman container inspect --format '{{range .Config.Secrets}}{{.Name}} {{.ID}}{{"\n"}}{{end}}' "$1")
+  done < <(podman container inspect --format '{{range .Config.Secrets}}{{.Name}} {{.ID}}{{"\n"}}{{end}}' "$ctr")
   return 1
 }
 
