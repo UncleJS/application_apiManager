@@ -85,7 +85,7 @@ Failed logins are counted in memory, per backend process, at three levels. A loc
 | Username (any address) | 30 | 15 minutes | 5 minutes | 1 hour |
 
 - Each repeat lock of the same key doubles its length, up to the longest lock. The username lock is shorter so that an attacker cannot keep a real user locked out for long. A successful login clears the address + username and username counters, not the address counter.
-- Known-good addresses: a successful login marks that address + username pair as trusted for 30 days. A trusted pair is not blocked by the username lock, and its own failures do not count toward it, so an attacker who locks an account from elsewhere cannot lock out its owner. The address + username limit still applies to the trusted pair.
+- Known-good addresses: a successful login marks that address + username pair as trusted for 30 days. A trusted pair is not blocked by the username lock, and its own failures do not count toward it, so an attacker who locks an account from elsewhere cannot lock out its owner. The address + username limit still applies to the trusted pair. Each username keeps its 10 most recent trusted addresses.
 - The client address is the TCP peer, or the last `X-Forwarded-For` hop when the peer is the in-pod Caddy. Earlier hops are client-supplied and ignored. IPv6 addresses are counted per /64, so rotating addresses inside one network share a limit.
 - At most 10,000 keys are kept per level (and 10,000 trusted pairs); stale ones are swept with the session purge.
 - Logins, failures, lockouts, logouts, session revokes and password changes are written to `audit_logs`. A failed login stores the username only when it belongs to an existing user; otherwise the row has `"unknownUser": true`, so a password typed into the username box is never logged. Attempts refused while locked are not written (only the lock itself is, once).
@@ -103,8 +103,8 @@ Passwords:
 - Validation errors (422) and unknown routes (404) keep their usual shapes.
 - Admin API responses carry `Cache-Control: no-store`.
 - Admin request bodies are limited to `ADMIN_MAX_REQUEST_BYTES` (default 1 MiB). The gateway listener accepts `PROXY_MAX_REQUEST_BYTES` plus 64 KiB; the proxy itself answers 413 `REQUEST_TOO_LARGE` above `PROXY_MAX_REQUEST_BYTES`.
-- At most `PROXY_MAX_CONCURRENCY` (default 64) requests are proxied at once, and one client address (IPv6: one /64) may use at most a quarter of them. More get 503 `PROXY_BUSY` with `Retry-After: 1`.
-- A proxied request body must arrive within `PROXY_BODY_TIMEOUT_MS` (default 15000), or the gateway answers 408 `REQUEST_TIMEOUT` and closes the connection. The body is read before a global slot is taken, so slow uploads cannot fill the slots.
+- At most `PROXY_MAX_CONCURRENCY` (default 64) requests are proxied at once, and one client address (IPv6: one /64) may use at most a quarter of them. Counting requests still sending their body, at most four times `PROXY_MAX_CONCURRENCY` are accepted at once, which bounds the memory used by buffered bodies. More get 503 `PROXY_BUSY` with `Retry-After: 1`.
+- A proxied request body must arrive within `PROXY_BODY_TIMEOUT_MS` (default 15000), or the gateway answers 408 `REQUEST_TIMEOUT` and closes the connection. The body is read before a global slot is taken, so slow uploads cannot fill the slots. Set it with `PROXY_MAX_REQUEST_BYTES` in mind: at the defaults, an upload near 10 MiB needs about 5.6 Mbit/s to finish in time.
 - Every upstream request carries `X-Api-Manager-Gateway: 1`. A request that arrives at the gateway with that header has looped back through it and gets 508 `LOOP_DETECTED`.
 - Every database connection runs `SET time_zone = '+00:00'`, so database-side timestamps are UTC whatever the server's zone.
 - The backend refuses to start when a numeric setting is not a whole number in range, or when `SESSION_TOUCH_INTERVAL_SECONDS` is more than half of `SESSION_IDLE_SECONDS`. The log lists every problem.
