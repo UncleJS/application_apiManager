@@ -234,7 +234,7 @@ fi
 # Restarts follow what each running container actually has mounted, not what
 # this run changed: a secret replaced by an earlier run that failed before its
 # restart is still caught here.
-for c in mariadb backend; do
+for c in mariadb backend phpmyadmin; do
   if container_secrets_stale "api-manager-$c$SFX"; then
     green "  api-manager-$c$SFX holds an outdated secret: will restart"
     mark "$(svc "$c")"
@@ -286,11 +286,18 @@ done
 
 pma_dest="$(unit_dest "$QUADLET_DIR/api-manager-phpmyadmin.container")"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
+  # Made once and kept: a new key would only log out open phpMyAdmin sessions.
+  if ! podman secret exists "$SECRET_PMA_BLOWFISH"; then
+    secret_put "$SECRET_PMA_BLOWFISH" \
+      "$(printf "<?php\n\$cfg['blowfish_secret'] = '%s';\n" "$(random_secret 32)")" || true
+    green "  $SECRET_PMA_BLOWFISH (created)"
+  fi
   install_unit "$QUADLET_DIR/api-manager-phpmyadmin.container" "$(svc phpmyadmin)"
 elif [ -f "$pma_dest" ]; then
   # Stop it before its unit goes, or it keeps running with its port published.
   systemctl --user stop "$(svc phpmyadmin)" 2>/dev/null || true
   rm -f "$pma_dest"
+  secret_drop "$SECRET_PMA_BLOWFISH"
   green "  phpMyAdmin stopped and its unit removed (disabled)"
 else
   green "  phpMyAdmin skipped (pass --enable-phpmyadmin or set ENABLE_PHPMYADMIN=true)"

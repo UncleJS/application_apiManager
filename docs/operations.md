@@ -93,8 +93,9 @@ Every container unit has a healthcheck with a start period, and `HealthOnFailure
   | `api-manager-db-app-pw` | `DB_PASSWORD` (= `MARIADB_PASSWORD`) | MariaDB (`MARIADB_PASSWORD_FILE`), backend and seed (`DB_PASSWORD_FILE`) |
   | `api-manager-db-migrate-pw` | `DB_MIGRATE_PASSWORD` | the one-shot migrate container only |
   | `api-manager-bootstrap-pw` | `BOOTSTRAP_ADMIN_PASSWORD` | backend, only while `BOOTSTRAP_ADMIN` is not `false`; removed otherwise |
+  | `api-manager-pma-blowfish` | none: generated once by `install.sh` | phpMyAdmin, as `/etc/phpmyadmin/config.secret.inc.php` (mode 0440, group `www-data`); only while phpMyAdmin is enabled |
 
-  Secrets are mounted as files under `/run/secrets/` (mode 0400, owned by the container's user). The backend reads any `*_FILE` variable in `backend/src/config.ts`; `drizzle.config.ts` does the same for the migrator.
+  Secrets are mounted as files under `/run/secrets/` (mode 0400, owned by the container's user), except the phpMyAdmin key. The backend reads any `*_FILE` variable in `backend/src/config.ts`; `drizzle.config.ts` does the same for the migrator.
 - **`.env.runtime`**: the remaining, non-secret keys (mode 600, git-ignored), used as the units' `EnvironmentFile=`. A key is treated as secret when its name contains `PASSWORD`, `SECRET` or `TOKEN`, ends in `_PW`, or starts with `PMA_AUTH_`.
 
 So `podman inspect` shows only file paths, never a password, and no container but MariaDB can read the root password. The scripts that need root (grants, backup, restore) run the `mariadb` client inside the MariaDB container and read the password there from the mounted secret, so it never appears in a host process's argv.
@@ -135,7 +136,7 @@ All containers run with `DropCapability=ALL`, `NoNewPrivileges=true`, a `Memory=
 | Backend | `10001` (image) | none | yes | tmpfs `/tmp` (`HOME=/tmp` for bun's cache) | Code is root-owned and read-only; nothing is written at runtime. |
 | Frontend | `nextjs` (image) | none | yes | tmpfs `/app/.next/cache`, `/tmp` | Next.js writes only its cache. |
 | Edge (Caddy) | root in the user namespace | none | yes | volume `/data` (CA, certs), tmpfs `/config` and `/tmp`; `/etc/caddy` mounted read-only | Caddy listens on 1100-1102 inside the pod, above 1024, so it needs no `NET_BIND_SERVICE`. The binary's file capability is permitted-only, so it runs with all caps dropped and `NoNewPrivileges`. |
-| phpMyAdmin (opt-in) | root, Apache workers `www-data` | `SETUID`, `SETGID` | no | container layer | Apache starts as root and switches its workers to `www-data`; without `SETUID`/`SETGID` the workers stay root. `APACHE_PORT=8080` removes the need for `NET_BIND_SERVICE`. The entrypoint edits `/etc/apache2` at start, so the root filesystem cannot be read-only. |
+| phpMyAdmin (opt-in) | root, Apache workers `www-data` | `SETUID`, `SETGID` | no | container layer | Apache starts as root and switches its workers to `www-data`; without `SETUID`/`SETGID` the workers stay root. `APACHE_PORT=8080` removes the need for `NET_BIND_SERVICE`. The entrypoint edits `/etc/apache2` at start, so the root filesystem cannot be read-only. Without `DAC_OVERRIDE` it cannot write `/etc/phpmyadmin/config.secret.inc.php` (the cookie key `config.inc.php` requires), so that file comes from the secret `api-manager-pma-blowfish`. |
 | Migrate, seed (one-shot) | `10001` | none | yes (`--read-only`) | tmpfs `/tmp` | `drizzle-kit` writes under `$HOME` (`/tmp`). |
 | Backup/restore helpers (`busybox`) | root in the user namespace | none | no | the backups volume | `--network=none`; only reads/writes the backups volume. |
 | Dev (isolated) | `bun` (1000) | none | no | container layer | Tests and tools write caches; not in the pod, no `.env`, no secrets. |

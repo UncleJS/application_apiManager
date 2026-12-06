@@ -184,7 +184,7 @@ Stops the install and removes everything it created to build and run. Without `J
 2. Removes the containers (including the one-shot migrate, seed, backup and scan containers and build containers from the repo images), the pod and its infra container
 3. Removes the images the repo built (backend, migrate, frontend, dev) and their build layers (every layer carries the `app=api-manager[-<slug>]` label; unlabelled parents from older builds are removed too)
 4. Removes the third-party base images (`oven/bun`, `mariadb`, `caddy`, `phpmyadmin`, `busybox`, `aquasec/trivy`, plus older tags) unless a container or another Quadlet unit still uses them; it says which ones it kept and why. The rootless `localhost/podman-pause` image, if present, is removed only when no pod is left
-5. Removes the Podman secrets (`api-manager-db-root-pw`, `-db-app-pw`, `-db-migrate-pw`, `-bootstrap-pw`), the Trivy cache volume and the state file `.env.runtime`. `.env` stays in the checkout: it is the source the secrets are made from
+5. Removes the Podman secrets (`api-manager-db-root-pw`, `-db-app-pw`, `-db-migrate-pw`, `-bootstrap-pw`, `-pma-blowfish`), the Trivy cache volume and the state file `.env.runtime`. `.env` stays in the checkout: it is the source the secrets are made from
 6. Checks for leftovers filtered to this install's exact names and exits non-zero if anything that should be gone remains. It also points out leftover build containers, an enabled linger, and untagged images without a repo label (for example stages of builds made before every layer was labelled), which it does not delete because they cannot be tied to this repo
 
 **Kept by default:** named volumes (database, Caddy data, backups) and the Quadlet units in `~/.config/containers/systemd/`, unless the flags below are given. The script lists what it kept.
@@ -289,7 +289,7 @@ scripts/scan.sh --severity=MEDIUM,HIGH,CRITICAL
 | `WEB_PORT` | `1100` | Admin UI + API via Caddy HTTPS (range start + 0) |
 | `API_PORT` | `1101` | Gateway via Caddy HTTPS (range start + 1) |
 | `PMA_PORT` | `1102` | phpMyAdmin via Caddy HTTPS, opt-in (range start + 2) |
-| `SECRETS` | `api-manager-db-root-pw`, `-db-app-pw`, `-db-migrate-pw`, `-bootstrap-pw` | Podman secrets made from `.env` |
+| `SECRETS` | `api-manager-db-root-pw`, `-db-app-pw`, `-db-migrate-pw`, `-bootstrap-pw`, `-pma-blowfish` | Podman secrets made from `.env` (the phpMyAdmin key is generated) |
 | `BUN_IMAGE`, `MARIADB_IMAGE`, `CADDY_IMAGE`, `PHPMYADMIN_IMAGE`, `BUSYBOX_IMAGE`, `TRIVY_IMAGE` | pinned tags | See [Image pinning](../docs/operations.md#image-pinning) |
 
 The frontend, backend and MariaDB ports (pod-internal 3000, 3001/3002 and 3306) stay inside the pod and are never published.

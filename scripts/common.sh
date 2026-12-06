@@ -68,6 +68,7 @@ BASE_NAMES=(
   api-manager-db-app-pw
   api-manager-db-migrate-pw
   api-manager-bootstrap-pw
+  api-manager-pma-blowfish
 )
 POD_NAME="api-manager-pod$SFX"
 POD_SERVICE="api-manager-pod$SFX-pod.service"
@@ -144,7 +145,9 @@ SECRET_DB_ROOT="api-manager-db-root-pw$SFX"
 SECRET_DB_APP="api-manager-db-app-pw$SFX"
 SECRET_DB_MIGRATE="api-manager-db-migrate-pw$SFX"
 SECRET_BOOTSTRAP="api-manager-bootstrap-pw$SFX"
-SECRETS=("$SECRET_DB_ROOT" "$SECRET_DB_APP" "$SECRET_DB_MIGRATE" "$SECRET_BOOTSTRAP")
+# phpMyAdmin's cookie-encryption key, as the PHP file its config requires.
+SECRET_PMA_BLOWFISH="api-manager-pma-blowfish$SFX"
+SECRETS=("$SECRET_DB_ROOT" "$SECRET_DB_APP" "$SECRET_DB_MIGRATE" "$SECRET_BOOTSTRAP" "$SECRET_PMA_BLOWFISH")
 # Non-secret settings for the units' EnvironmentFile=: .env minus every
 # password key (see env_write_runtime). Derived; rewritten by install.sh.
 RUNTIME_ENV_FILE="$ROOT_DIR/.env.runtime"
