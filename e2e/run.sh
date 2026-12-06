@@ -21,7 +21,8 @@ Usage: e2e/run.sh [--keep-image] [-- <playwright test args>]
                 (removed by default, unless another container uses it)
 Env: JOB=<slug> PORT_OFFSET=<n> select a job install, as for scripts/*.sh.
      E2E_ADMIN_NEW_PASSWORD=<pw> the password the suite gives the bootstrap admin;
-     if unset, one is generated and saved to e2e/.last-admin-password (mode 600).
+     if unset, one is generated and saved to e2e/.last-admin-password (mode 600);
+     if that file already exists the run stops rather than replace it. 12 to 64 bytes.
 After the run, the frontend log must hold no csp-violation reports from it.
 EOF
 }
@@ -56,13 +57,29 @@ export E2E_ADMIN_PASSWORD
 
 # The password the suite changes the bootstrap admin to. Taken from the
 # environment if set; otherwise generated and saved (mode 600, gitignored) so
-# the admin can still sign in after the run. Only the path is printed.
+# the admin can still sign in after the run. Only the path is printed. A saved
+# file is never overwritten: it may hold the admin's only known password, so
+# with the file present and no E2E_ADMIN_NEW_PASSWORD the run stops and says
+# how to reuse it (reusing it is always right: the suite sets that password).
 LAST_PW_FILE="$ROOT_DIR/e2e/.last-admin-password"
 if [ -z "${E2E_ADMIN_NEW_PASSWORD:-}" ]; then
+  if [ -e "$LAST_PW_FILE" ]; then
+    printf '%s already holds the admin password from an earlier run; it is not replaced.\n' "$LAST_PW_FILE" >&2
+    printf 'Reuse it:  E2E_ADMIN_NEW_PASSWORD="$(cat e2e/.last-admin-password)" e2e/run.sh ...\n' >&2
+    printf 'or delete the file if that install is gone (scripts/uninstall.sh removes it).\n' >&2
+    exit 1
+  fi
   E2E_ADMIN_NEW_PASSWORD="e2e-$(random_secret 32)"
   (umask 077 && printf '%s\n' "$E2E_ADMIN_NEW_PASSWORD" > "$LAST_PW_FILE")
   chmod 600 "$LAST_PW_FILE"
   printf 'The admin password after this run is saved in %s\n' "$LAST_PW_FILE"
+fi
+# The suite derives passwords up to 2 bytes longer (${pw}-4, ${pw}x), and the
+# app allows 12 characters to 72 bytes, so the password must be 12 to 64 bytes.
+pw_bytes="$(printf '%s' "$E2E_ADMIN_NEW_PASSWORD" | wc -c)"
+if [ "${#E2E_ADMIN_NEW_PASSWORD}" -lt 12 ] || [ "$pw_bytes" -gt 64 ]; then
+  printf 'E2E_ADMIN_NEW_PASSWORD must be 12 characters to 64 bytes long.\n' >&2
+  exit 1
 fi
 export E2E_ADMIN_NEW_PASSWORD
 
@@ -108,7 +125,12 @@ set -e
 
 # Every violation the browser reported to /csp-report during the run, enforced
 # or report-only. The suite must leave none.
-reports="$(podman logs --since "$LOG_SINCE" "$CTR_FRONTEND" 2>&1 | grep 'csp-violation' || true)"
+if ! frontend_log="$(podman logs --since "$LOG_SINCE" "$CTR_FRONTEND" 2>&1)"; then
+  red "Could not read the $CTR_FRONTEND log, so violation reports cannot be checked:"
+  printf '%s\n' "$frontend_log" | tail -n 5
+  exit 1
+fi
+reports="$(printf '%s\n' "$frontend_log" | grep 'csp-violation' || true)"
 if [ -n "$reports" ]; then
   red "CSP / Trusted Types violations reported to /csp-report during the run:"
   printf '%s\n' "$reports" | sort | uniq -c
