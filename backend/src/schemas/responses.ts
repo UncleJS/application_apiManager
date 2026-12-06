@@ -46,7 +46,14 @@ export const authErrors = { 401: ErrorResponse, 403: ErrorResponse };
 
 // ── auth ──────────────────────────────────────────────────────────────────────
 export const MeResponse = obj({
-  user: obj({ id: Num, role: Str, organizationId: Num, username: t.Optional(Str) })
+  user: obj({
+    id: Num,
+    role: Str,
+    organizationId: Num,
+    username: t.Optional(Str),
+    // True until the user sets a new password (POST /auth/password).
+    mustChangePassword: t.Optional(t.Boolean())
+  })
 });
 
 // ── orgs ──────────────────────────────────────────────────────────────────────
