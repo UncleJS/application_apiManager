@@ -14,7 +14,7 @@ import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
-import { query, type QueryValue } from "../db/index";
+import { lockUserRow, withTransaction, type QueryValue } from "../db/index";
 import { checkRoleAssignment, checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { UserList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
@@ -195,26 +195,31 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       updates.push("updated_UTC = ?");
       values.push(nowUtc());
       values.push(userId);
+      // Gateway API tokens end with the account (archive), its org membership,
+      // or an admin password reset (the usual answer to a compromised account,
+      // whose tokens may be in the attacker's hands too). A role change keeps
+      // them: access is re-checked per request.
+      const tokensRevoked = orgChanged || archivedByStatus || passwordChanged;
+      // One transaction that first locks the users row: the update and the
+      // session and token revocations commit together or not at all, and a
+      // token create (which takes the same lock) either finishes first, so the
+      // sweep below revokes its token, or runs after and sees the change.
+      let gatewayTokensRevokedCount = 0;
       try {
-        await query(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`, values);
+        gatewayTokensRevokedCount = await withTransaction(async (q) => {
+          await lockUserRow(q, userId);
+          await q(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`, values);
+          if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
+            await revokeSessionsForUser(userId, q);
+          }
+          return tokensRevoked ? revokeGatewayTokensForUser(userId, authUser.id, q) : 0;
+        });
       } catch (error) {
         if (isDuplicateEntryError(error)) {
           set.status = 409;
           return buildError("CONFLICT", "Username already exists");
         }
         throw error;
-      }
-      if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
-        await revokeSessionsForUser(userId);
-      }
-      // Gateway API tokens end with the account (archive), its org membership,
-      // or an admin password reset (the usual answer to a compromised account,
-      // whose tokens may be in the attacker's hands too). A role change keeps
-      // them: access is re-checked per request.
-      const tokensRevoked = orgChanged || archivedByStatus || passwordChanged;
-      let gatewayTokensRevokedCount = 0;
-      if (tokensRevoked) {
-        gatewayTokensRevokedCount = await revokeGatewayTokensForUser(userId, authUser.id);
       }
 
       await logAudit({

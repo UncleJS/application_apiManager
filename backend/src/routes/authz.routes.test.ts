@@ -69,6 +69,11 @@ type State = {
   lockEvents: string[];
   /** When true, GET_LOCK times out (returns 0). */
   lockBusy: boolean;
+  /** Transaction events (begin, commit, rollback, release) and the SQL run inside. */
+  txEvents: string[];
+  txSql: string[];
+  /** SQL that throws when run (simulates a failure mid-transaction). */
+  failSql: string | null;
 };
 let state: State;
 
@@ -107,7 +112,10 @@ function resetState() {
     accessLogs: [],
     writes: [],
     lockEvents: [],
-    lockBusy: false
+    lockBusy: false,
+    txEvents: [],
+    txSql: [],
+    failSql: null
   };
 }
 resetState();
@@ -150,6 +158,11 @@ function projectApi(selectList: string, row: ApiRow): Record<string, unknown> {
 function run(rawSql: string, params: unknown[]): unknown {
   const s = rawSql.replace(/\s+/g, " ").trim();
   let m: RegExpExecArray | null;
+  if (state.failSql !== null && s === state.failSql) throw new Error("fake db: injected failure");
+  if (s === "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE") {
+    const u = userById(params[0]);
+    return u ? [{ organization_id: u.organization_id, status_id: 1 }] : [];
+  }
 
   if (/^SELECT u\.id, u\.organization_id, r\.name AS role FROM users u JOIN roles r ON u\.role_id = r\.id WHERE u\.id = \?$/.test(s)) {
     const u = userById(params[0]);
@@ -322,11 +335,26 @@ const execute = async (sqlText: string, params: unknown[] = []) => [run(sqlText,
 const fakePool = {
   execute,
   query: execute,
-  getConnection: async () => ({
-    execute,
-    release: () => { state.lockEvents.push("release"); },
-    destroy: () => { state.lockEvents.push("destroy"); }
-  })
+  getConnection: async () => {
+    // In a transaction, writes are held back until commit and dropped on rollback.
+    let held: string[] | null = null;
+    let usedTx = false;
+    return {
+      execute: async (sqlText: string, params: unknown[] = []) => {
+        if (held === null) return execute(sqlText, params);
+        const before = state.writes.length;
+        const result = await execute(sqlText, params);
+        held.push(...state.writes.splice(before));
+        state.txSql.push(sqlText);
+        return result;
+      },
+      beginTransaction: async () => { held = []; usedTx = true; state.txEvents.push("begin"); },
+      commit: async () => { state.writes.push(...(held ?? [])); held = null; state.txEvents.push("commit"); },
+      rollback: async () => { held = null; state.txEvents.push("rollback"); },
+      release: () => { (usedTx ? state.txEvents : state.lockEvents).push("release"); },
+      destroy: () => { state.lockEvents.push("destroy"); }
+    };
+  }
 };
 const fakeDb = {
   execute: async (q: SQL) => {
@@ -513,6 +541,34 @@ describe("org_admin cannot act on global admins or peer org admins", () => {
     expect(state.writes).not.toContain(revoke);
     expect((await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" })).status).toBe(200);
     expect(state.writes).toContain(revoke);
+  });
+
+  test("a password reset locks the users row, then updates and revokes in one transaction", async () => {
+    as(U.acmeAdmin);
+    state.txEvents = [];
+    state.txSql = [];
+    expect((await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" })).status).toBe(200);
+    expect(state.txEvents).toEqual(["begin", "commit", "release"]);
+    const sqlIn = state.txSql.map((s) => s.replace(/\s+/g, " ").trim());
+    expect(sqlIn[0]).toBe("SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE");
+    expect(sqlIn[1]).toStartWith("UPDATE users SET ");
+    expect(sqlIn.slice(2)).toEqual([
+      "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND revoked_UTC IS NULL",
+      "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL"
+    ]);
+    // Only the users row is locked: no lookup table joined under FOR UPDATE.
+    expect(sqlIn.filter((s) => s.includes("FOR UPDATE")).every((s) => !/JOIN|_statuses/.test(s))).toBe(true);
+  });
+
+  test("a reset whose token revoke fails rolls everything back and is a 500", async () => {
+    as(U.acmeAdmin);
+    state.txEvents = [];
+    state.failSql = "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL";
+    const res = await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" });
+    expect(res.status).toBe(500);
+    expect(state.txEvents).toEqual(["begin", "rollback", "release"]);
+    // Neither the new password nor the session revoke reached the database.
+    expect(state.writes).toEqual([]);
   });
 
   test("an org_admin still manages plain users in their org, and themselves", async () => {

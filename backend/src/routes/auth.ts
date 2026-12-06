@@ -32,6 +32,7 @@ import {
 import { authenticatePlugin } from "../middleware/authenticate";
 import { logSecurityEvent } from "../logging";
 import { revokeGatewayTokensForUser } from "../gatewayTokens";
+import { lockUserRow, withTransaction } from "../db/index";
 import { dbErrorMessage } from "../db/errors";
 import { OkResponse, MeResponse, ErrorResponse } from "../schemas/responses";
 
@@ -316,22 +317,28 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       }
 
       const newHash = await hashPassword(body.newPassword);
-      await db.execute(
-        sql`UPDATE users SET password_hash = ${newHash}, must_change_password = 0, updated_UTC = ${nowUtc()} WHERE id = ${authUser.id}`
-      );
-      // Every other session is signed out; the caller's own stays valid.
-      if (authUser.sessionId) {
-        await revokeOtherSessionsForUser(authUser.id, authUser.sessionId);
-      } else {
-        await revokeSessionsForUser(authUser.id);
-      }
+      // The new password, the session sign-out and the optional token revoke
+      // commit together (or not at all) under the users row lock that token
+      // creation also takes, so a create in flight cannot slip a live token
+      // in after the revoke sweep.
+      const gatewayTokensRevoked = await withTransaction(async (q) => {
+        await lockUserRow(q, authUser.id);
+        await q(
+          "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?",
+          [newHash, nowUtc(), authUser.id]
+        );
+        // Every other session is signed out; the caller's own stays valid.
+        if (authUser.sessionId) {
+          await revokeOtherSessionsForUser(authUser.id, authUser.sessionId, q);
+        } else {
+          await revokeSessionsForUser(authUser.id, q);
+        }
+        // Opt-in: someone who suspects their account was used can end their
+        // gateway API tokens in the same step. Off by default, so a routine
+        // change does not break their clients.
+        return body.revokeApiTokens === true ? revokeGatewayTokensForUser(authUser.id, authUser.id, q) : 0;
+      });
       loginLimiter.recordSuccess(clientIp, username);
-      // Opt-in: someone who suspects their account was used can end their
-      // gateway API tokens in the same step. Off by default, so a routine
-      // change does not break their clients.
-      const gatewayTokensRevoked = body.revokeApiTokens === true
-        ? await revokeGatewayTokensForUser(authUser.id, authUser.id)
-        : 0;
 
       await logSecurityEvent({
         organizationId: authUser.organizationId,

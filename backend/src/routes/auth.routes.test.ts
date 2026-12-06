@@ -39,7 +39,7 @@ const HASHES = {
   zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
 };
 
-type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number> };
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number>; tx: string[]; txSql: string[]; failSql: string | null };
 let state: State;
 
 function resetState() {
@@ -54,7 +54,10 @@ function resetState() {
     auditMeta: [],
     rehashes: 0,
     nextSession: 100,
-    openGatewayTokens: { 2: 2 }
+    openGatewayTokens: { 2: 2 },
+    tx: [],
+    txSql: [],
+    failSql: null
   };
 }
 resetState();
@@ -63,6 +66,11 @@ const userById = (id: unknown) => state.users.find((u) => u.id === Number(id));
 
 function run(rawSql: string, params: unknown[]): unknown {
   const s = rawSql.replace(/\s+/g, " ").trim();
+  if (state.failSql !== null && s === state.failSql) throw new Error("fake db: injected failure");
+  if (s === "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE") {
+    const u = userById(params[0]);
+    return u ? [{ organization_id: u.organization_id, status_id: 1 }] : [];
+  }
 
   if (s.startsWith("SELECT u.id, u.username, u.password_hash, u.organization_id, r.name as role, s.name as status, os.name as organization_status FROM users u")) {
     // Like MariaDB's default collation: case and accent insensitive.
@@ -142,7 +150,32 @@ function run(rawSql: string, params: unknown[]): unknown {
 
 const dialect = new MySqlDialect();
 const execute = async (sqlText: string, params: unknown[] = []) => [run(sqlText, params), []];
-const fakePool = { execute, query: execute, getConnection: async () => ({ execute, release: () => {}, destroy: () => {} }) };
+const fakePool = {
+  execute,
+  query: execute,
+  getConnection: async () => {
+    // A transaction snapshots the state it may change and restores it on rollback.
+    let snapshot: string | null = null;
+    return {
+      execute: async (sqlText: string, params: unknown[] = []) => {
+        if (snapshot !== null) state.txSql.push(sqlText.replace(/\s+/g, " ").trim());
+        return execute(sqlText, params);
+      },
+      beginTransaction: async () => {
+        state.tx.push("begin");
+        snapshot = JSON.stringify({ users: state.users, sessions: state.sessions, openGatewayTokens: state.openGatewayTokens });
+      },
+      commit: async () => { state.tx.push("commit"); snapshot = null; },
+      rollback: async () => {
+        state.tx.push("rollback");
+        if (snapshot !== null) Object.assign(state, JSON.parse(snapshot));
+        snapshot = null;
+      },
+      release: () => { state.tx.push("release"); },
+      destroy: () => {}
+    };
+  }
+};
 const fakeDb = {
   execute: async (q: SQL) => {
     const { sql: text, params } = dialect.sqlToQuery(q);
@@ -323,6 +356,43 @@ describe("password change", () => {
     expect(state.audits).toContain("GATEWAY_TOKEN_REVOKE");
     expect(state.auditMeta).toContainEqual(expect.objectContaining({ revokeApiTokens: true, gatewayTokensRevoked: 2 }));
     expect(state.auditMeta).toContainEqual(expect.objectContaining({ ownerUserId: 2, count: 2, reason: "password_change" }));
+  });
+
+  test("locks the users row, then changes the password and revokes sessions and tokens in one transaction", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    state.tx = [];
+    state.txSql = [];
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99", revokeApiTokens: true }
+    });
+    expect(res.status).toBe(200);
+    expect(state.tx).toEqual(["begin", "commit", "release"]);
+    expect(state.txSql).toEqual([
+      "SELECT organization_id, status_id FROM users WHERE id = ? FOR UPDATE",
+      "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?",
+      "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL",
+      "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL"
+    ]);
+  });
+
+  test("a failure inside the change rolls it all back: old password, sessions and tokens kept, 500", async () => {
+    const other = await login("ada", PASSWORDS.ada);
+    const session = await login("ada", PASSWORDS.ada);
+    state.tx = [];
+    state.audits = [];
+    state.failSql = "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL";
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99", revokeApiTokens: true }
+    });
+    state.failSql = null;
+    expect(res.status).toBe(500);
+    expect(state.tx).toEqual(["begin", "rollback", "release"]);
+    expect(await Bun.password.verify(PASSWORDS.ada, state.users[1].password_hash)).toBe(true);
+    expect(state.openGatewayTokens[2]).toBe(2);
+    expect((await call("GET", "/auth/me", { token: other.token })).status).toBe(200);
+    expect(state.audits).not.toContain("PASSWORD_CHANGE");
   });
 
   test("a wrong current password is 401", async () => {

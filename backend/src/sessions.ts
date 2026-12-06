@@ -2,7 +2,7 @@
 // Copyright (C) 2026 UncleJS
 import crypto from "node:crypto";
 import { DateTime } from "luxon";
-import { query } from "./db/index";
+import { query, type Query } from "./db/index";
 import { nowUtc, toUtcSql } from "./utils/datetime";
 import { buildCookie } from "./utils/cookies";
 import { truncateChars } from "./utils/text";
@@ -148,16 +148,16 @@ export async function revokeSessionByToken(token: string): Promise<void> {
   await query("UPDATE sessions SET revoked_UTC = ? WHERE session_token_hash = ?", [nowUtc(), tokenHash]);
 }
 
-export async function revokeSessionsForUser(userId: number): Promise<void> {
-  await query(
+export async function revokeSessionsForUser(userId: number, q: Query = query): Promise<void> {
+  await q(
     "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND revoked_UTC IS NULL",
     [nowUtc(), userId]
   );
 }
 
 /** Revoke every open session of a user except one (the caller's own). */
-export async function revokeOtherSessionsForUser(userId: number, keepSessionId: number): Promise<void> {
-  await query(
+export async function revokeOtherSessionsForUser(userId: number, keepSessionId: number, q: Query = query): Promise<void> {
+  await q(
     "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL",
     [nowUtc(), userId, keepSessionId]
   );

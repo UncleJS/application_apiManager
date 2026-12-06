@@ -18,7 +18,7 @@
  */
 import crypto from "node:crypto";
 import { DateTime } from "luxon";
-import { query } from "./db/index";
+import { query, type Query } from "./db/index";
 import { nowUtc, toUtcSql } from "./utils/datetime";
 import { normalizeRole } from "./middleware/authenticate";
 import { GATEWAY_TOKEN_SCHEME, isGatewayTokenFormat } from "./utils/tokenScheme";
@@ -292,8 +292,8 @@ function affectedRows(result: unknown): number {
  * password reset, or on request with a self-service password change).
  * Returns how many were revoked.
  */
-export async function revokeGatewayTokensForUser(userId: number, byUserId: number | null = null): Promise<number> {
-  return affectedRows(await query(
+export async function revokeGatewayTokensForUser(userId: number, byUserId: number | null = null, q: Query = query): Promise<number> {
+  return affectedRows(await q(
     "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE user_id = ? AND revoked_UTC IS NULL",
     [nowUtc(), byUserId, userId]
   ));
