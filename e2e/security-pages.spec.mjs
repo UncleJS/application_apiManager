@@ -45,6 +45,7 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
   test("the default policy only lets this origin's /_next/static/ scripts through", async () => {
     // Called directly, not through a DOM sink, so nothing is reported and the
     // run's zero-violation checks stay meaningful.
+    await page.goto("/login");
     const result = await page.evaluate(() => {
       const policy = window.trustedTypes?.defaultPolicy;
       if (!policy) return "no default policy";
