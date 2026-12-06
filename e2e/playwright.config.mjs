@@ -21,5 +21,10 @@ export default defineConfig({
     locale: "en-US",
     timezoneId: "America/New_York",
     trace: "off",
+    launchOptions: {
+      // CSP report uploads (report-uri, see helpers.mjs) go to the same
+      // untrusted-CA origin, so e2e/run.sh can find them in the frontend log.
+      args: ["--ignore-certificate-errors"],
+    },
   },
 });

@@ -156,6 +156,8 @@ JOB=e2e PORT_OFFSET=3000 e2e/run.sh            # removes the Playwright image af
 JOB=e2e PORT_OFFSET=3000 scripts/uninstall.sh --purge --remove-quadlets
 ```
 
+The suite changes the bootstrap admin's password to `E2E_ADMIN_NEW_PASSWORD`. If that is not set, `e2e/run.sh` generates one, saves it to `e2e/.last-admin-password` (mode 600, gitignored) and prints only that path, so the admin can still sign in after the run. To reuse a known one: `E2E_ADMIN_NEW_PASSWORD=... JOB=e2e PORT_OFFSET=3000 e2e/run.sh`. The run fails on any CSP or Trusted Types violation, seen in the page or reported to `/csp-report` in the frontend log. `uninstall.sh --purge` does not delete `e2e/.last-admin-password`; remove it yourself once the install is gone.
+
 [↑ Back to TOC](#table-of-contents)
 
 ## Environment Variables

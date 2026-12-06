@@ -1,0 +1,2 @@
+# e2e/run.sh: the bootstrap admin password after the last run (mode 600)
+.last-admin-password

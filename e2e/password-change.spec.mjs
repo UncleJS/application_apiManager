@@ -2,13 +2,13 @@
 // Copyright (C) 2026 UncleJS
 // First-login password change, voluntary change and login rate limit, against
 // a fresh install (the bootstrap global-admin must still have its first
-// password). Run with e2e/run.sh.
+// password). Run with e2e/run.sh. The new password is E2E_ADMIN_NEW_PASSWORD,
+// which run.sh takes from the environment or generates and saves to
+// e2e/.last-admin-password, so the admin stays reachable after the run.
 import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
+import { ADMIN, FIRST_PASSWORD, NEW_PASSWORD, signIn as signInAs, trackCspViolations } from "./helpers.mjs";
 
-const ADMIN = process.env.E2E_ADMIN_USER ?? "global-admin";
-const FIRST_PASSWORD = process.env.E2E_ADMIN_PASSWORD;
-const NEW_PASSWORD = `e2e-New-Pass-${Date.now()}`;
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 
 /** @type {import("@playwright/test").Page} */
@@ -26,9 +26,7 @@ async function expectAxeClean(label) {
 }
 
 async function signIn(username, password) {
-  await page.getByLabel("Username").fill(username);
-  await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await signInAs(page, username, password);
 }
 
 async function fillChange(current, next, confirm = next) {
@@ -41,18 +39,10 @@ async function fillChange(current, next, confirm = next) {
 test.describe.serial("password change", () => {
   test.beforeAll(async ({ browser }) => {
     expect(FIRST_PASSWORD, "E2E_ADMIN_PASSWORD must be set").toBeTruthy();
+    expect(NEW_PASSWORD, "E2E_ADMIN_NEW_PASSWORD must be set (e2e/run.sh sets it)").toBeTruthy();
     const context = await browser.newContext();
     page = await context.newPage();
-    await page.exposeFunction("__e2eCsp", (text) => cspViolations.push(text));
-    await page.addInitScript(() => {
-      document.addEventListener("securitypolicyviolation", (event) => {
-        // @ts-ignore exposed by the test
-        window.__e2eCsp(`${event.violatedDirective} ${event.blockedURI} ${location.pathname}`);
-      });
-    });
-    page.on("console", (msg) => {
-      if (/Content Security Policy|Refused to (execute|load|apply)/i.test(msg.text())) cspViolations.push(msg.text());
-    });
+    await trackCspViolations(page, cspViolations);
   });
 
   test("bootstrap admin is sent to the change page after signing in", async () => {
@@ -186,7 +176,9 @@ test.describe.serial("password change", () => {
     await expectAxeClean("login page rate limited");
   });
 
-  test("no CSP violations on any page", async () => {
+  test("no CSP or Trusted Types violations on any page", async () => {
+    // Let any queued report reach /csp-report before the browser closes (run.sh checks the log).
+    await page.waitForTimeout(2000);
     expect(cspViolations).toEqual([]);
   });
 });

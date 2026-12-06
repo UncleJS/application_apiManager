@@ -213,7 +213,13 @@ Low priority until integration suite is green. Smoke tests only:
 - Archive user → user is inactive
 - Report page loads with data
 
-Implemented so far: `e2e/password-change.spec.mjs` (first-login forced change, wrong current password, voluntary change, session revoke after five wrong current passwords, login 429 message, theme toggle, axe WCAG 2.2 AA, no CSP violations). Run it with `JOB=<slug> PORT_OFFSET=<n> e2e/run.sh` against a fresh install; Playwright runs in a throwaway container in the pod.
+Implemented so far:
+- `e2e/password-change.spec.mjs`: first-login forced change, wrong current password, voluntary change, session revoke after five wrong current passwords, login 429 message, theme toggle, axe WCAG 2.2 AA, no CSP violations.
+- `e2e/security-pages.spec.mjs` (runs after it, signed in with the new password): the enforced CSP on `/login`, `/users` and the 404 page contains `require-trusted-types-for 'script'` and `trusted-types default`; the default policy passes only `/_next/static/` script URLs; then a tour of every admin page (organisations, users with the add/edit dialogs and the permissions and windows editors, APIs, reports with the date calendar and tabs, sessions), the theme toggle, the 404 page and the global error page, with zero CSP or Trusted Types violations.
+
+Run it with `JOB=<slug> PORT_OFFSET=<n> e2e/run.sh` against a fresh install; Playwright runs in a throwaway container in the pod. Notes:
+- The new admin password comes from `E2E_ADMIN_NEW_PASSWORD`. If it is unset, `run.sh` generates one and saves it to `e2e/.last-admin-password` (mode 600, gitignored), printing only the path, so the admin is recoverable after the run.
+- Violations are checked twice: in the browser (the `securitypolicyviolation` event and console, enforced and report-only) and, after the run, in the frontend log (`csp-violation` lines from `/csp-report`). Either finding fails the run. Chromium's Reporting API uploads (`report-to`) never complete in the container against Caddy's untrusted internal CA, so for page navigations the suite drops the `report-to` directive and the `Reporting-Endpoints` header (nothing else) and Chromium sends reports to the same endpoint through `report-uri` at once. A deliberate `innerHTML` assignment was used once to confirm that both checks catch a violation.
 
 [↑ Back to TOC](#table-of-contents)
 
