@@ -32,6 +32,7 @@
 - [Reports date range](#reports-date-range)
 - [Access windows schema note](#access-windows-schema-note)
 - [TLS and Caddy settings](#tls-and-caddy-settings)
+- [Admin UI security headers](#admin-ui-security-headers)
 
 ## Quickstart (Podman Quadlet)
 1. Copy `.env.example` to `.env`.
@@ -435,6 +436,16 @@ MariaDB cannot enforce a single FK across multiple tables, so validation is hand
 - Server settings: HTTP/1.1 and HTTP/2 only (the pod publishes TCP only, so no HTTP/3 and no `Alt-Svc` header), timeouts `read_header 10s`, `read_body 60s`, `write 90s` (admin and phpMyAdmin only), `idle 2m`. The gateway listener has no write timeout: `PROXY_TIMEOUT_MS` is an idle timeout on the upstream socket, so a slow but live upstream can take longer than any fixed limit, and the backend already ends a stalled one.
 - Admin host: `encode zstd gzip`, request bodies up to 2 MB. Gateway host: request bodies up to `PROXY_MAX_REQUEST_BYTES`, no compression (proxied bodies pass through as they are). phpMyAdmin: up to 64 MB for imports.
 - Every site drops the `Server` header and writes a JSON access log to stdout, which ends up in the journal (`scripts/logs.sh edge`).
+
+[↑ Back to TOC](#table-of-contents)
+
+## Admin UI security headers
+- **Content Security Policy.** Next sets it per request in `frontend/proxy.ts`, with a fresh nonce for the inline theme script and `'strict-dynamic'` for the app's chunks. The nonce reaches the page in an `X-Nonce` request header; Caddy strips any `X-Nonce` a client sends. Responses that come back without a CSP (API JSON, static files) get a strict fallback from Caddy: `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`.
+- **Violation reports** go to `/csp-report` on the same origin. The frontend logs one line per report (`scripts/logs.sh frontend`, look for `csp-violation`) with only the directive name and the blocked resource's origin or a keyword such as `inline` or `eval`; anything else is logged as `-`. Bodies over 8 KiB are ignored, and logging is rate-limited per client and overall.
+- **Trusted Types** (`require-trusted-types-for 'script'`) is report-only for now. The `default` policy in `frontend/lib/theme.ts` passes only this origin's `/_next/static/` script URLs and returns `null` for anything else, which in report-only mode files a report and lets the page carry on (a `throw` there would break the page even in report-only mode). **When Trusted Types is enforced, change that `return null` to `throw new TypeError(...)`**, so a blocked URL fails with a clear message at the point of use.
+- **Sign-out.** A successful `POST /api/auth/logout` also gets `Clear-Site-Data: "cache"`, which drops this origin's HTTP cache. It does not send `"cookies"` (that clears cookies for the whole registrable domain; the backend already expires its own session cookie) or `"storage"` (that would wipe the saved theme).
+- **Other headers** on the admin host: `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin` and a `Permissions-Policy` that turns off unused browser features, on top of `nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY` on every site.
+- **Error pages.** The app has its own `not-found` and `global-error` pages styled with classes, because Next's built-in ones use inline style attributes that the CSP blocks.
 
 [↑ Back to TOC](#table-of-contents)
 
