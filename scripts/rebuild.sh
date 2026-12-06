@@ -1,40 +1,46 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 UncleJS
-# rebuild.sh — rebuild backend and/or frontend images and restart containers.
+# rebuild.sh — rebuild backend and/or frontend images and restart only those
+# services. The other containers keep running: the units depend on each other
+# with Wants= + After= only (see "Service dependencies" in docs/operations.md).
 # Usage:
 #   scripts/rebuild.sh            # rebuild both
 #   scripts/rebuild.sh backend    # rebuild backend only
 #   scripts/rebuild.sh frontend   # rebuild frontend only
+# Schema changes (new migrations) need scripts/install.sh, which runs them.
 set -euo pipefail
 
 # shellcheck source=scripts/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 TARGET="${1:-both}"
 
-rebuild_backend() {
-  "$ROOT_DIR/scripts/build.sh" backend
-  step "Restarting $(svc backend)"
-  systemctl --user start "$POD_SERVICE" >/dev/null 2>&1 || true
-  systemctl --user restart "$(svc backend)"
-  green "  Backend rebuilt and restarted"
-}
-
-rebuild_frontend() {
-  "$ROOT_DIR/scripts/build.sh" frontend
-  step "Restarting $(svc frontend)"
-  systemctl --user start "$POD_SERVICE" >/dev/null 2>&1 || true
-  systemctl --user restart "$(svc frontend)"
-  green "  Frontend rebuilt and restarted"
+# Rebuild image $1 (build.sh target) and restart its service, then wait for its
+# container's healthcheck.
+rebuild() {
+  local what="$1" ctr="$2"
+  "$ROOT_DIR/scripts/build.sh" "$what"
+  step "Restarting $(svc "$what")"
+  # Starting the pod (if it is down) brings up MariaDB only; the app units
+  # start on their own (StartWithPod=false).
+  systemctl --user start "$POD_SERVICE"
+  systemctl --user restart "$(svc "$what")"
+  wait_healthy "$ctr"
+  green "  ${what^} rebuilt and restarted"
 }
 
 case "$TARGET" in
-  backend)  rebuild_backend  ;;
-  frontend) rebuild_frontend ;;
-  both)     rebuild_backend; rebuild_frontend ;;
-  -h|--help) printf 'Usage: %s [backend|frontend|both]\n' "$0"; exit 0 ;;
+  backend)  rebuild backend "$CTR_BACKEND" ;;
+  frontend) rebuild frontend "$CTR_FRONTEND" ;;
+  both)     rebuild backend "$CTR_BACKEND"; rebuild frontend "$CTR_FRONTEND" ;;
+  -h|--help)
+    printf 'Usage: %s [backend|frontend|both]\n' "$(basename "$0")"
+    printf 'Rebuilds the image(s) and restarts only the matching service(s).\n'
+    printf 'Schema changes need scripts/install.sh (it runs the migrations).\n'
+    printf 'Env: JOB=<slug> selects a job install.\n'
+    exit 0 ;;
   *)
-    printf 'Usage: %s [backend|frontend|both]\n' "$0" >&2
+    printf 'Usage: %s [backend|frontend|both]\n' "$(basename "$0")" >&2
     exit 1
     ;;
 esac

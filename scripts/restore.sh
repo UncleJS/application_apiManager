@@ -66,8 +66,9 @@ if [ "$YES" != "true" ]; then
   if [ "$ans" != "YES" ]; then red "Not confirmed; nothing changed."; exit 1; fi
 fi
 
-# Stopping the backend also stops the frontend and edge (Requires= chain), so
-# remember every app service that was running and start all of them again.
+# A database restore stops every app service (the units only Want each other,
+# so each is stopped by name); remember which ones were running and start
+# those again afterwards.
 APP_SERVICES=("$(svc backend)" "$(svc frontend)" "$(svc edge)" "$(svc phpmyadmin)")
 was_active=()
 for s in "${APP_SERVICES[@]}"; do

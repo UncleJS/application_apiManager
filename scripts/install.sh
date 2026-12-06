@@ -131,6 +131,8 @@ fi
 # Services to restart because something they use changed (filled in below).
 declare -A RESTART=()
 POD_CHANGED=false
+ROOT_RESTARTED=false
+RESTARTED=()   # what this run restarted or stopped, for the summary at the end
 mark() { local s; for s in "$@"; do RESTART["$s"]=1; done; }
 
 # ── .env, runtime env file, secrets ───────────────────────────────────────────
@@ -205,14 +207,15 @@ else
   green "  $SECRET_DB_ROOT (unchanged)"
 fi
 if [ "$root_rotated" = "true" ]; then
-  # The running container still has the old secret mounted. Stop it now (the
-  # app stops with it): "Starting the pod and MariaDB" below brings it back
-  # with the new one. Should this run fail before then, MariaDB stays stopped
-  # and the next run starts it with the new secret, which matches the account.
-  # (A plain restart is not enough: MariaDB is the pod's last container, so
-  # stopping it stops the pod and the start then fails on BindsTo=.)
-  step "Stopping MariaDB to mount the new root password secret"
-  systemctl --user stop "$(svc mariadb)"
+  # The running container still has the old secret mounted, and everything that
+  # runs as root inside it (grants, backup.sh, restore.sh) would fail until it
+  # is re-created. Restart MariaDB, and only MariaDB, right away: the app units
+  # only Want it and the pod outlives it (ExitPolicy=continue). The restart
+  # returns once MariaDB is healthy (Notify=healthy). Should it fail, the next
+  # run finds the container stale (check below) and restarts it then.
+  step "Restarting MariaDB to mount the new root password secret"
+  systemctl --user restart "$(svc mariadb)"
+  ROOT_RESTARTED=true
 fi
 if secret_put "$SECRET_DB_APP" "$(env_get DB_PASSWORD)"; then
   green "  $SECRET_DB_APP (created/updated)"
@@ -236,7 +239,14 @@ fi
 # Restarts follow what each running container actually has mounted, not what
 # this run changed: a secret replaced by an earlier run that failed before its
 # restart is still caught here.
-for c in mariadb backend phpmyadmin; do
+# MariaDB reads the app password only when it initialises an empty data volume
+# (install.sh sets it with ALTER USER after that), so a changed app password
+# restarts the backend alone, not the database.
+if container_secrets_stale "$CTR_MARIADB" "$SECRET_DB_APP"; then
+  green "  $CTR_MARIADB holds an outdated root password secret: will restart"
+  mark "$(svc mariadb)"
+fi
+for c in backend phpmyadmin; do
   if container_secrets_stale "api-manager-$c$SFX"; then
     green "  api-manager-$c$SFX holds an outdated secret: will restart"
     mark "$(svc "$c")"
@@ -298,6 +308,7 @@ if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
 elif [ -f "$pma_dest" ]; then
   # Stop it before its unit goes, or it keeps running with its port published.
   systemctl --user stop "$(svc phpmyadmin)" 2>/dev/null || true
+  RESTARTED+=("$(svc phpmyadmin) (stopped, disabled)")
   rm -f "$pma_dest"
   secret_drop "$SECRET_PMA_BLOWFISH"
   green "  phpMyAdmin stopped and its unit removed (disabled)"
@@ -320,11 +331,20 @@ systemctl --user daemon-reload
 
 # ── build images ──────────────────────────────────────────────────────────────
 image_id() { podman image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
-backend_before="$(image_id "$IMAGE_BACKEND")"
-frontend_before="$(image_id "$IMAGE_FRONTEND")"
-"$ROOT_DIR/scripts/build.sh"
-if [ "$(image_id "$IMAGE_BACKEND")" != "$backend_before" ]; then mark "$(svc backend)"; fi
-if [ "$(image_id "$IMAGE_FRONTEND")" != "$frontend_before" ]; then mark "$(svc frontend)"; fi
+# --if-changed: an image already built from the same files is kept, so a re-run
+# with nothing changed restarts nothing (job builds would make a new ID).
+"$ROOT_DIR/scripts/build.sh" --if-changed
+# Restart a service whose running container was created from another image than
+# the tag now points at, not just when this run built a new one: an image built
+# by an earlier, failed run (or by build.sh on its own) is applied too.
+for c in backend frontend; do
+  ctr="api-manager-$c$SFX"; img="IMAGE_${c^^}"
+  if podman container exists "$ctr" \
+     && [ "$(podman container inspect --format '{{.Image}}' "$ctr")" != "$(image_id "${!img}")" ]; then
+    green "  $ctr runs an older image: will restart"
+    mark "$(svc "$c")"
+  fi
+done
 
 # ── Caddyfile ─────────────────────────────────────────────────────────────────
 step "Rendering the Caddyfile"
@@ -377,19 +397,24 @@ if ! validate_out="$(podman run --rm -i "$CADDY_IMAGE" \
 fi
 
 # ── stop what must restart ────────────────────────────────────────────────────
-# A changed pod unit (published ports) needs the whole pod re-created; other
-# changes restart only the affected services. Stopped services are started
-# again below, in dependency order.
+# A changed pod unit (published ports, exit policy) needs the whole pod
+# re-created. Any other change stops only the services it affects: the units
+# depend on each other with Wants= + After= alone, so stopping one leaves the
+# rest running. Stopped services are started again below (MariaDB first, the
+# backend after the migrations).
 is_active() { systemctl --user is-active --quiet "$1"; }
+if [ "$ROOT_RESTARTED" = "true" ]; then RESTARTED=("$(svc mariadb) (root password)"); fi
 if [ "$POD_CHANGED" = "true" ] && is_active "$POD_SERVICE"; then
   step "Pod unit changed: stopping the pod so it is re-created"
   systemctl --user stop "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)" 2>/dev/null || true
   systemctl --user stop "$POD_SERVICE" || true
+  RESTARTED+=("$POD_SERVICE (and every container in it)")
 else
   for s in "$(svc edge)" "$(svc phpmyadmin)" "$(svc frontend)" "$(svc backend)" "$(svc mariadb)"; do
     if [ -n "${RESTART[$s]-}" ] && is_active "$s"; then
       step "Stopping $s to apply changes"
       systemctl --user stop "$s"
+      RESTARTED+=("$s")
     fi
   done
 fi
@@ -498,6 +523,11 @@ fi
 # ── done ──────────────────────────────────────────────────────────────────────
 green ""
 green "API Manager installed successfully${JOB:+ (job $JOB)}"
+if [ "${#RESTARTED[@]}" -gt 0 ]; then
+  green "  Restarted to apply changes: ${RESTARTED[*]}"
+else
+  green "  Restarted to apply changes: nothing (no running service was affected)"
+fi
 green "  Admin UI + API: https://${ADMIN_HOST}:${WEB_PORT}  (API under /api)"
 green "  Gateway:        https://${GATEWAY_HOST}:${API_PORT}  (proxied APIs only)"
 if [ "$ENABLE_PHPMYADMIN" = "true" ]; then
