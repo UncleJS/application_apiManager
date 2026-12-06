@@ -2,8 +2,10 @@
 # Copyright (C) 2026 UncleJS
 [Unit]
 Description=API Manager - MariaDB
-After=api-manager-pod-pod.service
-Requires=api-manager-pod-pod.service
+# No [Unit] dependencies of its own: Pod= (below) makes Quadlet add BindsTo= and
+# After= on the pod service, the only hard dependency. The app units only
+# Want MariaDB, so restarting it (e.g. to mount a rotated root password) leaves
+# them running.
 
 [Container]
 # MariaDB 11.8 LTS, pinned to a patch tag: bump it by hand to get security patches

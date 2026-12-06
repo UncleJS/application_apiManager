@@ -2,8 +2,11 @@
 # Copyright (C) 2026 UncleJS
 [Unit]
 Description=API Manager - Caddy Edge Proxy
-After=api-manager-frontend.service
-Requires=api-manager-frontend.service
+# Ordering only (Wants= + After=): Caddy starts after the services it proxies,
+# but restarting either of them leaves it running (it answers 502 meanwhile).
+# Pod= adds the only hard dependency (BindsTo= the pod service).
+Wants=api-manager-frontend.service api-manager-backend.service
+After=api-manager-frontend.service api-manager-backend.service
 
 [Container]
 # Caddy 2.11, pinned to a patch tag: bump it by hand to get security patches
@@ -11,6 +14,10 @@ Requires=api-manager-frontend.service
 Image=docker.io/library/caddy:2.11.9
 ContainerName=api-manager-edge
 Pod=api-manager-pod.pod
+# Started on its own (install.sh, start.sh, or default.target at boot), not by
+# the pod: starting the pod brings up MariaDB only, so install.sh can run the
+# migrations before a new backend starts. Still stopped with the pod.
+StartWithPod=false
 # install.sh writes the Caddyfile into the config volume; Caddy only reads it.
 Volume=api-manager-caddy-config.volume:/etc/caddy:ro,Z
 # Internal CA and certificates.

@@ -2,6 +2,13 @@
 # Copyright (C) 2026 UncleJS
 [Pod]
 PodName=api-manager-pod
+# Keep the pod (its infra container and published ports) up while no app
+# container runs. With Quadlet's default (stop) the pod ends when its last
+# container exits, and every container goes with it (Quadlet binds each one to
+# the pod service with BindsTo=): restarting MariaDB on its own, e.g. to mount a
+# rotated root password, then took the whole stack down. Now the pod stops only
+# when its own unit is stopped.
+ExitPolicy=continue
 # Loopback only: the app is never reachable from other hosts on the network.
 PublishPort=127.0.0.1:1100:1100
 PublishPort=127.0.0.1:1101:1101

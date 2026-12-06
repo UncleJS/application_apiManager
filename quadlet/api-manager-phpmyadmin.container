@@ -2,13 +2,19 @@
 # Copyright (C) 2026 UncleJS
 [Unit]
 Description=API Manager - phpMyAdmin (opt-in)
+# Ordering only (Wants= + After=): a MariaDB restart leaves phpMyAdmin running.
+# Pod= adds the only hard dependency (BindsTo= the pod service).
+Wants=api-manager-mariadb.service
 After=api-manager-mariadb.service
-Requires=api-manager-mariadb.service
 
 [Container]
 Image=docker.io/library/phpmyadmin:5.2.3
 ContainerName=api-manager-phpmyadmin
 Pod=api-manager-pod.pod
+# Started on its own (install.sh, start.sh, or default.target at boot), not by
+# the pod: starting the pod brings up MariaDB only, so install.sh can run the
+# migrations before a new backend starts. Still stopped with the pod.
+StartWithPod=false
 # Reached only through Caddy (https://pma.localhost:1102, basic_auth in front).
 # Users then log in with a MariaDB account (phpMyAdmin's cookie login).
 Environment=PMA_HOST=127.0.0.1

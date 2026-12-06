@@ -2,13 +2,24 @@
 # Copyright (C) 2026 UncleJS
 [Unit]
 Description=API Manager - Backend (Elysia/Bun)
+# Wants= + After=: starting the backend starts MariaDB first (After= waits for
+# its Notify=healthy), but restarting or stopping MariaDB leaves the backend
+# running. The backend copes with the database going away: /readyz reports
+# db_unavailable and the pool reconnects once MariaDB is back. Should MariaDB
+# stay down, HealthOnFailure=kill and Restart=always restart the backend, whose
+# start-up polls the database every 2 s. Pod= adds the only hard dependency
+# (BindsTo= the pod service).
+Wants=api-manager-mariadb.service
 After=api-manager-mariadb.service
-Requires=api-manager-mariadb.service
 
 [Container]
 Image=localhost/api-manager-backend:latest
 ContainerName=api-manager-backend
 Pod=api-manager-pod.pod
+# Started on its own (install.sh, start.sh, or default.target at boot), not by
+# the pod: starting the pod brings up MariaDB only, so install.sh can run the
+# migrations before a new backend starts. Still stopped with the pod.
+StartWithPod=false
 # Non-secret settings only: install.sh writes this file from .env with every
 # password key removed. Passwords come from the Secret= lines below.
 EnvironmentFile=__RUNTIME_ENV__
