@@ -1,1 +1,5 @@
 [Volume]
+# MariaDB runs as mysql (999) with no capabilities, so the data dir must be
+# owned by 999 from the start.
+User=999
+Group=999

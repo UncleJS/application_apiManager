@@ -6,4 +6,6 @@ PublishPort=127.0.0.1:1101:1101
 
 # phpMyAdmin is off by default. scripts/install.sh --enable-phpmyadmin (or
 # ENABLE_PHPMYADMIN=true in .env) uncomments this line when it installs the pod.
+# Caddy serves it as https://pma.localhost:1102 behind basic auth. MariaDB's
+# 3306 is never published; containers in the pod reach it on 127.0.0.1:3306.
 #PublishPort=127.0.0.1:1102:1102

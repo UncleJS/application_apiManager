@@ -7,15 +7,26 @@ Requires=api-manager-backend.service
 Image=localhost/api-manager-frontend:latest
 ContainerName=api-manager-frontend
 Pod=api-manager-pod.pod
+DropCapability=ALL
 NoNewPrivileges=true
+# Code is root-owned in the image. Next.js writes only its cache at runtime.
+ReadOnly=true
+Tmpfs=/app/.next/cache:rw,nosuid,nodev,noexec,mode=1777,size=128m
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m
 Memory=512m
-HealthCmd=sh -lc 'IP=$(hostname -i | awk "{print \$1}"); wget -q -O - "http://$IP:3000" >/dev/null'
+PidsLimit=128
+Timezone=UTC
+LogDriver=journald
+HealthCmd=sh -c 'IP=$(hostname -i | awk "{print \$1}"); wget -q -O - "http://$IP:3000" >/dev/null'
 HealthInterval=10s
 HealthTimeout=5s
 HealthRetries=6
+HealthStartPeriod=30s
+HealthOnFailure=kill
 
 [Service]
 Restart=always
+RestartSec=5
 TimeoutStartSec=120
 TimeoutStopSec=30
 
