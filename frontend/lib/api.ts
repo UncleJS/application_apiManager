@@ -1,5 +1,6 @@
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? "/api";
+// The admin API is only reachable same-origin, through the admin host's /api.
+// The backend's CSRF check rejects other origins, so there is no override.
+const API_BASE_URL = "/api";
 
 export type ApiError = { message: string; code?: string };
 
@@ -105,10 +106,13 @@ async function request<T = unknown>(
 ): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
-    credentials: "include",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
       ...(options.headers ?? {}),
+      // Required by the backend CSRF check on every state-changing request,
+      // including body-less POSTs (archive, unarchive, revoke, logout).
+      "X-Requested-With": "XMLHttpRequest",
     },
   });
 
