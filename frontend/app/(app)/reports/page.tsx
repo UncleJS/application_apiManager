@@ -1,13 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   getOrgMonthlyReport, getOrgWeeklyReport,
   getUserMonthlyReport, getUserWeeklyReport,
   type ReportResult,
 } from "@/lib/api";
 import {
-  Button, Card, CardContent, CardHeader, CardTitle, Label, Tabs,
+  Button, Card, CardContent, CardHeader, CardTitle, Label, TabPanel, Tabs,
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui";
 import DateOnlyInput from "@/components/DateOnlyInput";
@@ -48,7 +48,7 @@ function fmtBytes(n: number | undefined): string {
   return `${v.toFixed(1)} ${units[i]}`;
 }
 
-function ReportTable({ report, nameKey }: { report: ReportResult; nameKey: "organization_name" | "username" }) {
+function ReportTable({ report, nameKey, caption }: { report: ReportResult; nameKey: "organization_name" | "username"; caption: string }) {
   return (
     <div className="space-y-2">
       {report.range.start && (
@@ -56,7 +56,7 @@ function ReportTable({ report, nameKey }: { report: ReportResult; nameKey: "orga
           {formatSast(report.range.start)} → {formatSast(report.range.end)}
         </p>
       )}
-      <Table>
+      <Table caption={caption}>
         <TableHeader>
           <TableRow>
             <TableHead>{nameKey === "organization_name" ? "Organisation" : "User"}</TableHead>
@@ -99,6 +99,7 @@ function ReportTable({ report, nameKey }: { report: ReportResult; nameKey: "orga
 
 export default function ReportsPage() {
   const [activeTab, setActiveTab] = useState("orgs-weekly");
+  const idBase = useId();
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [loading, setLoading] = useState(false);
@@ -144,15 +145,15 @@ export default function ReportsPage() {
         <CardContent>
           <div className="flex flex-wrap gap-4 items-end">
             <div className="space-y-1.5">
-              <Label>From</Label>
-              <DateOnlyInput value={from} onChange={setFrom} className="w-40" />
+              <Label htmlFor={`${idBase}-from`}>From</Label>
+              <DateOnlyInput id={`${idBase}-from`} value={from} onChange={setFrom} className="w-40" />
             </div>
             <div className="space-y-1.5">
-              <Label>To</Label>
-              <DateOnlyInput value={to} onChange={setTo} className="w-40" />
+              <Label htmlFor={`${idBase}-to`}>To</Label>
+              <DateOnlyInput id={`${idBase}-to`} value={to} onChange={setTo} className="w-40" />
             </div>
             <Button onClick={() => load()} disabled={loading}>
-              <RefreshCw className={`h-4 w-4 mr-2 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-4 w-4 mr-2 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
               {loading ? "Loading…" : "Load Report"}
             </Button>
           </div>
@@ -160,15 +161,18 @@ export default function ReportsPage() {
       </Card>
 
       <div className="space-y-4">
-        <Tabs tabs={TABS} activeTab={activeTab} onTabChange={handleTabChange} />
-        <Card>
-          <CardContent className="p-0 pt-2">
-            <ReportTable
-              report={report}
-              nameKey={nameKey as "organization_name" | "username"}
-            />
-          </CardContent>
-        </Card>
+        <Tabs tabs={TABS} activeTab={activeTab} onTabChange={handleTabChange} idBase={idBase} label="Report type" />
+        <TabPanel idBase={idBase} activeTab={activeTab}>
+          <Card>
+            <CardContent className="p-0 pt-2">
+              <ReportTable
+                report={report}
+                nameKey={nameKey as "organization_name" | "username"}
+                caption={`${TABS.find((t) => t.id === activeTab)?.label ?? "Report"} report`}
+              />
+            </CardContent>
+          </Card>
+        </TabPanel>
       </div>
     </div>
     </RoleGate>

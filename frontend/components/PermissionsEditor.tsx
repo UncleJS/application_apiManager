@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { assignPermission, getApis, getPermissions, unassignPermission, type ApiRecord } from "@/lib/api";
 
 interface Props {
@@ -14,24 +14,30 @@ export default function PermissionsEditor({ userId, organizationId }: Props) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const pending = useRef(new Set<number>());
+  const idBase = useId();
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const [apiData, permData] = await Promise.all([getApis(), getPermissions(userId)]);
-      setApis(apiData.items.filter((a) => Number(a.organization_id) === Number(organizationId)));
-      setAssigned(permData.items);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load permissions");
-    } finally {
-      setLoading(false);
-    }
-  }, [organizationId, userId]);
-
+  // The parent mounts a new editor per user, so this loads once per subject.
+  // State is set only in the promise callbacks (react-hooks/set-state-in-effect).
   useEffect(() => {
-    load();
-  }, [load]);
+    let active = true;
+    Promise.all([getApis(), getPermissions(userId)]).then(
+      ([apiData, permData]) => {
+        if (!active) return;
+        setApis(apiData.items.filter((a) => Number(a.organization_id) === Number(organizationId)));
+        setAssigned(permData.items);
+        setError("");
+        setLoading(false);
+      },
+      (err: unknown) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : "Failed to load permissions");
+        setLoading(false);
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [organizationId, userId]);
 
   const toggle = async (apiId: number) => {
     if (pending.current.has(apiId)) {
@@ -65,25 +71,30 @@ export default function PermissionsEditor({ userId, organizationId }: Props) {
 
   return (
     <div className="space-y-2">
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
-      <h3 className="text-sm font-semibold">Assigned APIs</h3>
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        {apis.map((api) => (
-          <label
-            key={api.id}
-            className="flex items-center gap-2 rounded-md border border-border bg-input px-3 py-2 text-sm cursor-pointer hover:border-primary/50 transition-colors"
-          >
-            <input
-              type="checkbox"
-              checked={assigned.includes(api.id)}
-              onChange={() => toggle(api.id)}
-              className="accent-primary"
-              aria-label={`Toggle API permission for ${api.name}`}
-            />
-            <span>{api.name}</span>
-          </label>
-        ))}
-      </div>
+      {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+      <fieldset>
+        <legend className="mb-2 text-sm font-semibold">Assigned APIs</legend>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {apis.map((api) => {
+            const checkboxId = `${idBase}-api-${api.id}`;
+            return (
+              <div
+                key={api.id}
+                className="flex items-center gap-2 rounded-md border border-border bg-input px-3 py-2 text-sm hover:border-primary/50 transition-colors"
+              >
+                <input
+                  id={checkboxId}
+                  type="checkbox"
+                  checked={assigned.includes(api.id)}
+                  onChange={() => toggle(api.id)}
+                  className="accent-primary"
+                />
+                <label htmlFor={checkboxId} className="flex-1 cursor-pointer">{api.name}</label>
+              </div>
+            );
+          })}
+        </div>
+      </fieldset>
     </div>
   );
 }

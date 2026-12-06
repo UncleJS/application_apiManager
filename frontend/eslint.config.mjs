@@ -5,10 +5,10 @@ const eslintConfig = defineConfig([
   ...nextVitals,
   {
     rules: {
-      // New in eslint-plugin-react-hooks 7 (pulled in by eslint-config-next 16).
-      // Existing data-loading effects trip it; kept visible as a warning until
-      // those effects are refactored, which is outside the framework upgrade.
-      "react-hooks/set-state-in-effect": "warn",
+      // From eslint-plugin-react-hooks 7. Data loading goes through
+      // lib/useAsyncData (state set only in promise callbacks), so this stays
+      // an error rather than a warning.
+      "react-hooks/set-state-in-effect": "error",
     },
   },
   globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts"]),

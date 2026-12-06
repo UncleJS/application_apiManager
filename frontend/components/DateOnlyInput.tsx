@@ -1,7 +1,7 @@
 "use client";
 
 import { CalendarDays } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -39,12 +39,8 @@ export default function DateOnlyInput({
   const controlled = value !== undefined;
   const displayValue = controlled ? value : internal;
   const pickerValue = isCompleteDateOnlyValue(displayValue) ? displayValue : "";
-
-  useEffect(() => {
-    if (controlled) {
-      setInternal(value ?? "");
-    }
-  }, [controlled, value]);
+  // When controlled, the value prop is shown directly; `internal` is only used
+  // when uncontrolled, so it needs no syncing effect.
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = sanitizeDateOnlyInput(e.target.value);

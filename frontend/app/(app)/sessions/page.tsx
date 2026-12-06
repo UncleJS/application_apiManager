@@ -1,15 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import {
   getOrgs, getSessions, getUsers, revokeSession,
-  type Org, type Session, type User,
+  type Org, type Session,
 } from "@/lib/api";
 import {
   Badge, Button, Card, CardContent, Label, SelectNative,
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+  Table, TableBody, TableCell, TableHead, TableHeader, TableRow, VisuallyHidden,
 } from "@/components/ui";
 import { useAuth } from "@/lib/auth-context";
+import { useAsyncData } from "@/lib/useAsyncData";
 import { formatSast, normalizeRole, parseUtcDate } from "@/lib/utils";
 import { ShieldOff } from "lucide-react";
 import ErrorBanner from "@/components/ErrorBanner";
@@ -28,59 +29,54 @@ export default function SessionsPage() {
   const role = normalizeRole(me?.role ?? me?.role_name ?? "");
   const orgId = me?.organization_id ?? 0;
 
-  const [sessions, setSessions] = useState<Session[]>([]);
-  const [users, setUsers] = useState<User[]>([]);
-  const [orgs, setOrgs] = useState<Org[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const fetchPage = useCallback(async () => {
+    const opts = role === "global_admin" ? {} : { orgId };
+    const [sd, ud, od] = await Promise.all([
+      getSessions(opts),
+      getUsers(),
+      role === "global_admin" ? getOrgs() : Promise.resolve({ items: [] as Org[] }),
+    ]);
+    return { sessions: sd.items, users: ud.items, orgs: od.items };
+  }, [orgId, role]);
+  const { data, error: loadError, loading, reload } = useAsyncData(fetchPage);
+  const [actionError, setActionError] = useState("");
 
   // Filters
   const [filterUserId, setFilterUserId] = useState<number>(0);
   const [filterOrgId, setFilterOrgId] = useState<number>(0);
   const [filterStatus, setFilterStatus] = useState<string>("all");
+  const filterId = useId();
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const opts = role === "global_admin" ? {} : { orgId };
-      const [sd, ud, od] = await Promise.all([
-        getSessions(opts),
-        getUsers(),
-        role === "global_admin" ? getOrgs() : Promise.resolve({ items: [] as Org[] }),
-      ]);
-      setSessions(sd.items);
-      setUsers(ud.items);
-      setOrgs(od.items);
-    } catch (err) {
-      setError(getErrorMessage(err, "Failed to load sessions"));
-    } finally {
-      setLoading(false);
-    }
-  }, [orgId, role]);
+  const users = useMemo(() => data?.users ?? [], [data]);
+  const orgs = useMemo(() => data?.orgs ?? [], [data]);
 
-  useEffect(() => { load(); }, [load]);
+  const retry = () => {
+    setActionError("");
+    void reload();
+  };
 
   const handleRevoke = async (id: number) => {
     if (!confirm("Revoke this session?")) return;
-    setError("");
+    setActionError("");
     try {
       await revokeSession(id);
-      await load();
+      await reload();
     } catch (err) {
-      setError(getErrorMessage(err, "Failed to revoke session"));
+      setActionError(getErrorMessage(err, "Failed to revoke session"));
     }
   };
 
+  const error = actionError || (loadError ? getErrorMessage(loadError, "Failed to load sessions") : "");
+
   const filtered = useMemo(() => {
-    return sessions.filter((s) => {
+    return (data?.sessions ?? []).filter((s: Session) => {
       if (filterUserId && Number(s.user_id) !== Number(filterUserId)) return false;
       if (filterOrgId && Number(s.organization_id) !== Number(filterOrgId)) return false;
       const status = getSessionStatus(s);
       if (filterStatus !== "all" && status !== filterStatus) return false;
       return true;
     });
-  }, [sessions, filterUserId, filterOrgId, filterStatus]);
+  }, [data, filterUserId, filterOrgId, filterStatus]);
 
   const visibleOrgs = role === "global_admin" ? orgs : orgs.filter((o) => Number(o.id) === Number(orgId));
 
@@ -89,14 +85,15 @@ export default function SessionsPage() {
     <div className="space-y-6">
       <h1 className="text-2xl font-semibold">Sessions</h1>
 
-      {error ? <ErrorBanner message={error} onRetry={load} /> : null}
+      {error ? <ErrorBanner message={error} onRetry={retry} /> : null}
 
       {/* Filters */}
-      <div className="flex flex-wrap gap-4 items-end">
+      <search className="flex flex-wrap gap-4 items-end" aria-label="Filter sessions">
         {role === "global_admin" && (
           <div className="space-y-1.5">
-            <Label>Organisation</Label>
+            <Label htmlFor={`${filterId}-org`}>Organisation</Label>
             <SelectNative
+              id={`${filterId}-org`}
               className="w-44"
               value={filterOrgId}
               onChange={(e) => setFilterOrgId(Number(e.target.value))}
@@ -107,8 +104,9 @@ export default function SessionsPage() {
           </div>
         )}
         <div className="space-y-1.5">
-          <Label>User</Label>
+          <Label htmlFor={`${filterId}-user`}>User</Label>
           <SelectNative
+            id={`${filterId}-user`}
             className="w-44"
             value={filterUserId}
             onChange={(e) => setFilterUserId(Number(e.target.value))}
@@ -118,8 +116,9 @@ export default function SessionsPage() {
           </SelectNative>
         </div>
         <div className="space-y-1.5">
-          <Label>Status</Label>
+          <Label htmlFor={`${filterId}-status`}>Status</Label>
           <SelectNative
+            id={`${filterId}-status`}
             className="w-36"
             value={filterStatus}
             onChange={(e) => setFilterStatus(e.target.value)}
@@ -130,11 +129,11 @@ export default function SessionsPage() {
             <option value="expired">Expired</option>
           </SelectNative>
         </div>
-      </div>
+      </search>
 
       <Card>
         <CardContent className="p-0">
-          <Table>
+          <Table caption="Sessions">
             <TableHeader>
               <TableRow>
                 <TableHead>User</TableHead>
@@ -144,7 +143,7 @@ export default function SessionsPage() {
                 <TableHead>Last Active (SAST)</TableHead>
                 <TableHead>Expires (SAST)</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead />
+                <TableHead><VisuallyHidden>Actions</VisuallyHidden></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -178,8 +177,8 @@ export default function SessionsPage() {
                           size="sm"
                           onClick={() => handleRevoke(s.id)}
                         >
-                          <ShieldOff className="h-3.5 w-3.5 mr-1" />
-                          Revoke
+                          <ShieldOff className="h-3.5 w-3.5 mr-1" aria-hidden="true" />
+                          Revoke<VisuallyHidden> session of {s.username} created {formatSast(s.created_at_utc)}</VisuallyHidden>
                         </Button>
                       )}
                     </TableCell>
