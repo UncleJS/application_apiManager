@@ -160,7 +160,11 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       if (needsRehash(user.password_hash)) {
         try {
           const upgraded = await hashPassword(body.password);
-          await db.execute(sql`UPDATE users SET password_hash = ${upgraded} WHERE id = ${user.id}`);
+          // Only if the hash is still the one just verified, so a password
+          // changed meanwhile is never overwritten with the old one.
+          await db.execute(
+            sql`UPDATE users SET password_hash = ${upgraded}, updated_at_utc = ${nowUtc()} WHERE id = ${user.id} AND password_hash = ${user.password_hash}`
+          );
         } catch (error) {
           console.warn("password rehash failed:", error instanceof Error ? error.message : error);
         }

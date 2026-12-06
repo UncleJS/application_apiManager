@@ -36,7 +36,7 @@ const HASHES = {
   zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
 };
 
-type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; nextSession: number };
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number };
 let state: State;
 
 function resetState() {
@@ -49,6 +49,7 @@ function resetState() {
     sessions: [],
     audits: [],
     auditMeta: [],
+    rehashes: 0,
     nextSession: 100
   };
 }
@@ -106,8 +107,13 @@ function run(rawSql: string, params: unknown[]): unknown {
     u.must_change_password = 0;
     return { affectedRows: 1 };
   }
-  if (s === "UPDATE users SET password_hash = ? WHERE id = ?") {
-    userById(params[1])!.password_hash = String(params[0]);
+  if (s === "UPDATE users SET password_hash = ?, updated_at_utc = ? WHERE id = ? AND password_hash = ?") {
+    state.rehashes += 1;
+    const u = userById(params[2]);
+    if (!u || u.password_hash !== String(params[3])) {
+      return { affectedRows: 0 };
+    }
+    u.password_hash = String(params[0]);
     return { affectedRows: 1 };
   }
   if (s === "SELECT id FROM audit_actions WHERE code = ?") {
@@ -402,6 +408,7 @@ describe("passwords longer than 72 bytes from before the limit", () => {
     expect(first.status).toBe(200);
     const stored = state.users.find((u) => u.id === 9)!.password_hash;
     expect(stored.startsWith("$2b$12$")).toBe(true);
+    expect(state.rehashes).toBe(1);
     expect((await login("legacy", LONG)).status).toBe(200);
     expect((await login("legacy", LONG.slice(0, 20))).status).toBe(401);
   });
@@ -432,5 +439,6 @@ describe("bcrypt rehash", () => {
     state.users[1].password_hash = hash;
     expect((await login("ada", PASSWORDS.ada)).status).toBe(200);
     expect(state.users[1].password_hash).toBe(hash);
+    expect(state.rehashes).toBe(0);
   });
 });

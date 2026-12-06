@@ -154,6 +154,8 @@ export const ALL_LIMIT_SCOPES: readonly LimitScope[] = ["ip_user", "ip", "accoun
 
 // How long a successful login keeps its address+username pair trusted.
 const TRUSTED_PAIR_MS = 30 * 24 * 60 * MINUTE;
+// Most trusted addresses one username keeps; the oldest is dropped first.
+export const MAX_TRUSTED_PER_USER = 10;
 
 export class LoginLimiter {
   private readonly tables: Record<LimitScope, LimitTable>;
@@ -161,6 +163,9 @@ export class LoginLimiter {
   // pair skips the account scope, so an attacker who locks an account from
   // elsewhere cannot keep its owner out.
   private readonly trusted = new Map<string, number>();
+  // Trusted pair keys per username, oldest first. Capped, so one account
+  // logging in from many addresses cannot push other users' pairs out.
+  private readonly trustedByUser = new Map<string, string[]>();
   private readonly maxEntries: number;
 
   constructor(options: { policies?: Partial<Record<LimitScope, LimitPolicy>>; maxEntries?: number } = {}) {
@@ -188,10 +193,27 @@ export class LoginLimiter {
       return false;
     }
     if (expires <= now) {
-      this.trusted.delete(key);
+      this.dropTrusted(key);
       return false;
     }
     return true;
+  }
+
+  /** Pair keys are `${address}\n${user}`; addresses never contain a newline. */
+  private dropTrusted(pairKey: string): void {
+    this.trusted.delete(pairKey);
+    const user = pairKey.slice(pairKey.indexOf("\n") + 1);
+    const list = this.trustedByUser.get(user);
+    if (!list) {
+      return;
+    }
+    const index = list.indexOf(pairKey);
+    if (index >= 0) {
+      list.splice(index, 1);
+    }
+    if (list.length === 0) {
+      this.trustedByUser.delete(user);
+    }
   }
 
   private scopesFor(ip: string, username: string, now: number, scopes: readonly LimitScope[]): LimitScope[] {
@@ -244,15 +266,22 @@ export class LoginLimiter {
     const keys = this.keys(ip, username);
     this.tables.ip_user.clearFailures(keys.ip_user);
     this.tables.account.clearFailures(keys.account);
-    this.trusted.delete(keys.ip_user);
+    this.dropTrusted(keys.ip_user);
+    const mine = this.trustedByUser.get(keys.account) ?? [];
+    if (mine.length >= MAX_TRUSTED_PER_USER) {
+      this.dropTrusted(mine[0]);
+    }
     if (this.trusted.size >= this.maxEntries) {
       // Map order is oldest first.
       const oldest = this.trusted.keys().next().value;
       if (oldest !== undefined) {
-        this.trusted.delete(oldest);
+        this.dropTrusted(oldest);
       }
     }
     this.trusted.set(keys.ip_user, now + TRUSTED_PAIR_MS);
+    const list = this.trustedByUser.get(keys.account) ?? [];
+    list.push(keys.ip_user);
+    this.trustedByUser.set(keys.account, list);
   }
 
   sweep(now = Date.now()): void {
@@ -261,7 +290,7 @@ export class LoginLimiter {
     }
     for (const [key, expires] of this.trusted) {
       if (expires <= now) {
-        this.trusted.delete(key);
+        this.dropTrusted(key);
       }
     }
   }
@@ -279,6 +308,7 @@ export class LoginLimiter {
       table.clear();
     }
     this.trusted.clear();
+    this.trustedByUser.clear();
   }
 }
 

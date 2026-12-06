@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_LOGIN_POLICIES, LoginLimiter, loginClientIp } from "./loginLimit";
+import { DEFAULT_LOGIN_POLICIES, LoginLimiter, loginClientIp, MAX_TRUSTED_PER_USER } from "./loginLimit";
 import { ipLimitKey } from "./clientIp";
 
 const MINUTE = 60_000;
@@ -201,6 +201,29 @@ describe("login limiter: trusted pairs", () => {
     expect(limiter.trustedSize).toBe(5);
     expect(limiter.isTrusted("198.51.100.19", "Ada", T0)).toBe(true);
     expect(limiter.isTrusted("198.51.100.0", "Ada", T0)).toBe(false);
+  });
+
+  test("one account logging in from many addresses keeps only its newest few", () => {
+    const limiter = new LoginLimiter({ maxEntries: 100 });
+    limiter.recordSuccess("203.0.113.5", "victim", T0);
+    for (let index = 0; index < 500; index += 1) {
+      limiter.recordSuccess(`2001:db8:${index.toString(16)}::1`, "insider", T0 + 1);
+    }
+    expect(limiter.trustedSize).toBe(MAX_TRUSTED_PER_USER + 1);
+    expect(limiter.isTrusted("203.0.113.5", "victim", T0 + 2)).toBe(true);
+    expect(limiter.isTrusted("2001:db8:1f3::1", "insider", T0 + 2)).toBe(true);
+    expect(limiter.isTrusted("2001:db8:0::1", "insider", T0 + 2)).toBe(false);
+  });
+
+  test("logging in again from a trusted address does not use up the per-user allowance", () => {
+    const limiter = new LoginLimiter();
+    for (let round = 0; round < 3; round += 1) {
+      for (let index = 0; index < MAX_TRUSTED_PER_USER; index += 1) {
+        limiter.recordSuccess(`198.51.100.${index}`, "Ada", T0 + round);
+      }
+    }
+    expect(limiter.trustedSize).toBe(MAX_TRUSTED_PER_USER);
+    expect(limiter.isTrusted("198.51.100.0", "Ada", T0 + 5)).toBe(true);
   });
 });
 
