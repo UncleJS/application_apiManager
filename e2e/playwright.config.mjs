@@ -1,0 +1,23 @@
+// Playwright config for the e2e suite. Run it with e2e/run.sh, which starts a
+// throwaway Playwright container inside the app's pod.
+import { defineConfig } from "@playwright/test";
+
+export default defineConfig({
+  testDir: ".",
+  testMatch: /.*\.spec\.mjs$/,
+  // One install, one bootstrap admin: the specs change shared state in order.
+  workers: 1,
+  fullyParallel: false,
+  retries: 0,
+  timeout: 90_000,
+  reporter: [["list"]],
+  use: {
+    baseURL: process.env.E2E_BASE_URL,
+    // Caddy's internal CA is not trusted inside the container.
+    ignoreHTTPSErrors: true,
+    // en-US and a non-UTC zone, so any locale date format would show up.
+    locale: "en-US",
+    timezoneId: "America/New_York",
+    trace: "off",
+  },
+});
