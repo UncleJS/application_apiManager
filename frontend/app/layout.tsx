@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import { THEME_PRE_PAINT_SCRIPT } from "@/lib/theme";
+import { THEME_PRE_PAINT_SCRIPT, TRUSTED_TYPES_POLICY_SCRIPT } from "@/lib/theme";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -20,7 +20,10 @@ export default async function RootLayout({ children }: { children: React.ReactNo
     <html lang="en" data-theme="dark" suppressHydrationWarning>
       <head>
         <meta name="color-scheme" content="dark light" />
-        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_PRE_PAINT_SCRIPT }} />
+        <script
+          nonce={nonce}
+          dangerouslySetInnerHTML={{ __html: `${TRUSTED_TYPES_POLICY_SCRIPT}\n${THEME_PRE_PAINT_SCRIPT}` }}
+        />
       </head>
       <body className="bg-background text-foreground antialiased">{children}</body>
     </html>

@@ -14,6 +14,20 @@ export const THEME_PRE_PAINT_SCRIPT =
   `try{var t=localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)});` +
   `if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}`;
 
+/**
+ * Trusted Types "default" policy, created before any app code runs. Next's
+ * chunk loader assigns script URLs (script.src / setAttribute("src")); the
+ * policy lets through only this origin's /_next/static/ scripts and rejects
+ * everything else, and there is no HTML or script-text conversion at all. It
+ * keeps require-trusted-types-for (report-only for now, see proxy.ts) quiet
+ * for the app's own behaviour, so any report that arrives is worth a look.
+ */
+export const TRUSTED_TYPES_POLICY_SCRIPT =
+  `try{if(window.trustedTypes&&trustedTypes.createPolicy)trustedTypes.createPolicy("default",{` +
+  `createScriptURL:function(u){var x=new URL(u,location.href);` +
+  `if(x.origin===location.origin&&x.pathname.indexOf("/_next/static/")===0)return u;` +
+  `throw new TypeError("Blocked script URL")}})}catch(e){}`;
+
 export function readTheme(): Theme {
   if (typeof document === "undefined") return DEFAULT_THEME;
   return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
