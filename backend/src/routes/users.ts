@@ -1,7 +1,8 @@
 import { Elysia, t } from "elysia";
 import { db } from "../db/client";
 import { sql } from "drizzle-orm";
-import { hashPassword } from "../auth";
+import { hashPassword, MAX_PASSWORD_BYTES, MIN_PASSWORD_LENGTH, passwordTooLong } from "../auth";
+import { normalizeRole } from "../middleware/authenticate";
 import { revokeSessionsForUser } from "../sessions";
 import { resolveListLimit } from "../utils/listLimit";
 import { buildError } from "../utils/errors";
@@ -33,6 +34,9 @@ async function getRoleName(roleId: number): Promise<string | null> {
 }
 
 const RoleId = t.Integer({ minimum: 1 });
+const Id = t.Integer({ minimum: 1 });
+// users.username is VARCHAR(120).
+const USERNAME_MAX = 120;
 
 function isDuplicateEntryError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ER_DUP_ENTRY";
@@ -73,6 +77,9 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       const roleCheck = checkRoleAssignment(authUser, await getRoleName(body.roleId));
       if (roleCheck) { set.status = roleCheck.status; return roleCheck.error; }
 
+      const tooLong = passwordTooLong(body.password);
+      if (tooLong) { set.status = 400; return buildError("PASSWORD_TOO_LONG", tooLong); }
+
       const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'active'`);
       const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
       const now = nowUtc();
@@ -106,9 +113,9 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     },
     {
       body: t.Object({
-        username: t.String({ minLength: 2 }),
-        password: t.String({ minLength: 12 }),
-        organizationId: t.Number(),
+        username: t.String({ minLength: 2, maxLength: USERNAME_MAX }),
+        password: t.String({ minLength: MIN_PASSWORD_LENGTH, maxLength: MAX_PASSWORD_BYTES }),
+        organizationId: Id,
         roleId: RoleId
       }),
       response: { 201: IdResponse, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
@@ -148,6 +155,28 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         if (roleCheck) { set.status = roleCheck.status; return roleCheck.error; }
       }
 
+      if (body.password) {
+        const tooLong = passwordTooLong(body.password);
+        if (tooLong) { set.status = 400; return buildError("PASSWORD_TOO_LONG", tooLong); }
+      }
+
+      // Changes that must end the user's open sessions: a new role (the session
+      // would keep acting with the old one until it expired), a move to another
+      // org, or archiving through the status field. The UI resubmits roleId and
+      // statusId on every edit, so compare against the current values.
+      let roleChanged = false;
+      if (body.roleId !== undefined) {
+        const newRole = await getRoleName(body.roleId);
+        roleChanged = normalizeRole(newRole) !== normalizeRole(target.role);
+      }
+      const orgChanged = body.organizationId !== undefined && body.organizationId !== target.organization_id;
+      let archivedByStatus = false;
+      if (body.statusId !== undefined) {
+        const archivedRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'archived'`);
+        const archivedId = (archivedRows[0] as unknown as { id: number }[])[0]?.id;
+        archivedByStatus = archivedId !== undefined && Number(archivedId) === body.statusId;
+      }
+
       const updates: string[] = [];
       const values: QueryValue[] = [];
       if (body.username) { updates.push("username = ?"); values.push(body.username); }
@@ -174,7 +203,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         }
         throw error;
       }
-      if (passwordChanged) {
+      if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
         await revokeSessionsForUser(userId);
       }
 
@@ -184,18 +213,21 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         actionCode: "USER_UPDATE",
         entityName: "user",
         entityId: userId,
-        metadata: body as Record<string, unknown>,
+        metadata: {
+          ...(body as Record<string, unknown>),
+          sessionsRevoked: passwordChanged || roleChanged || orgChanged || archivedByStatus
+        },
         createdAtUtc: nowUtc()
       });
       return { ok: true };
     },
     {
       body: t.Object({
-        username: t.Optional(t.String({ minLength: 2 })),
-        password: t.Optional(t.String({ minLength: 12 })),
-        organizationId: t.Optional(t.Number()),
+        username: t.Optional(t.String({ minLength: 2, maxLength: USERNAME_MAX })),
+        password: t.Optional(t.String({ minLength: MIN_PASSWORD_LENGTH, maxLength: MAX_PASSWORD_BYTES })),
+        organizationId: t.Optional(Id),
         roleId: t.Optional(RoleId),
-        statusId: t.Optional(t.Number())
+        statusId: t.Optional(Id)
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors }
     }
@@ -217,13 +249,14 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();
     await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_at_utc = ${now} WHERE id = ${userId}`);
+    await revokeSessionsForUser(userId);
     await logAudit({
       organizationId: targetOrganizationId,
       userId: authUser.id,
       actionCode: "USER_ARCHIVE",
       entityName: "user",
       entityId: userId,
-      metadata: {},
+      metadata: { sessionsRevoked: true },
       createdAtUtc: now
     });
     return { ok: true };

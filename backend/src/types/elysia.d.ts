@@ -6,6 +6,7 @@ declare module "elysia" {
     derive: SingletonBase["derive"] & {
       authUser: AuthUser | null;
       _authError: ErrorPayload | null;
+      _authStatus?: number;
     };
   }
 }

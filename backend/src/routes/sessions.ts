@@ -2,6 +2,7 @@ import { Elysia } from "elysia";
 import { checkUserManagement, type TargetUser } from "../authz";
 import { buildError } from "../utils/errors";
 import { revokeSession } from "../sessions";
+import { logSecurityEvent } from "../logging";
 import { requireRole } from "../middleware/requireRole";
 import { query as dbQuery, type QueryValue } from "../db/index";
 import { serializeUtcFields } from "../utils/datetime";
@@ -110,5 +111,13 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     if (manageError) { set.status = manageError.status; return manageError.error; }
 
     await revokeSession(sessionId);
+    await logSecurityEvent({
+      organizationId: data[0].organization_id,
+      userId: authUser.id,
+      actionCode: "SESSION_REVOKE",
+      entityName: "session",
+      entityId: sessionId,
+      metadata: { sessionId, sessionUserId: data[0].id }
+    });
     return { ok: true };
   }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } });

@@ -8,6 +8,7 @@ import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
 import { query, type QueryValue } from "../db/index";
 import { resolveListLimit } from "../utils/listLimit";
+import { revokeSessionsForOrg } from "../sessions";
 import type { ProtectedContext } from "../types/http";
 import { OrgList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -86,7 +87,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       return { id: createdId };
     },
     {
-      body: t.Object({ name: t.String({ minLength: 2 }) }),
+      body: t.Object({ name: t.String({ minLength: 2, maxLength: 120 }) }),
       response: { 201: IdResponse, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
     }
   )
@@ -120,6 +121,11 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
         throw error;
       }
 
+      // Archiving through PUT signs the org's users out, like POST /:id/archive.
+      if (body.statusId && body.statusId === (await getStatusId("archived"))) {
+        await revokeSessionsForOrg(orgId);
+      }
+
       await logAudit({
         organizationId: orgId,
         userId: authUser.id,
@@ -133,8 +139,8 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     },
     {
       body: t.Object({
-        name: t.Optional(t.String({ minLength: 2 })),
-        statusId: t.Optional(t.Number())
+        name: t.Optional(t.String({ minLength: 2, maxLength: 120 })),
+        statusId: t.Optional(t.Integer({ minimum: 1 }))
       }),
       response: { 200: OkResponse, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
     }
@@ -149,13 +155,15 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     const statusId = await getStatusId("archived");
     const now = nowUtc();
     await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_at_utc = ${now} WHERE id = ${orgId}`);
+    // Users of an archived org cannot log in; end the sessions they already have.
+    await revokeSessionsForOrg(orgId);
     await logAudit({
       organizationId: orgId,
       userId: authUser.id,
       actionCode: "ORG_ARCHIVE",
       entityName: "org",
       entityId: orgId,
-      metadata: {},
+      metadata: { sessionsRevoked: true },
       createdAtUtc: now
     });
     return { ok: true };
