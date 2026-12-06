@@ -196,7 +196,7 @@ Stops the install and removes everything it created to build and run. Without `J
 2. Removes the containers (including the one-shot migrate, seed, backup and scan containers and build containers from the repo images), the pod and its infra container
 3. Removes the images the repo built (backend, migrate, frontend, dev) and their build layers (every layer carries the `app=api-manager[-<slug>]` label; unlabelled parents from older builds are removed too)
 4. Removes the third-party base images (`oven/bun`, `mariadb`, `caddy`, `phpmyadmin`, `busybox`, `aquasec/trivy`, plus older tags) unless a container or another Quadlet unit still uses them; it says which ones it kept and why. The rootless `localhost/podman-pause` image, if present, is removed only when no pod is left
-5. Removes the Podman secrets (`api-manager-db-root-pw`, `-db-app-pw`, `-db-migrate-pw`, `-bootstrap-pw`, `-pma-blowfish`), the Trivy cache volume and the state file `.env.runtime`. `.env` stays in the checkout: it is the source the secrets are made from
+5. Removes the Podman secrets (`api-manager-db-root-pw`, `-db-app-pw`, `-db-migrate-pw`, `-bootstrap-pw`, `-pma-blowfish`), the Trivy cache volume and the state file `.env.runtime`. `.env` stays in the checkout: it is the source the secrets are made from. With `--purge`, it also deletes `e2e/.last-admin-password` (the e2e suite's admin password, which matches the deleted database); without `--purge` it keeps the file and says so
 6. Checks for leftovers filtered to this install's exact names and exits non-zero if anything that should be gone remains. It also points out leftover build containers, an enabled linger, and untagged images without a repo label (for example stages of builds made before every layer was labelled), which it does not delete because they cannot be tied to this repo
 
 **Kept by default:** named volumes (database, Caddy data, backups) and the Quadlet units in `~/.config/containers/systemd/`, unless the flags below are given. The script lists what it kept.
@@ -212,7 +212,7 @@ JOB=<slug> PORT_OFFSET=<n> scripts/uninstall.sh --purge --remove-quadlets   # a 
 
 | Flag | Effect |
 |------|--------|
-| `--purge` | Also delete the named volumes and their data, including every backup. Without `JOB` you must type `YES` |
+| `--purge` | Also delete the named volumes and their data, including every backup, and `e2e/.last-admin-password`. Without `JOB` you must type `YES` |
 | `--remove-quadlets` | Also remove the install's Quadlet units and run `daemon-reload` |
 | `-h`, `--help` | Show usage |
 

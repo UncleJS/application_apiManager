@@ -10,7 +10,9 @@
 # cache volume, and leftover state files (.env.runtime). Named volumes (DB,
 # Caddy, backups) and Quadlet units are kept; .env stays in the checkout.
 #   --purge            also delete the named volumes, incl. the backups volume
-#                      (without JOB: type YES to confirm)
+#                      (without JOB: type YES to confirm), and the e2e suite's
+#                      saved admin password (e2e/.last-admin-password), which
+#                      is only useful while the database it was set in exists
 #   --remove-quadlets  also delete the Quadlet units from ~/.config/containers/systemd
 # Finally it checks for leftovers, filtered to this install's exact names, and
 # exits non-zero if anything that should be gone is still there.
@@ -34,7 +36,8 @@ for arg in "$@"; do
       printf 'Quadlet units unless asked:\n'
       printf '  --purge             Also delete the named volumes and their data: database,\n'
       printf '                      Caddy CA/certs and the backups volume (all backups)\n'
-      printf '                      (main install: asks you to type YES)\n'
+      printf '                      (main install: asks you to type YES), and the e2e\n'
+      printf '                      saved admin password (e2e/.last-admin-password)\n'
       printf '  --remove-quadlets   Also remove the Quadlet units and run daemon-reload\n'
       printf 'Env: JOB=<slug> acts only on that job install (no prompt for --purge).\n'
       printf 'Exits non-zero if leftovers remain after removal.\n'
@@ -79,6 +82,9 @@ for unit in "$QUADLET_DIR"/*; do units+=("$(unit_dest "$unit")"); done
 for v in "${LEGACY_VOLUMES[@]}"; do units+=("$SYSTEMD_DIR/$v.volume"); done
 # Derived runtime env file, and the host copy of the env file older installs wrote.
 state_files=("$RUNTIME_ENV_FILE" "$SYSTEMD_DIR/api-manager$SFX.env")
+# The e2e suite's saved admin password (e2e/run.sh): it matches the database,
+# so it goes only with the volumes (--purge).
+E2E_PW_FILE="$ROOT_DIR/e2e/.last-admin-password"
 
 # Print the lines of stdin that exactly match one of the arguments.
 only() { grep -Fx -f <(printf '%s\n' "$@") || true; }
@@ -204,6 +210,7 @@ if [ "$PURGE" = "true" ]; then
     fi
   done
   green "  the backups volume ($BACKUP_VOLUME) and every backup in it are gone"
+  if [ -e "$E2E_PW_FILE" ]; then rm -f "$E2E_PW_FILE" && green "  removed $E2E_PW_FILE (e2e admin password)"; fi
 fi
 
 # ── Quadlet units ─────────────────────────────────────────────────────────────
@@ -241,8 +248,10 @@ present_vols="$(podman volume ls --format '{{.Name}}' | only "${vol_names[@]}" |
 present_units="$(for u in "${units[@]}"; do if [ -e "$u" ]; then basename "$u"; fi; done | words)"
 if [ "$PURGE" = "true" ]; then
   report volumes "$present_vols"
-elif [ -n "$present_vols" ]; then
-  yellow "  kept volumes (use --purge to delete): $present_vols"
+  report "e2e admin password file" "$(if [ -e "$E2E_PW_FILE" ]; then printf '%s\n' "$E2E_PW_FILE"; fi | words)"
+else
+  if [ -n "$present_vols" ]; then yellow "  kept volumes (use --purge to delete): $present_vols"; fi
+  if [ -e "$E2E_PW_FILE" ]; then yellow "  kept $E2E_PW_FILE: the admin password in the kept database (use --purge to delete)"; fi
 fi
 if [ "$REMOVE_QUADLETS" = "true" ]; then
   report units "$present_units"
