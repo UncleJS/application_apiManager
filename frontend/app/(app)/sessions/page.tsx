@@ -11,7 +11,8 @@ import {
 } from "@/components/ui";
 import { useAuth } from "@/lib/auth-context";
 import { useAsyncData } from "@/lib/useAsyncData";
-import { formatSast, normalizeRole, parseUtcDate } from "@/lib/utils";
+import { normalizeRole } from "@/lib/utils";
+import { formatLocalDateTime, formatUtcOffset, parseApiUtc } from "@/lib/datetime";
 import { ShieldOff } from "lucide-react";
 import ErrorBanner from "@/components/ErrorBanner";
 import RoleGate from "@/components/RoleGate";
@@ -19,7 +20,7 @@ import { getErrorMessage } from "@/lib/page-utils";
 
 function getSessionStatus(s: Session): "active" | "revoked" | "expired" {
   if (s.revoked_at_utc) return "revoked";
-  const expiresAt = parseUtcDate(s.expires_at_utc);
+  const expiresAt = parseApiUtc(s.expires_at_utc);
   if (expiresAt && expiresAt < new Date()) return "expired";
   return "active";
 }
@@ -133,15 +134,16 @@ export default function SessionsPage() {
 
       <Card>
         <CardContent className="p-0">
+          <p className="px-4 pt-3 text-xs text-foreground/70">Times are in your local time ({formatUtcOffset()}).</p>
           <Table caption="Sessions">
             <TableHeader>
               <TableRow>
                 <TableHead>User</TableHead>
                 <TableHead>Organisation</TableHead>
                 <TableHead>IP</TableHead>
-                <TableHead>Created (SAST)</TableHead>
-                <TableHead>Last Active (SAST)</TableHead>
-                <TableHead>Expires (SAST)</TableHead>
+                <TableHead>Created</TableHead>
+                <TableHead>Last Active</TableHead>
+                <TableHead>Expires</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead><VisuallyHidden>Actions</VisuallyHidden></TableHead>
               </TableRow>
@@ -160,9 +162,9 @@ export default function SessionsPage() {
                     <TableCell className="font-medium">{s.username}</TableCell>
                     <TableCell>{s.organization_name}</TableCell>
                     <TableCell className="font-mono text-xs text-foreground/70">{s.client_ip ?? "—"}</TableCell>
-                    <TableCell className="font-mono text-xs">{formatSast(s.created_at_utc)}</TableCell>
-                    <TableCell className="font-mono text-xs">{formatSast(s.last_activity_utc)}</TableCell>
-                    <TableCell className="font-mono text-xs">{formatSast(s.expires_at_utc)}</TableCell>
+                    <TableCell className="font-mono text-xs">{formatLocalDateTime(s.created_at_utc)}</TableCell>
+                    <TableCell className="font-mono text-xs">{formatLocalDateTime(s.last_activity_utc)}</TableCell>
+                    <TableCell className="font-mono text-xs">{formatLocalDateTime(s.expires_at_utc)}</TableCell>
                     <TableCell>
                       <Badge
                         variant={status === "active" ? "success" : status === "revoked" ? "destructive" : "secondary"}
@@ -178,7 +180,7 @@ export default function SessionsPage() {
                           onClick={() => handleRevoke(s.id)}
                         >
                           <ShieldOff className="h-3.5 w-3.5 mr-1" aria-hidden="true" />
-                          Revoke<VisuallyHidden> session of {s.username} created {formatSast(s.created_at_utc)}</VisuallyHidden>
+                          Revoke<VisuallyHidden> session of {s.username} created {formatLocalDateTime(s.created_at_utc)}</VisuallyHidden>
                         </Button>
                       )}
                     </TableCell>

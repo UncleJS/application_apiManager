@@ -14,7 +14,8 @@ import DateOnlyInput from "@/components/DateOnlyInput";
 import { RefreshCw } from "lucide-react";
 import ErrorBanner from "@/components/ErrorBanner";
 import { getErrorMessage } from "@/lib/page-utils";
-import { formatSast } from "@/lib/utils";
+import { formatCount } from "@/lib/utils";
+import { defaultReportDays, formatLocalDateTime, formatUtcOffset, localDateRangeToUtc } from "@/lib/datetime";
 import RoleGate from "@/components/RoleGate";
 
 const TABS = [
@@ -36,7 +37,7 @@ const EMPTY: ReportResult = {
 
 function fmt(n: number | undefined): string {
   if (n === undefined || n === null) return "0";
-  return n.toLocaleString();
+  return formatCount(n);
 }
 
 function fmtBytes(n: number | undefined): string {
@@ -53,7 +54,8 @@ function ReportTable({ report, nameKey, caption }: { report: ReportResult; nameK
     <div className="space-y-2">
       {report.range.start && (
         <p className="text-xs text-foreground/70">
-          {formatSast(report.range.start)} → {formatSast(report.range.end)}
+          {formatLocalDateTime(report.range.start)} to {formatLocalDateTime(report.range.end)}{" "}
+          ({formatUtcOffset(new Date(report.range.start))}, your local time)
         </p>
       )}
       <Table caption={caption}>
@@ -76,7 +78,7 @@ function ReportTable({ report, nameKey, caption }: { report: ReportResult; nameK
             <TableRow key={i}>
               <TableCell>{(row as Record<string, unknown>)[nameKey] as string ?? "—"}</TableCell>
               <TableCell className="text-right text-primary font-mono">{fmt(row.allowed_count)}</TableCell>
-              <TableCell className="text-right text-red-400 font-mono">{fmt(row.denied_count)}</TableCell>
+              <TableCell className="text-right text-destructive font-mono">{fmt(row.denied_count)}</TableCell>
               <TableCell className="text-right font-mono">{fmt(row.total_count)}</TableCell>
               <TableCell className="text-right font-mono text-foreground/70">{fmtBytes(row.total_bytes_total)}</TableCell>
             </TableRow>
@@ -86,7 +88,7 @@ function ReportTable({ report, nameKey, caption }: { report: ReportResult; nameK
             <TableRow className="border-t-2 border-border bg-muted/30 font-semibold">
               <TableCell className="text-foreground/70">Totals</TableCell>
               <TableCell className="text-right text-primary font-mono">{fmt(report.totals.allowed_count)}</TableCell>
-              <TableCell className="text-right text-red-400 font-mono">{fmt(report.totals.denied_count)}</TableCell>
+              <TableCell className="text-right text-destructive font-mono">{fmt(report.totals.denied_count)}</TableCell>
               <TableCell className="text-right font-mono">{fmt(report.totals.total_count)}</TableCell>
               <TableCell className="text-right font-mono text-foreground/70">{fmtBytes(report.totals.total_bytes_total)}</TableCell>
             </TableRow>
@@ -112,10 +114,21 @@ export default function ReportsPage() {
 
   const load = async (tab = activeTab) => {
     const seq = ++requestSeq.current;
-    setLoading(true);
     setReport(EMPTY);
     setError("");
-    const range = from || to ? { from: from || undefined, to: to || undefined } : undefined;
+    // Local days, sent as UTC instants. Without dates, the current local week
+    // (Monday to Sunday) or month, so the default follows the viewer's zone too.
+    let range;
+    try {
+      range = from || to
+        ? localDateRangeToUtc(from, to)
+        : localDateRangeToUtc(...defaultReportDays(tab.endsWith("weekly") ? "week" : "month"));
+    } catch (err) {
+      setLoading(false);
+      setError(getErrorMessage(err, "Invalid date range"));
+      return;
+    }
+    setLoading(true);
     try {
       let data: ReportResult;
       if (tab === "orgs-weekly") data = await getOrgWeeklyReport(range);

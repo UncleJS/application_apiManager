@@ -283,7 +283,9 @@ export async function unassignPermission(data: { userId: number; apiId: number }
 
 // Windows
 export async function getWindows(subjectType: "user" | "api", subjectId: number) {
-  return request<{ items: Window[] }>(
+  // timeZone: the zone windows are evaluated in (ACCESS_WINDOW_TZ), once the
+  // backend sends it.
+  return request<{ items: Window[]; timeZone?: string }>(
     `/windows?subjectType=${subjectType}&subjectId=${subjectId}`
   );
 }

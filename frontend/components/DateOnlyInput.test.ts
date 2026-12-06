@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { sanitizeDateOnlyInput } from "./DateOnlyInput";
+import { dateOnlyError, sanitizeDateOnlyInput } from "./DateOnlyInput";
 
 describe("DateOnlyInput", () => {
-  test("formats typed digits as yyyy-mm-dd", () => {
+  test("formats typed digits as yyyy-MM-dd", () => {
     expect(sanitizeDateOnlyInput("20260405")).toBe("2026-04-05");
     expect(sanitizeDateOnlyInput("2026-04")).toBe("2026-04");
   });
@@ -10,5 +10,13 @@ describe("DateOnlyInput", () => {
   test("drops non-digits and caps length", () => {
     expect(sanitizeDateOnlyInput("2026/04/05abc")).toBe("2026-04-05");
     expect(sanitizeDateOnlyInput("202604051234")).toBe("2026-04-05");
+  });
+
+  test("validates strictly", () => {
+    expect(dateOnlyError("")).toBe("");
+    expect(dateOnlyError("2026-04-05")).toBe("");
+    expect(dateOnlyError("2026-02-30")).toContain("yyyy-MM-dd");
+    expect(dateOnlyError("2026-04")).toContain("yyyy-MM-dd");
+    expect(dateOnlyError("2026-13-01")).toContain("yyyy-MM-dd");
   });
 });

@@ -7,6 +7,15 @@ import { Button, SelectNative, Table, TableBody, TableCell, TableHead, TableHead
 import { useAsyncData } from "@/lib/useAsyncData";
 import { Trash2 } from "lucide-react";
 
+/**
+ * Access windows are evaluated by the backend in one fixed zone
+ * (ACCESS_WINDOW_TZ, default Africa/Johannesburg), not the viewer's zone, so the
+ * editor shows and takes wall-clock times in that zone and says so. The zone
+ * comes from the windows response (`timeZone`) when the backend sends it, and
+ * falls back to the default otherwise.
+ */
+export const ACCESS_WINDOW_TZ_DEFAULT = "Africa/Johannesburg";
+
 const DAY_OPTIONS = [
   { value: 1, label: "Monday" },
   { value: 2, label: "Tuesday" },
@@ -26,11 +35,12 @@ interface Props {
 
 export default function WindowsEditor({ subjectType, subjectId, subjectName }: Props) {
   const fetchWindows = useCallback(
-    async () => (await getWindows(subjectType, subjectId)).items,
+    async () => getWindows(subjectType, subjectId),
     [subjectId, subjectType]
   );
   const { data, error: loadError, loading, reload } = useAsyncData(fetchWindows);
-  const items = data ?? [];
+  const items = data?.items ?? [];
+  const timeZone = data?.timeZone || ACCESS_WINDOW_TZ_DEFAULT;
 
   const [day, setDay] = useState(1);
   const [start, setStart] = useState("08:00:00");
@@ -79,9 +89,14 @@ export default function WindowsEditor({ subjectType, subjectId, subjectName }: P
 
   return (
     <div className="space-y-4">
-      <h3 className="text-sm font-semibold text-foreground">Access Windows</h3>
+      <div className="space-y-1">
+        <h3 className="text-sm font-semibold text-foreground">Access Windows</h3>
+        <p id={`${idBase}-tz`} className="text-xs text-foreground/70">
+          Days and times are in <span className="font-mono">{timeZone}</span> (the access window time zone), not your local time.
+        </p>
+      </div>
 
-      <form className="flex flex-wrap gap-3 items-end" onSubmit={handleAdd}>
+      <form className="flex flex-wrap gap-3 items-end" onSubmit={handleAdd} aria-describedby={`${idBase}-tz`}>
         <div className="space-y-1">
           <label htmlFor={`${idBase}-day`} className="text-xs text-foreground/70">Day</label>
           <SelectNative
@@ -98,11 +113,11 @@ export default function WindowsEditor({ subjectType, subjectId, subjectName }: P
           </SelectNative>
         </div>
         <div className="space-y-1">
-          <label htmlFor={`${idBase}-start`} className="text-xs text-foreground/70">Start</label>
+          <label htmlFor={`${idBase}-start`} className="text-xs text-foreground/70">Start <VisuallyHidden>({timeZone})</VisuallyHidden></label>
           <TimeSelector id={`${idBase}-start`} value={start} onChange={setStart} className="w-24" />
         </div>
         <div className="space-y-1">
-          <label htmlFor={`${idBase}-end`} className="text-xs text-foreground/70">End</label>
+          <label htmlFor={`${idBase}-end`} className="text-xs text-foreground/70">End <VisuallyHidden>({timeZone})</VisuallyHidden></label>
           <TimeSelector id={`${idBase}-end`} value={end} onChange={setEnd} className="w-24" />
         </div>
         <Button type="submit" disabled={adding} size="sm">
@@ -116,12 +131,12 @@ export default function WindowsEditor({ subjectType, subjectId, subjectName }: P
       {!loading && items.length === 0 ? (
         <p className="text-sm text-foreground/70">No windows configured.</p>
       ) : (
-        <Table caption={subjectName ? `Access windows for ${subjectName}` : "Access windows"}>
+        <Table caption={`${subjectName ? `Access windows for ${subjectName}` : "Access windows"} (${timeZone})`}>
           <TableHeader>
             <TableRow>
               <TableHead>Day</TableHead>
-              <TableHead>Start</TableHead>
-              <TableHead>End</TableHead>
+              <TableHead>Start ({timeZone})</TableHead>
+              <TableHead>End ({timeZone})</TableHead>
               <TableHead>Status</TableHead>
               <TableHead><VisuallyHidden>Actions</VisuallyHidden></TableHead>
             </TableRow>
