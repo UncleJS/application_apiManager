@@ -61,7 +61,7 @@
     --danger: 0 72% 51%;
     --danger-hover: 0 74% 42%;
     --danger-foreground: 0 0% 100%;
-    --success: 163 94% 24%;
+    --success: 163 88% 20%; /* emerald-800: 5.6:1 even on its 15% tint */
     --border: 0 0% 80%;
     --input: 0 0% 100%;
     --ring: 85 69% 23%;

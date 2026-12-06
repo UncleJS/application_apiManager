@@ -260,7 +260,6 @@ export default function DateOnlyInput({
                           type="button"
                           data-date={iso}
                           tabIndex={isActive ? 0 : -1}
-                          aria-label={isToday ? `${iso}, today` : iso}
                           aria-current={isToday ? "date" : undefined}
                           onClick={() => select(day)}
                           className={cn(
@@ -272,7 +271,9 @@ export default function DateOnlyInput({
                             isToday && !isSelected && "border border-primary",
                           )}
                         >
+                          {/* Name starts with the visible number (label in name), then the full date. */}
                           {day.day}
+                          <span className="visually-hidden">, {iso}{isToday ? ", today" : ""}</span>
                         </button>
                       </td>
                     );
