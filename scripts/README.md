@@ -32,7 +32,6 @@ They work from any directory: each one changes to the repo root first.
 
 **Requirements (host OS):**
 - `podman` — container runtime
-- `python3` (or `python`) — used by `install.sh` and `dev.sh` to normalise `.env`
 - `systemd` user session (lingering via `loginctl enable-linger $USER` is optional, for boot persistence)
 - `.env` at repo root — copy from `.env.example` and fill in values before first run
 
@@ -49,9 +48,9 @@ Run these in order for a fresh installation.
 First-time setup. Idempotent — safe to re-run.
 
 **What it does:**
-1. Checks prerequisites (`podman`, `python3`, `.env`)
+1. Checks prerequisites (`podman`, `.env`)
 2. Asks about systemd user linger, or honours `--enable-linger` / `--no-linger`
-3. Normalises `.env` — patches missing aliases (`DB_*` ← `MARIADB_*`, `NEXT_PUBLIC_API_URL` ← `VITE_API_BASE_URL`) and auto-generates strong passwords for `BOOTSTRAP_ADMIN_PASSWORD` and `SEED_USER_PASSWORD` if they are still set to placeholder values
+3. Normalises `.env` — patches missing aliases (`DB_*` ← `MARIADB_*`, `NEXT_PUBLIC_API_URL` ← `VITE_API_BASE_URL`) and auto-generates strong passwords (plain bash, from `/dev/urandom`) for the MariaDB passwords, `BOOTSTRAP_ADMIN_PASSWORD` and `SEED_USER_PASSWORD` if they are still set to placeholder values
 4. Copies Quadlet units from `quadlet/` → `~/.config/containers/systemd/` and rewrites the `EnvironmentFile=` path. phpMyAdmin is included only with `--enable-phpmyadmin` or `ENABLE_PHPMYADMIN=true` (then the commented `PublishPort=1102:1102` in the pod unit is enabled)
 5. Runs `systemctl --user daemon-reload`
 6. Builds `api-manager-backend:latest` and `api-manager-frontend:latest`

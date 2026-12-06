@@ -33,7 +33,7 @@
    - phpMyAdmin (only when enabled): `https://localhost:1102`
 
 Notes:
-- Host helper scripts require Python 3 (`python3` or `python`) for env normalization.
+- The helper scripts need only bash, `podman` and `systemctl --user` on the host; `.env` normalisation is plain bash.
 - `scripts/install.sh` installs only the runtime Quadlets; build/start the separate dev container with `scripts/dev.sh`.
 - Public endpoints are served over HTTPS with a Caddy internal certificate; your browser will show a warning.
 - The frontend uses the same-origin `https://localhost:1100/api/*` proxy for browser API calls. Visit `https://localhost:1101` only when you need direct backend access.

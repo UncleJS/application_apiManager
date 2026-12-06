@@ -11,7 +11,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # directly — no host-level copy under ~/.config/containers/systemd/.
 ENV_DEST="$ENV_FILE"
 CADDYFILE="$ROOT_DIR/infra/caddy/Caddyfile"
-PYTHON_BIN="$(command -v python3 || command -v python || true)"
 
 # ── argument parsing ──────────────────────────────────────────────────────────
 # Linger keeps user services running after logout / across reboots. It changes
@@ -34,87 +33,48 @@ for arg in "$@"; do
   esac
 done
 
+# Normalise the repo-local .env in place: aliases, generated secrets for
+# placeholder passwords, and local URLs that match the published ports.
+# $1 = .env path, $2 = "true" to turn phpMyAdmin on.
 normalize_env_file() {
-  "$PYTHON_BIN" - "$1" "$2" "$WEB_PORT" "$API_PORT" <<'PY'
-from pathlib import Path
-import re, secrets, string, sys
+  local file="$1" enable_pma="${2:-false}"
+  local db_placeholders=("" change_me api_manager_password root_password '010203!@')
+  local root_new=false pass_new=false seed key port current pw
+  env_load "$file"
+  env_normalize_base
 
-path = Path(sys.argv[1])
-lines = path.read_text().splitlines()
-entries = []
-index = {}
-for line in lines:
-    if not line or line.lstrip().startswith('#') or '=' not in line:
-        entries.append([None, line])
-        continue
-    key, value = line.split('=', 1)
-    index[key] = len(entries)
-    entries.append([key, value])
+  if env_in "$(env_get MARIADB_ROOT_PASSWORD)" "${db_placeholders[@]}"; then
+    pw="$(random_secret 32)"; env_set MARIADB_ROOT_PASSWORD "$pw"; root_new=true
+  fi
+  if env_in "$(env_get MARIADB_PASSWORD)" "${db_placeholders[@]}"; then
+    pw="$(random_secret 32)"; env_set MARIADB_PASSWORD "$pw"; pass_new=true
+  fi
+  if [ "$pass_new" = true ] || env_in "$(env_get DB_PASSWORD)" "${db_placeholders[@]}"; then
+    env_set DB_PASSWORD "$(env_get MARIADB_PASSWORD)"
+  fi
+  if [ "$root_new" = true ] || env_in "$(env_get DB_ROOT_PASSWORD)" "${db_placeholders[@]}"; then
+    env_set DB_ROOT_PASSWORD "$(env_get MARIADB_ROOT_PASSWORD)"
+  fi
 
-def get(key):
-    pos = index.get(key)
-    return entries[pos][1] if pos is not None else None
+  seed="$(env_get SEED_DATA)"
+  if [ "${seed,,}" = "true" ] \
+     && env_in "$(env_get SEED_USER_PASSWORD)" "" change_this_for_seeded_users change_me '010203!@'; then
+    pw="$(random_secret 24)"; env_set SEED_USER_PASSWORD "$pw"
+  fi
 
-def setv(key, value):
-    pos = index.get(key)
-    if pos is None:
-      index[key] = len(entries)
-      entries.append([key, value])
-    else:
-      entries[pos][1] = value
+  if [ "$enable_pma" = "true" ]; then env_set ENABLE_PHPMYADMIN true; fi
 
-def ensure_alias(dst, src):
-    if not get(dst) and get(src):
-        setv(dst, get(src))
+  # Keep local URLs on the ports this install publishes. Only empty values and
+  # plain http(s)://localhost:<port> values are rewritten; custom hosts are kept.
+  for key in CORS_ORIGIN NEXT_PUBLIC_API_URL; do
+    if [ "$key" = CORS_ORIGIN ]; then port="$WEB_PORT"; else port="$API_PORT"; fi
+    current="$(env_get "$key")"
+    if [ -z "$current" ] || [[ "$current" =~ ^https?://localhost:[0-9]+/?$ ]]; then
+      env_set "$key" "https://localhost:$port"
+    fi
+  done
 
-ensure_alias('DB_DATABASE', 'MARIADB_DATABASE')
-ensure_alias('DB_USER', 'MARIADB_USER')
-ensure_alias('DB_PASSWORD', 'MARIADB_PASSWORD')
-ensure_alias('NEXT_PUBLIC_API_URL', 'VITE_API_BASE_URL')
-
-bootstrap_enabled = (get('BOOTSTRAP_ADMIN') or 'true').lower() != 'false'
-default_passwords = {'', 'change_me', '010203!@', 'change_this_to_a_unique_strong_password'}
-def generate(length):
-    alphabet = string.ascii_letters + string.digits
-    return ''.join(secrets.choice(alphabet) for _ in range(length))
-
-if bootstrap_enabled and (get('BOOTSTRAP_ADMIN_PASSWORD') or '') in default_passwords:
-    setv('BOOTSTRAP_ADMIN_PASSWORD', generate(32))
-
-db_placeholders = {'', 'change_me', 'api_manager_password', 'root_password', '010203!@'}
-
-root_regenerated = False
-password_regenerated = False
-if (get('MARIADB_ROOT_PASSWORD') or '') in db_placeholders:
-    setv('MARIADB_ROOT_PASSWORD', generate(32))
-    root_regenerated = True
-if (get('MARIADB_PASSWORD') or '') in db_placeholders:
-    setv('MARIADB_PASSWORD', generate(32))
-    password_regenerated = True
-if password_regenerated or (get('DB_PASSWORD') or '') in db_placeholders:
-    setv('DB_PASSWORD', get('MARIADB_PASSWORD'))
-if root_regenerated or (get('DB_ROOT_PASSWORD') or '') in db_placeholders:
-    setv('DB_ROOT_PASSWORD', get('MARIADB_ROOT_PASSWORD'))
-
-if (get('SEED_DATA') or 'false').lower() == 'true' and (get('SEED_USER_PASSWORD') or '') in {'', 'change_this_for_seeded_users', 'change_me', '010203!@'}:
-    setv('SEED_USER_PASSWORD', generate(24))
-
-if len(sys.argv) > 2 and sys.argv[2] == 'true':
-    setv('ENABLE_PHPMYADMIN', 'true')
-
-# Keep local URLs on the ports this install publishes. Only empty values and
-# plain https://localhost:<port> values are rewritten; custom hosts are kept.
-local_url = re.compile(r'^https?://localhost:[0-9]+/?$')
-for key, port in (('CORS_ORIGIN', sys.argv[3]), ('NEXT_PUBLIC_API_URL', sys.argv[4])):
-    current = get(key) or ''
-    if current == '' or local_url.match(current):
-        setv(key, f'https://localhost:{port}')
-
-out = []
-for key, value in entries:
-    out.append(value if key is None else f'{key}={value}')
-path.write_text('\n'.join(out) + '\n')
-PY
+  env_save "$file"
 }
 
 # ── pre-flight ────────────────────────────────────────────────────────────────
@@ -128,10 +88,6 @@ if ! command -v podman >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ -z "$PYTHON_BIN" ]; then
-  red "ERROR: python3 (or python) not found. Helper scripts require Python 3 on the host."
-  exit 1
-fi
 
 # A job install shares the repo-local .env with every unit it renders, so it must
 # not run from a checkout whose .env the main install already uses.
@@ -174,7 +130,7 @@ if [ "$ENABLE_PHPMYADMIN" != "true" ]; then
   fi
 fi
 
-python_reject_placeholder() {
+reject_placeholder() {
   local key="$1"
   local value
   value="$(grep "^${key}=" "$ENV_FILE" | cut -d= -f2- || true)"
@@ -185,10 +141,10 @@ python_reject_placeholder() {
       ;;
   esac
 }
-python_reject_placeholder MARIADB_ROOT_PASSWORD
-python_reject_placeholder MARIADB_PASSWORD
-python_reject_placeholder DB_PASSWORD
-python_reject_placeholder DB_ROOT_PASSWORD
+reject_placeholder MARIADB_ROOT_PASSWORD
+reject_placeholder MARIADB_PASSWORD
+reject_placeholder DB_PASSWORD
+reject_placeholder DB_ROOT_PASSWORD
 
 # ── copy + patch Quadlet units ────────────────────────────────────────────────
 step "Installing runtime Quadlet units → $SYSTEMD_DIR"

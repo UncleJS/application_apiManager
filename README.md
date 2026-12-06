@@ -59,7 +59,6 @@ This project includes:
 
 ## Requirements
 - Podman (rootless) + `systemd --user` (RHEL 10 / Fedora recommended)
-- Python 3 available as `python3` or `python` for helper-script env normalization
 - Project runtimes run in containers; host commands are limited to Podman/systemd helper scripts.
 
 [↑ Back to TOC](#table-of-contents)
@@ -92,7 +91,7 @@ Notes:
 [↑ Back to TOC](#table-of-contents)
 
 ## Scripts
-All lifecycle and helper scripts live in `scripts/`. They drive `podman` and `systemctl --user`; `install.sh` and `dev.sh` also use host `python3` to normalise `.env`. Details, options and examples are in [scripts/README.md](scripts/README.md). Shared names and ports live in `scripts/common.sh`.
+All lifecycle and helper scripts live in `scripts/`. They drive only `podman` and `systemctl --user`; `.env` normalisation is plain bash, so no host interpreter is needed. Details, options and examples are in [scripts/README.md](scripts/README.md). Shared names and ports live in `scripts/common.sh`.
 
 | Script | Purpose |
 |--------|---------|
