@@ -437,7 +437,7 @@ export type AuthorizeDecision = {
 };
 
 type Credential =
-  | { ok: true; user: UserRecord | null; tokenId: number | null }
+  | { ok: true; user: UserRecord | null; tokenId: number | null; tokenLastUsedUtc?: string | Date | null }
   | { ok: false; reason: DenyReason; user: UserRecord | null; tokenId: number | null };
 
 /**
@@ -475,14 +475,8 @@ async function resolveCredential(deps: ProxyDeps, api: ApiDefinition, token: str
         tokenId: record.id
       };
     }
-    if (shouldTouchToken(record.last_used_utc)) {
-      try {
-        await deps.touchGatewayToken(record.id);
-      } catch (error) {
-        console.error("gateway token touch failed:", dbErrorMessage(error));
-      }
-    }
-    return { ok: true, user, tokenId: record.id };
+    // last_used_UTC is written by authorize(), and only once the request is allowed.
+    return { ok: true, user, tokenId: record.id, tokenLastUsedUtc: record.last_used_utc };
   }
 
   if (!deps.acceptSessionTokens()) {
@@ -555,7 +549,19 @@ async function authorize(
     return { allowed: false, reason: credential.reason, user, tokenId };
   }
   const deny = (reason: DenyReason): AuthorizeDecision => ({ allowed: false, reason, user, tokenId });
-  const allow = (): AuthorizeDecision => ({ allowed: true, user, tokenId });
+  // A gateway token counts as used only when it got a request through: denied
+  // attempts (scope, windows, assignment) leave last_used_UTC alone.
+  const tokenLastUsedUtc = credential.tokenLastUsedUtc ?? null;
+  const allow = async (): Promise<AuthorizeDecision> => {
+    if (tokenId !== null && shouldTouchToken(tokenLastUsedUtc)) {
+      try {
+        await deps.touchGatewayToken(tokenId);
+      } catch (error) {
+        console.error("gateway token touch failed:", dbErrorMessage(error));
+      }
+    }
+    return { allowed: true, user, tokenId };
+  };
 
   if (!(await deps.organizationIsActive(api.organization_id))) {
     return deny({ code: "ORG_ARCHIVED", status: 403, message: "Organization archived" });

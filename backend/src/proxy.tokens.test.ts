@@ -162,6 +162,16 @@ describe("gateway API tokens on the gateway", () => {
     await expectDenied(await h.call(h.token), 403, "USER_NOT_ASSIGNED_TO_API");
   });
 
+  test("a denied request leaves last_used_UTC alone; only an allowed one touches it", async () => {
+    for (const h of [harness({ scopes: [99] }), harness({ assigned: false }), harness({ apiOrg: 3 })]) {
+      expect((await h.call(h.token)).status).toBe(403);
+      expect(h.touched).toEqual([]);
+    }
+    const ok = harness();
+    expect((await ok.call(ok.token)).status).toBe(200);
+    expect(ok.touched).toEqual([41]);
+  });
+
   test("an API of another org is refused even when in scope", async () => {
     const h = harness({ apiOrg: 3 });
     await expectDenied(await h.call(h.token), 403, "USER_ORG_MISMATCH");
