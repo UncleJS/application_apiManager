@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { describe, expect, test } from "bun:test";
 import { normalizeUser } from "./normalizeUser";
 
@@ -27,5 +29,10 @@ describe("normalizeUser", () => {
     expect(user.organization_id).toBe(9);
     expect(user.role_id).toBe(2);
     expect(user.status_id).toBe(1);
+  });
+
+  test("maps mustChangePassword, false when missing", () => {
+    expect(normalizeUser({ id: 1, role: "global_admin", mustChangePassword: true }).must_change_password).toBe(true);
+    expect(normalizeUser({ id: 1, role: "global_admin" }).must_change_password).toBe(false);
   });
 });

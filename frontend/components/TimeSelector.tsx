@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
 import { SelectNative } from "@/components/ui";
@@ -9,18 +11,18 @@ const TIMES = Array.from({ length: 24 * 12 }, (_, i) => {
   return `${hh}:${mm}:00`;
 });
 
-interface Props {
+type Props = Omit<React.SelectHTMLAttributes<HTMLSelectElement>, "value" | "onChange" | "children"> & {
   value: string;
   onChange: (value: string) => void;
-  className?: string;
-}
+};
 
-export default function TimeSelector({ value, onChange, className }: Props) {
+/** 24-hour time picker in 5-minute steps. Forwards id/aria-* so a <label> can name it. */
+export default function TimeSelector({ value, onChange, ...props }: Props) {
   return (
     <SelectNative
+      {...props}
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className={className}
     >
       {TIMES.map((t) => (
         <option key={t} value={t}>

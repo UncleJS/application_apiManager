@@ -1,19 +1,59 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import http from "node:http";
 import https from "node:https";
+import { isIP } from "node:net";
 import { buildError } from "./utils/errors";
-import { getMatchingApi, getNowSast, isWithinWindows, ApiDefinition, UserRecord } from "./access";
-import { logAccess } from "./logging";
+import { getMatchingApi, windowClock, isWithinWindows, ApiDefinition, UserRecord } from "./access";
+import { logAccess, type AccessLogEntry } from "./logging";
 import { config } from "./config";
 import { nowUtc } from "./utils/datetime";
-import { buildCookie, parseCookies } from "./utils/cookies";
-import { getSessionUser, isSessionExpired, revokeSession, SESSION_COOKIE, touchSession } from "./sessions";
+import { getSessionUser, isSessionExpired, revokeSession, sessionAccountBlock, touchSessionThrottled } from "./sessions";
+import {
+  checkGatewayToken,
+  gatewayTokenHashMatches,
+  gatewayTokenPrefix,
+  isGatewayTokenFormat,
+  loadGatewayToken,
+  shouldTouchToken,
+  tokenScopeIncludes,
+  touchGatewayToken
+} from "./gatewayTokens";
 import { normalizeRole } from "./middleware/authenticate";
 import { db } from "./db/client";
+import { dbErrorMessage } from "./db/errors";
 import { sql } from "drizzle-orm";
 import { assertSafeTargetUrl } from "./utils/network";
+import { clientIpFrom, ipLimitKey } from "./utils/clientIp";
+
+// Headers set on EVERY gateway response (proxied, error or redirect). Upstream
+// content is untrusted: a sandboxed CSP gives any HTML an opaque origin with no
+// script, no plugins and no framing, nosniff stops type confusion, and CORP keeps
+// other sites from embedding the bytes.
+export const PROXY_FORCED_RESPONSE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  "content-security-policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "cross-origin-resource-policy": "same-origin"
+});
 
 const DROPPED_RESPONSE_HEADERS = new Set([
+  // State and capabilities an upstream must never grant on the gateway origin.
   "set-cookie",
+  "set-cookie2",
+  "service-worker-allowed",
+  "clear-site-data",
+  "refresh",
+  "link",
+  // Reporting, transport and client-hint policy an upstream must not set for
+  // the gateway origin.
+  "nel",
+  "report-to",
+  "reporting-endpoints",
+  "alt-svc",
+  "accept-ch",
+  "critical-ch",
+  "strict-transport-security",
+  // Hop-by-hop.
   "transfer-encoding",
   "connection",
   "keep-alive",
@@ -22,8 +62,29 @@ const DROPPED_RESPONSE_HEADERS = new Set([
   "trailer",
   "proxy-authenticate",
   "proxy-authorization",
-  "proxy-connection"
+  "proxy-connection",
+  // Replaced by the forced values above.
+  ...Object.keys(PROXY_FORCED_RESPONSE_HEADERS)
 ]);
+
+// Whole header families dropped by prefix: CSP (incl. -Report-Only), CORS, and
+// COOP/COEP/CORP.
+const DROPPED_RESPONSE_HEADER_PREFIXES = ["content-security-policy", "access-control-", "cross-origin-"];
+
+function isDroppedResponseHeader(name: string): boolean {
+  const key = name.toLowerCase();
+  return DROPPED_RESPONSE_HEADERS.has(key) || DROPPED_RESPONSE_HEADER_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+/** Apply the forced gateway headers to a response header bag. */
+export function applyForcedProxyHeaders(headers: Record<string, string | number>): void {
+  for (const key of Object.keys(headers)) {
+    if (isDroppedResponseHeader(key)) {
+      delete headers[key];
+    }
+  }
+  Object.assign(headers, PROXY_FORCED_RESPONSE_HEADERS);
+}
 
 const FORWARDED_REQUEST_HEADERS = new Set([
   "accept",
@@ -42,14 +103,37 @@ const FORWARDED_REQUEST_HEADERS = new Set([
   "x-request-id"
 ]);
 
-function isLoopbackAddress(remoteAddr?: string): boolean {
-  if (!remoteAddr) {
-    return false;
-  }
+/**
+ * Every code the gateway records in access_logs.deny_reason_id. Each one must be
+ * seeded in `deny_reasons` by a migration (checked by proxy.denyReasons.test.ts).
+ */
+export const DENY_REASON_CODES = [
+  "API_DISABLED",
+  "API_OUTSIDE_ALLOWED_HOURS",
+  "AUTH_REQUIRED",
+  "BASE_PATH_OWNERSHIP_CONFLICT",
+  "INVALID_TOKEN",
+  "ORG_ARCHIVED",
+  "PASSWORD_CHANGE_REQUIRED",
+  "SESSION_EXPIRED",
+  "SESSION_TOKEN_NOT_ACCEPTED",
+  "TOKEN_EXPIRED",
+  "TOKEN_REVOKED",
+  "TOKEN_SCOPE_DENIED",
+  "USER_ARCHIVED",
+  "USER_NOT_ASSIGNED_TO_API",
+  "USER_ORG_MISMATCH",
+  "USER_OUTSIDE_ALLOWED_HOURS"
+] as const;
 
-  const value = remoteAddr.startsWith("::ffff:") ? remoteAddr.slice(7) : remoteAddr;
-  return value === "127.0.0.1" || value === "::1";
-}
+export type DenyReasonCode = (typeof DENY_REASON_CODES)[number];
+
+/**
+ * Set on every request the gateway sends upstream. A request that arrives
+ * carrying it has come back through the gateway (a target pointing at itself,
+ * directly or through another proxy) and is refused before any lookup.
+ */
+export const LOOP_GUARD_HEADER = "x-api-manager-gateway";
 
 function containsDotSegment(value: string): boolean {
   const candidates = [value.replace(/\\/g, "/")];
@@ -99,15 +183,36 @@ export function resolveUpstreamUrl(
   return { ok: true, href: resolved.toString() };
 }
 
+/** Upstream response headers minus everything the gateway drops or forces. */
 export function filterUpstreamResponseHeaders(headers: Headers): Record<string, string> {
   const upstreamHeaders: Record<string, string> = {};
   headers.forEach((value, key) => {
-    if (DROPPED_RESPONSE_HEADERS.has(key.toLowerCase())) {
+    if (isDroppedResponseHeader(key)) {
       return;
     }
-    upstreamHeaders[key] = value;
+    upstreamHeaders[key.toLowerCase()] = value;
   });
   return upstreamHeaders;
+}
+
+/** The full header set a proxied response is served with: filtered upstream + forced. */
+export function buildProxyResponseHeaders(headers: Headers): Record<string, string> {
+  return { ...filterUpstreamResponseHeaders(headers), ...PROXY_FORCED_RESPONSE_HEADERS };
+}
+
+/** Bearer token from an Authorization header, or undefined. Cookies are never read on the gateway. */
+export function gatewayBearerToken(authorization: string | string[] | undefined): string | undefined {
+  const value = Array.isArray(authorization) ? authorization[0] : authorization;
+  if (!value || !value.startsWith("Bearer ")) {
+    return undefined;
+  }
+  const token = value.slice("Bearer ".length).trim();
+  return token || undefined;
+}
+
+/** Where an unauthenticated browser on the gateway is sent: the admin host's login page. */
+export function gatewayLoginRedirect(adminOrigin: string): string {
+  return `${adminOrigin.replace(/\/+$/, "")}/login`;
 }
 
 export function isUpstreamRedirect(status: number): boolean {
@@ -116,6 +221,15 @@ export function isUpstreamRedirect(status: number): boolean {
 
 export function isUpstreamTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+}
+
+/**
+ * The bare hostname of an upstream URL (URL keeps IPv6 literals bracketed) and
+ * the TLS SNI name to send: a DNS name only, never an IP literal.
+ */
+export function upstreamHostParts(target: URL): { hostname: string; servername: string | undefined } {
+  const hostname = target.hostname.replace(/^\[|\]$/g, "");
+  return { hostname, servername: isIP(hostname) ? undefined : hostname };
 }
 
 function requestUpstream(
@@ -134,10 +248,11 @@ function requestUpstream(
       reject(error);
     };
     const lib = target.protocol === "https:" ? https : http;
+    const { servername } = upstreamHostParts(target);
     const req = lib.request(
       {
-        host: address,
-        servername: target.hostname,
+        host: address.replace(/^\[|\]$/g, ""),
+        ...(servername ? { servername } : {}),
         port: target.port || undefined,
         path: `${target.pathname}${target.search}`,
         method: init.method,
@@ -191,12 +306,10 @@ function requestUpstream(
   });
 }
 
+// Only the last X-Forwarded-For hop (the one the in-pod Caddy appended) is
+// trusted; earlier hops are client-supplied.
 function getClientIp(headers: Record<string, string | string[] | undefined>, remoteAddr?: string): string {
-  const header = headers["x-forwarded-for"] as string | undefined;
-  if (header && isLoopbackAddress(remoteAddr)) {
-    return header.split(",")[0].trim();
-  }
-  return remoteAddr ?? "unknown";
+  return clientIpFrom(remoteAddr, headers["x-forwarded-for"]);
 }
 
 export function filterProxyHeaders(headers: Record<string, string | string[] | undefined>): Record<string, string> {
@@ -213,7 +326,17 @@ export function filterProxyHeaders(headers: Record<string, string | string[] | u
   return proxyHeaders;
 }
 
-async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Buffer | undefined> {
+/**
+ * Reads the whole request body, up to `maxBytes`, within `timeoutMs` in total.
+ * The deadline covers the whole body, so a client trickling one byte at a time
+ * cannot hold the request open. On expiry the reader is cancelled and
+ * REQUEST_TIMEOUT is thrown.
+ */
+export async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number,
+  timeoutMs: number
+): Promise<Buffer | undefined> {
   if (["GET", "HEAD"].includes(request.method) || !request.body) {
     return undefined;
   }
@@ -221,20 +344,31 @@ async function readBodyWithLimit(request: Request, maxBytes: number): Promise<Bu
   const reader = request.body.getReader();
   const chunks: Buffer[] = [];
   let total = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("REQUEST_TIMEOUT")), timeoutMs);
+  });
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), deadline]);
+      if (done) {
+        break;
+      }
+
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        throw new Error("REQUEST_TOO_LARGE");
+      }
+
+      chunks.push(chunk);
     }
-
-    const chunk = Buffer.from(value);
-    total += chunk.length;
-    if (total > maxBytes) {
-      throw new Error("REQUEST_TOO_LARGE");
-    }
-
-    chunks.push(chunk);
+  } catch (error) {
+    reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
 
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
@@ -292,124 +426,374 @@ async function isAssigned(userId: number, apiId: number): Promise<boolean> {
   return data && data.length > 0;
 }
 
-async function authorize(
-  api: ApiDefinition,
-  headers: Record<string, string | string[] | undefined>
-): Promise<{
-  allowed: boolean;
-  reason?: { code: string; status: number; message: string; details?: Record<string, unknown> };
-  user: UserRecord | null;
-}> {
-  const authHeader = headers.authorization as string | undefined;
-  let user: UserRecord | null = null;
-  const cookieToken = parseCookies(headers.cookie as string | undefined)[SESSION_COOKIE];
-  const token =
-    authHeader && authHeader.startsWith("Bearer ")
-      ? authHeader.slice("Bearer ".length)
-      : cookieToken;
-  let sessionId: number | null = null;
+type DenyReason = { code: DenyReasonCode; status: number; message: string; details?: Record<string, unknown> };
 
-  if (token) {
-    const session = await getSessionUser(token);
-    if (!session) {
-      return { allowed: false, reason: { code: "INVALID_TOKEN", status: 401, message: "Invalid token" }, user: null };
+export type AuthorizeDecision = {
+  allowed: boolean;
+  reason?: DenyReason;
+  user: UserRecord | null;
+  /** The gateway API token the request was made with, if any (for logging and limits). */
+  tokenId: number | null;
+};
+
+type Credential =
+  | { ok: true; user: UserRecord | null; tokenId: number | null; tokenLastUsedUtc?: string | Date | null }
+  | { ok: false; reason: DenyReason; user: UserRecord | null; tokenId: number | null };
+
+/**
+ * Resolves the bearer credential, if any. A value in the gateway token format
+ * is only ever checked as a gateway token; anything else is only ever checked
+ * as a session token, and only while GATEWAY_ACCEPT_SESSION_TOKENS is on.
+ */
+async function resolveCredential(deps: ProxyDeps, api: ApiDefinition, token: string | undefined): Promise<Credential> {
+  if (!token) {
+    return { ok: true, user: null, tokenId: null };
+  }
+  if (isGatewayTokenFormat(token)) {
+    const prefix = gatewayTokenPrefix(token);
+    const record = prefix ? await deps.loadGatewayToken(prefix) : null;
+    if (!record || !gatewayTokenHashMatches(token, record.token_hash)) {
+      return { ok: false, reason: { code: "INVALID_TOKEN", status: 401, message: "Invalid token" }, user: null, tokenId: null };
     }
-    if (session.status !== "active") {
-      return { allowed: false, reason: { code: "USER_ARCHIVED", status: 403, message: "User archived" }, user: null };
+    const check = checkGatewayToken(record);
+    if (!check.ok) {
+      return { ok: false, reason: { code: check.code, status: check.status, message: check.message }, user: null, tokenId: record.id };
     }
-    if (isSessionExpired(session, config.sessionIdleSeconds, config.sessionHardMaxSeconds)) {
-      await revokeSession(session.session_id);
-      return { allowed: false, reason: { code: "SESSION_EXPIRED", status: 401, message: "Session expired" }, user: null };
+    const user: UserRecord = {
+      id: Number(record.user_id),
+      organization_id: Number(record.organization_id),
+      role: normalizeRole(record.role),
+      status: record.status
+    };
+    // Scope first: a token never reaches an API outside its scope, even a
+    // public one or (for a global admin's token) any other.
+    if (!(await deps.tokenScopeIncludes(record.id, api.id))) {
+      return {
+        ok: false,
+        reason: { code: "TOKEN_SCOPE_DENIED", status: 403, message: "API not in token scope" },
+        user,
+        tokenId: record.id
+      };
     }
-    user = {
+    // last_used_UTC is written by authorize(), and only once the request is allowed.
+    return { ok: true, user, tokenId: record.id, tokenLastUsedUtc: record.last_used_utc };
+  }
+
+  if (!deps.acceptSessionTokens()) {
+    return {
+      ok: false,
+      reason: {
+        code: "SESSION_TOKEN_NOT_ACCEPTED",
+        status: 401,
+        message: "Session tokens are not accepted on the gateway. Use a gateway API token."
+      },
+      user: null,
+      tokenId: null
+    };
+  }
+  const session = await deps.loadSession(token);
+  if (!session) {
+    return { ok: false, reason: { code: "INVALID_TOKEN", status: 401, message: "Invalid token" }, user: null, tokenId: null };
+  }
+  if (isSessionExpired(session, config.sessionIdleSeconds, config.sessionHardMaxSeconds)) {
+    if (!session.revoked_at_utc) {
+      await deps.revokeSession(session.session_id);
+    }
+    return { ok: false, reason: { code: "SESSION_EXPIRED", status: 401, message: "Session expired" }, user: null, tokenId: null };
+  }
+  // The user, or the user's own organization, has been archived.
+  const block = sessionAccountBlock(session);
+  if (block) {
+    return { ok: false, reason: { code: block.code, status: 403, message: block.message }, user: null, tokenId: null };
+  }
+  if (Number(session.must_change_password ?? 0)) {
+    return {
+      ok: false,
+      reason: { code: "PASSWORD_CHANGE_REQUIRED", status: 403, message: "Password change required" },
+      user: null,
+      tokenId: null
+    };
+  }
+  await deps.touchSession(session, config.sessionTouchIntervalSeconds);
+  return {
+    ok: true,
+    user: {
       id: session.user_id,
       organization_id: session.organization_id,
       role: normalizeRole(session.role),
       status: session.status
-    };
-    sessionId = session.session_id;
-    await touchSession(sessionId);
-  }
+    },
+    tokenId: null
+  };
+}
 
-  if (!(await organizationIsActive(api.organization_id))) {
-    return { allowed: false, reason: { code: "ORG_ARCHIVED", status: 403, message: "Organization archived" }, user };
+async function authorize(
+  deps: ProxyDeps,
+  api: ApiDefinition,
+  headers: Record<string, string | string[] | undefined>
+): Promise<AuthorizeDecision> {
+  if (api.ownership_conflict) {
+    return {
+      allowed: false,
+      reason: { code: "BASE_PATH_OWNERSHIP_CONFLICT", status: 403, message: "API path ownership conflict" },
+      user: null,
+      tokenId: null
+    };
+  }
+  // Gateway auth is bearer-only. The admin session cookie is host-only to the
+  // admin origin and is deliberately never accepted here, so a browser visiting
+  // gateway content carries no ambient admin credential.
+  const credential = await resolveCredential(deps, api, gatewayBearerToken(headers.authorization));
+  const { user, tokenId } = credential;
+  if (!credential.ok) {
+    return { allowed: false, reason: credential.reason, user, tokenId };
+  }
+  const deny = (reason: DenyReason): AuthorizeDecision => ({ allowed: false, reason, user, tokenId });
+  // A gateway token counts as used only when it got a request through: denied
+  // attempts (scope, windows, assignment) leave last_used_UTC alone.
+  const tokenLastUsedUtc = credential.tokenLastUsedUtc ?? null;
+  const allow = async (): Promise<AuthorizeDecision> => {
+    if (tokenId !== null && shouldTouchToken(tokenLastUsedUtc)) {
+      try {
+        await deps.touchGatewayToken(tokenId);
+      } catch (error) {
+        console.error("gateway token touch failed:", dbErrorMessage(error));
+      }
+    }
+    return { allowed: true, user, tokenId };
+  };
+
+  if (!(await deps.organizationIsActive(api.organization_id))) {
+    return deny({ code: "ORG_ARCHIVED", status: 403, message: "Organization archived" });
   }
 
   if (api.is_enabled === 0) {
-    return { allowed: false, reason: { code: "API_DISABLED", status: 403, message: "API disabled" }, user };
+    return deny({ code: "API_DISABLED", status: 403, message: "API disabled" });
   }
 
   if (user && user.role === "global_admin") {
-    return { allowed: true, user };
+    return allow();
   }
 
-  const now = getNowSast();
+  const now = windowClock();
   if (api.always_on === 0) {
-    const inApiWindow = await isWithinWindows("api", api.id, now);
+    const inApiWindow = await deps.isWithinWindows("api", api.id, now);
     if (!inApiWindow) {
-      return {
-        allowed: false,
-        reason: { code: "API_OUTSIDE_ALLOWED_HOURS", status: 403, message: "API outside allowed hours" },
-        user
-      };
+      return deny({ code: "API_OUTSIDE_ALLOWED_HOURS", status: 403, message: "API outside allowed hours" });
     }
   }
 
   if (api.is_public === 1) {
-    return { allowed: true, user };
+    return allow();
   }
 
   if (!user) {
-    return { allowed: false, reason: { code: "AUTH_REQUIRED", status: 401, message: "Authorization required" }, user: null };
+    return { allowed: false, reason: { code: "AUTH_REQUIRED", status: 401, message: "Authorization required" }, user: null, tokenId };
   }
 
   if (user.status !== "active") {
-    return { allowed: false, reason: { code: "USER_ARCHIVED", status: 403, message: "User archived" }, user };
+    return deny({ code: "USER_ARCHIVED", status: 403, message: "User archived" });
   }
 
-  if (user.role !== "global_admin" && user.organization_id !== api.organization_id) {
-    return { allowed: false, reason: { code: "USER_ORG_MISMATCH", status: 403, message: "Organization mismatch" }, user };
+  if (user.organization_id !== api.organization_id) {
+    return deny({ code: "USER_ORG_MISMATCH", status: 403, message: "Organization mismatch" });
   }
 
-  const inUserWindow = await isWithinWindows("user", user.id, now);
+  const inUserWindow = await deps.isWithinWindows("user", user.id, now);
   if (!inUserWindow) {
-    return {
-      allowed: false,
-      reason: { code: "USER_OUTSIDE_ALLOWED_HOURS", status: 403, message: "User outside allowed hours" },
-      user
-    };
+    return deny({ code: "USER_OUTSIDE_ALLOWED_HOURS", status: 403, message: "User outside allowed hours" });
   }
 
-  const assigned = await isAssigned(user.id, api.id);
+  const assigned = await deps.isAssigned(user.id, api.id);
   if (!assigned) {
-    return {
-      allowed: false,
-      reason: { code: "USER_NOT_ASSIGNED_TO_API", status: 403, message: "User not assigned" },
-      user
-    };
+    return deny({ code: "USER_NOT_ASSIGNED_TO_API", status: 403, message: "User not assigned" });
   }
 
-  return { allowed: true, user };
+  return allow();
 }
 
-export async function handleProxy(context: {
+export type ProxyContext = {
   request: Request;
   set: { status?: number | string; headers: Record<string, string | number> };
   headers: Record<string, string | undefined>;
   server?: { requestIP?: (request: Request) => { address?: string } | null | undefined } | null;
-}) {
+};
+
+/** What the proxy reaches outside itself. Injectable so tests can run the real
+ * handler against a local upstream without a database. */
+export type ProxyDeps = {
+  getMatchingApi: (path: string) => Promise<ApiDefinition | null | undefined>;
+  organizationIsActive: (organizationId: number) => Promise<boolean>;
+  logAccess: typeof logAccess;
+  assertSafeTargetUrl: typeof assertSafeTargetUrl;
+  maxRequestBytes: () => number;
+  /** Most requests at the upstream at once; more are refused with 503 PROXY_BUSY. */
+  maxConcurrency: () => number;
+  /** Whole-body deadline for the request body; slower uploads get 408. */
+  bodyTimeoutMs: () => number;
+  /** The client address a request is counted under for the per-client cap. */
+  clientIp: (context: ProxyContext) => string;
+  /** Session-token lookup and upkeep (deprecated gateway credential). */
+  loadSession: typeof getSessionUser;
+  revokeSession: typeof revokeSession;
+  touchSession: typeof touchSessionThrottled;
+  /** GATEWAY_ACCEPT_SESSION_TOKENS. */
+  acceptSessionTokens: () => boolean;
+  /** Gateway API token lookup, scope and last-used upkeep. */
+  loadGatewayToken: typeof loadGatewayToken;
+  tokenScopeIncludes: typeof tokenScopeIncludes;
+  touchGatewayToken: typeof touchGatewayToken;
+  isWithinWindows: typeof isWithinWindows;
+  isAssigned: (userId: number, apiId: number) => Promise<boolean>;
+};
+
+const defaultProxyDeps: ProxyDeps = {
+  getMatchingApi,
+  organizationIsActive,
+  logAccess,
+  assertSafeTargetUrl,
+  maxRequestBytes: () => config.proxyMaxRequestBytes,
+  maxConcurrency: () => config.proxyMaxConcurrency,
+  bodyTimeoutMs: () => config.proxyBodyTimeoutMs,
+  clientIp: ({ headers, server, request }) => getClientIp(headers, server?.requestIP?.(request)?.address),
+  loadSession: getSessionUser,
+  revokeSession,
+  touchSession: touchSessionThrottled,
+  acceptSessionTokens: () => config.gatewayAcceptSessionTokens !== false,
+  loadGatewayToken,
+  tokenScopeIncludes,
+  touchGatewayToken,
+  isWithinWindows,
+  isAssigned
+};
+
+/** One client (IPv6 grouped by /64) may hold at most a quarter of the slots. */
+export function perClientLimit(maxConcurrency: number): number {
+  return Math.max(1, Math.ceil(maxConcurrency / 4));
+}
+
+/**
+ * Requests admitted at once, counting those still reading their body. Bounds
+ * the memory held by buffered bodies across all clients.
+ */
+export function admissionLimit(maxConcurrency: number): number {
+  return maxConcurrency * 4;
+}
+
+function proxyBusy(context: ProxyContext, message: string) {
+  applyForcedProxyHeaders(context.set.headers);
+  context.set.status = 503;
+  context.set.headers["retry-after"] = "1";
+  return buildError("PROXY_BUSY", message);
+}
+
+/** Takes a global slot, or returns false when all are in use. */
+type AcquireSlot = () => boolean;
+/** Counts a request against its gateway API token, or returns false when the token is at its cap. */
+type HoldToken = (tokenId: number) => boolean;
+
+export function createProxyHandler(overrides: Partial<ProxyDeps> = {}) {
+  const deps: ProxyDeps = { ...defaultProxyDeps, ...overrides };
+  // Each proxied request buffers up to the request and response limits in
+  // memory. A global slot (bounding upstream sockets and response buffers) is
+  // taken only once the body has been read under its own deadline, so slow
+  // uploads cannot hold slots. Admission (reading or in flight) is capped at
+  // admissionLimit(max) overall, which bounds buffered request bodies, and at
+  // perClientLimit(max) per client, so one source cannot fill either.
+  let inFlight = 0;
+  let admitted = 0;
+  const perClient = new Map<string, number>();
+  // The per-client cap applies per gateway API token as well, so one token used
+  // from many addresses cannot take more than its share either.
+  const perToken = new Map<number, number>();
+  return async (context: ProxyContext) => {
+    const max = deps.maxConcurrency();
+    const clientKey = ipLimitKey(deps.clientIp(context));
+    const held = perClient.get(clientKey) ?? 0;
+    if (held >= perClientLimit(max)) {
+      return proxyBusy(context, "Too many requests from this client in flight. Try again shortly.");
+    }
+    if (admitted >= admissionLimit(max)) {
+      return proxyBusy(context, "Too many requests in flight. Try again shortly.");
+    }
+    admitted += 1;
+    perClient.set(clientKey, held + 1);
+    let holdsSlot = false;
+    const acquire: AcquireSlot = () => {
+      if (inFlight >= max) {
+        return false;
+      }
+      inFlight += 1;
+      holdsSlot = true;
+      return true;
+    };
+    let heldToken: number | null = null;
+    const holdToken: HoldToken = (tokenId) => {
+      const count = perToken.get(tokenId) ?? 0;
+      if (count >= perClientLimit(max)) {
+        return false;
+      }
+      perToken.set(tokenId, count + 1);
+      heldToken = tokenId;
+      return true;
+    };
+    try {
+      return await proxyRequest(context, deps, acquire, holdToken);
+    } finally {
+      if (heldToken !== null) {
+        const tokenLeft = (perToken.get(heldToken) ?? 1) - 1;
+        if (tokenLeft <= 0) {
+          perToken.delete(heldToken);
+        } else {
+          perToken.set(heldToken, tokenLeft);
+        }
+      }
+      if (holdsSlot) {
+        inFlight -= 1;
+      }
+      admitted -= 1;
+      const left = (perClient.get(clientKey) ?? 1) - 1;
+      if (left <= 0) {
+        perClient.delete(clientKey);
+      } else {
+        perClient.set(clientKey, left);
+      }
+    }
+  };
+}
+
+/** Access-log write that can never change the proxy's response. */
+async function recordAccess(deps: ProxyDeps, entry: AccessLogEntry): Promise<void> {
+  try {
+    await deps.logAccess(entry);
+  } catch (error) {
+    console.error("access log write failed:", dbErrorMessage(error));
+  }
+}
+
+export const handleProxy = createProxyHandler();
+
+async function proxyRequest(context: ProxyContext, deps: ProxyDeps, acquireSlot: AcquireSlot, holdToken: HoldToken) {
   const { request, set, headers, server } = context;
+  // Forced first, so every exit path (404, deny, redirect, 5xx) carries them.
+  applyForcedProxyHeaders(set.headers);
   const start = Date.now();
   const url = new URL(request.url);
   const remoteAddress = server?.requestIP?.(request)?.address;
-  const api = await getMatchingApi(url.pathname);
+
+  if (request.headers.has(LOOP_GUARD_HEADER)) {
+    set.status = 508;
+    return buildError("LOOP_DETECTED", "Request already passed through this gateway");
+  }
+
+  const api = await deps.getMatchingApi(url.pathname);
 
   if (!api) {
     set.status = 404;
     return buildError("API_NOT_FOUND", "API not found", { path: url.pathname });
   }
 
-  const decision = await authorize(api, headers);
+  const decision = await authorize(deps, api, headers);
   if (!decision.allowed) {
     const status = decision.reason!.status;
     if (
@@ -419,34 +803,20 @@ export async function handleProxy(context: {
     ) {
       const accept = (headers.accept as string) || "";
       if (accept.includes("text/html")) {
-        const returnTo = encodeURIComponent(`${url.pathname}${url.search}`);
+        // Login lives on the admin host. No returnTo: the requested path belongs
+        // to the gateway host, not to the admin UI.
         set.status = 302;
-        set.headers["Location"] = `/login?returnTo=${returnTo}`;
+        set.headers["Location"] = gatewayLoginRedirect(config.adminOrigin);
         return;
-      }
-    }
-
-    if (
-      decision.reason!.code === "SESSION_EXPIRED" ||
-      decision.reason!.code === "INVALID_TOKEN"
-    ) {
-      const cookieToken = parseCookies(headers.cookie as string | undefined)[SESSION_COOKIE];
-      if (cookieToken) {
-        set.headers["Set-Cookie"] = buildCookie(SESSION_COOKIE, "", {
-          httpOnly: true,
-          secure: true,
-          sameSite: "Strict",
-          path: "/",
-          maxAgeSeconds: 0
-        });
       }
     }
 
     const errorPayload = buildError(decision.reason!.code, decision.reason!.message, decision.reason!.details ?? {});
     const responseBody = JSON.stringify(errorPayload);
-    await logAccess({
+    await recordAccess(deps, {
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
+      gatewayTokenId: decision.tokenId,
       apiId: api.id,
       method: request.method,
       path: url.pathname,
@@ -463,14 +833,19 @@ export async function handleProxy(context: {
     return errorPayload;
   }
 
+  if (decision.tokenId !== null && !holdToken(decision.tokenId)) {
+    return proxyBusy(context, "Too many requests with this token in flight. Try again shortly.");
+  }
+
   const basePath = api.base_path;
   const suffix = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) : url.pathname;
   const resolvedTarget = resolveUpstreamUrl(api.target_url, suffix || "/");
   if (!resolvedTarget.ok) {
     const errorPayload = buildError("UPSTREAM_FORBIDDEN", resolvedTarget.message);
-    await logAccess({
+    await recordAccess(deps, {
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
+      gatewayTokenId: decision.tokenId,
       apiId: api.id,
       method: request.method,
       path: url.pathname,
@@ -493,24 +868,26 @@ export async function handleProxy(context: {
   const proxyHeaders = filterProxyHeaders(headers);
   proxyHeaders["x-forwarded-for"] = getClientIp(headers, remoteAddress);
   proxyHeaders["x-forwarded-proto"] = "https";
+  proxyHeaders[LOOP_GUARD_HEADER] = "1";
 
   let requestBytes = 0;
   let body: Buffer | undefined;
 
   try {
-    body = await readBodyWithLimit(request, config.proxyMaxRequestBytes);
+    body = await readBodyWithLimit(request, deps.maxRequestBytes(), deps.bodyTimeoutMs());
     requestBytes = body?.length ?? 0;
   } catch (error) {
     if (error instanceof Error && error.message === "REQUEST_TOO_LARGE") {
       const errorPayload = buildError("REQUEST_TOO_LARGE", "Proxy request body exceeds the configured limit");
-      await logAccess({
+      await recordAccess(deps, {
         organizationId: api.organization_id,
         userId: decision.user?.id ?? null,
+      gatewayTokenId: decision.tokenId,
         apiId: api.id,
         method: request.method,
         path: url.pathname,
         status: 413,
-        requestBytes: config.proxyMaxRequestBytes,
+        requestBytes: deps.maxRequestBytes(),
         responseBytes: Buffer.byteLength(JSON.stringify(errorPayload)),
         responseHeaderBytes: 0,
         durationMs: Date.now() - start,
@@ -521,11 +898,38 @@ export async function handleProxy(context: {
       set.status = 413;
       return errorPayload;
     }
+    if (error instanceof Error && error.message === "REQUEST_TIMEOUT") {
+      const errorPayload = buildError("REQUEST_TIMEOUT", "The request body was not received in time");
+      await recordAccess(deps, {
+        organizationId: api.organization_id,
+        userId: decision.user?.id ?? null,
+      gatewayTokenId: decision.tokenId,
+        apiId: api.id,
+        method: request.method,
+        path: url.pathname,
+        status: 408,
+        requestBytes: 0,
+        responseBytes: Buffer.byteLength(JSON.stringify(errorPayload)),
+        responseHeaderBytes: 0,
+        durationMs: Date.now() - start,
+        clientIp: getClientIp(headers, remoteAddress),
+        denyReasonCode: null,
+        createdAtUtc: nowUtc()
+      });
+      set.status = 408;
+      set.headers["connection"] = "close";
+      return errorPayload;
+    }
     throw error;
   }
 
+  // Only now, with the body in hand, is a global slot taken.
+  if (!acquireSlot()) {
+    return proxyBusy(context, "The gateway is busy. Try again shortly.");
+  }
+
   try {
-    const targetSafety = await assertSafeTargetUrl(api.target_url);
+    const targetSafety = await deps.assertSafeTargetUrl(api.target_url);
     if (!targetSafety.ok) {
       throw new Error("UPSTREAM_FORBIDDEN");
     }
@@ -542,7 +946,7 @@ export async function handleProxy(context: {
       throw new Error("UPSTREAM_REDIRECT");
     }
 
-    const upstreamHeaders = filterUpstreamResponseHeaders(upstreamResponse.headers);
+    const upstreamHeaders = buildProxyResponseHeaders(upstreamResponse.headers);
 
     const responseHeaderBytes = computeHeaderBytes(upstreamHeaders);
     const { body: upstreamBody, responseBytes } = await readResponseWithLimit(
@@ -550,9 +954,10 @@ export async function handleProxy(context: {
       config.proxyMaxResponseBytes
     );
 
-    await logAccess({
+    await recordAccess(deps, {
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
+      gatewayTokenId: decision.tokenId,
       apiId: api.id,
       method: request.method,
       path: url.pathname,
@@ -588,9 +993,10 @@ export async function handleProxy(context: {
               : "Upstream request failed"
     );
     const status = 502;
-    await logAccess({
+    await recordAccess(deps, {
       organizationId: api.organization_id,
       userId: decision.user?.id ?? null,
+      gatewayTokenId: decision.tokenId,
       apiId: api.id,
       method: request.method,
       path: url.pathname,

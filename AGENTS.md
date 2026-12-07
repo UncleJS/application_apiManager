@@ -5,31 +5,30 @@ If guidance here conflicts with existing project conventions, follow the project
 
 ## Repository status
 - **Backend**: Bun + Elysia + Drizzle ORM (TypeScript) in `backend/`.
-- **Frontend**: Next.js 14 App Router + Tailwind + shadcn-compatible dark UI in `frontend/`.
-- **Infra**: Rootless Podman + systemd Quadlet units in `.quadlet/`; `infra/` kept for DB reference SQL and Caddyfile template.
+- **Frontend**: Next.js 16 App Router + React 19 + Tailwind + shadcn-compatible dark UI in `frontend/`.
+- **Infra**: Rootless Podman + systemd Quadlet units in `quadlet/`; `infra/` kept for DB reference SQL and Caddyfile template.
 - **Scripts**: `install.sh`, `uninstall.sh`, `start.sh`, `stop.sh`, `rebuild.sh`, `dev.sh`, `logs.sh`, `seed.sh` in `scripts/`.
-- **Dev container**: `Containerfile.dev` (`oven/bun`) + `.quadlet/api-manager-dev.container`.
+- **Dev container**: `Containerfile.dev` (`oven/bun`) + `quadlet/api-manager-dev.container`.
 - Frontend is served over HTTPS via Caddy. phpMyAdmin is opt-in (`ENABLE_PHPMYADMIN=true` or `scripts/install.sh --enable-phpmyadmin`).
-- Auth uses DB-backed sessions with cookie `api_manager_session`.
+- Auth uses DB-backed sessions with cookie `__Host-api_manager_session` (admin host only); the gateway host accepts only `Authorization: Bearer <token>`.
 - OpenAPI spec at `/openapi.json` and Swagger UI at `/docs` only when `DOCS_ENABLED=true`.
 - No Cursor or Copilot rules were found (`.cursor/rules/`, `.cursorrules`, `.github/copilot-instructions.md`).
 
 ## Build, lint, and test commands
 
+Never run `npm`, `npx`, `bun`, `node` or any build, lint or test on the host. Everything runs in containers: the app through `scripts/`, and checks inside the dev container (`scripts/dev.sh` builds and starts `api-manager-dev`; dependencies are installed in its image).
+
 ### Backend (`backend/`)
-- Install: `npm install`
-- Dev server: `npm run dev`
-- Build: `npm run build`
-- Start: `npm run start`
-- Lint: `npm run lint`
-- Seed (dev/test): `npm run seed`
+- Build: `podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun run build'`
+- Lint: `podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun run lint'`
+- Run the app: `scripts/install.sh` then `scripts/start.sh` (after code changes: `scripts/rebuild.sh`)
+- Seed (dev/test): `scripts/seed.sh`
 
 ### Frontend (`frontend/`)
-- Install: `npm install`
-- Dev server: `npm run dev`
-- Build: `npm run build`
-- Preview: `npm run preview`
-- Lint: `npm run lint`
+- Build: `podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun run build'`
+- Lint: `podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun run lint'`
+- Typecheck: `podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bunx tsc --noEmit'`
+- Run the app: `scripts/start.sh`, then open `https://admin.localhost:1100`
 
 ### Podman scripts
 - Setup: `scripts/install.sh`
@@ -46,33 +45,20 @@ If guidance here conflicts with existing project conventions, follow the project
 - Container names are explicit (no `_1` suffix), e.g., `api-manager-backend`, `api-manager-mariadb`.
 
 ### Tests
-- Tests: `bun test` from `backend/` and from `frontend/` (`BOOTSTRAP_ADMIN=false` is set by the backend `npm test` / `bun test` script).
+- Tests, in the dev container: `podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun test'` and the same with `/workspace/frontend` (the backend test script sets `BOOTSTRAP_ADMIN=false`; the frontend preload in `bunfig.toml` pins `TZ=America/New_York` and `en_US`).
+- Single test: add `-t '<name pattern>'` or a file path after `bun test` in the same `podman exec` command.
 
 ### Health checks
-- Healthchecks are configured in Quadlet container units (`.quadlet/*.container`) for DB, backend, and frontend.
+- Healthchecks are configured in Quadlet container units (`quadlet/*.container`) for DB, backend, and frontend.
 
 ### Reports
 - Report endpoints accept optional `from` and `to` query params (ISO date or datetime).
 
-### Common single-test patterns (use only if repo matches)
-- JavaScript/TypeScript (Jest): `npx jest <testNameOrPath>` or `npm test -- <pattern>`.
-- JavaScript/TypeScript (Vitest): `npx vitest <testNameOrPath>` or `npm test -- <pattern>`.
-- JavaScript/TypeScript (Mocha): `npx mocha <file> --grep <pattern>`.
-- Python (pytest): `pytest <path> -k <pattern>`.
-- Go: `go test ./path/to/pkg -run <TestName>`.
-- Rust (cargo): `cargo test <test_name>`.
-- Java (Gradle): `./gradlew test --tests <TestClass.testMethod>`.
-- Java (Maven/Surefire): `mvn -Dtest=ClassName#testMethod test`.
-- Ruby (RSpec): `bundle exec rspec <file>:<line>`.
-- PHP (PHPUnit): `vendor/bin/phpunit --filter <pattern> <file>`.
-- .NET (xUnit/NUnit/MSTest): `dotnet test --filter <expression>`.
-
 ### Recommended canonical commands
-- Backend build: `npm run build` (from `backend/`)
-- Backend lint: `npm run lint` (from `backend/`)
-- Frontend build: `npm run build` (from `frontend/`)
-- Frontend lint: `npm run lint` (from `frontend/`)
-- No formatter/test commands yet
+All in the dev container (`scripts/dev.sh` first):
+- Backend build / lint / test: `podman exec api-manager-dev sh -lc 'cd /workspace/backend && bun run build && bun run lint && bun test'`
+- Frontend build / lint / test: `podman exec api-manager-dev sh -lc 'cd /workspace/frontend && bun run build && bun run lint --max-warnings=0 && bun test'`
+- No formatter command yet
 
 ## Code style guidelines
 - Follow existing conventions in the repo; if none exist, use the defaults below.
@@ -182,8 +168,8 @@ If guidance here conflicts with existing project conventions, follow the project
 - None found at the time of writing.
 
 # Data / Time Conventions
-·	Database stores UTC timestamps.
-·	Frontend displays SAST in YYYY-MM-DD HH:mm.
+·	Database stores UTC timestamps in `*_UTC` columns (e.g. `created_UTC`); APIs send ISO 8601 with Z.
+·	Frontend displays the viewer's local time as yyyy-MM-dd HH:mm:ss (24-hour). Access windows (start/end times) are wall-clock times in `ACCESS_WINDOW_TZ` (default Africa/Johannesburg).
 ·	Never store local time in DB.
 ·	Access logs include response header bytes (response_header_bytes).
 ·	Frontend date inputs use YYYY-MM-DD format.
@@ -204,13 +190,14 @@ If guidance here conflicts with existing project conventions, follow the project
 
 
 ## Appendix: command placeholders (replace with real ones)
-- Build: `npm run build` (from `backend/` or `frontend/`)
-- Lint: `npm run lint` (from `backend/` or `frontend/`)
+Run these in the dev container: `podman exec api-manager-dev sh -lc 'cd /workspace/<backend|frontend> && <command>'`. Never on the host.
+- Build: `bun run build`
+- Lint: `bun run lint`
 - Format: `<command>`
-- Test (all): `<command>`
-- Test (single): `<command>`
-- Dev server: `npm run dev` (from `backend/` or `frontend/`)
-- Typecheck: `npm run build` (backend) / `tsc --noEmit` (frontend if added)
+- Test (all): `bun test`
+- Test (single): `bun test -t '<name pattern>'`
+- Run the app: `scripts/start.sh` (after code changes: `scripts/rebuild.sh`)
+- Typecheck: `bun run build` (backend) / `bunx tsc --noEmit` (frontend)
 - Clean: `<command>`
 - Docs: `<command>`
 - Release: `<command>`
@@ -242,7 +229,7 @@ Instead use:
 ## REDIRECTED tools — use sandbox equivalents
 
 ### Shell (>20 lines output)
-Shell is ONLY for: `git`, `mkdir`, `rm`, `mv`, `cd`, `ls`, `npm install`, `pip install`, and other short-output commands.
+Shell is ONLY for: `git`, `mkdir`, `rm`, `mv`, `cd`, `ls`, `podman`, `systemctl --user`, the repo's `scripts/`, and other short-output commands (never `npm`, `bun` or `pip` on the host).
 For everything else, use:
 - `context-mode_ctx_batch_execute(commands, queries)` — run multiple commands + search in ONE call
 - `context-mode_ctx_execute(language: "shell", code: "...")` — run in sandbox, only stdout enters context

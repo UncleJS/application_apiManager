@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import type { AuthUser } from "../middleware/authenticate";
 import type { ErrorPayload } from "../utils/errors";
 
@@ -21,6 +23,8 @@ export type ProtectedContext<
   // authUser with a populated _authError, and handlers only ever return
   // _authError inside their `if (!authUser)` branch.
   _authError: ErrorPayload;
+  // Status for a refused request (401, or 403 for an archived user or org).
+  _authStatus?: number;
   set: ResponseSet;
   headers: HeaderMap;
 };

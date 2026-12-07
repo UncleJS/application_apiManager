@@ -1,18 +1,109 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
 {
+  # No admin API on :2019: nothing in the pod can push a new config.
+  admin off
+  # The internal CA stays inside the container; never touch a trust store.
+  skip_install_trust
   auto_https disable_redirects
+  servers {
+    # The pod publishes TCP only, so HTTP/3 can never be reached: serve h1/h2
+    # only, which also stops Caddy sending an Alt-Svc header on any host.
+    protocols h1 h2
+    timeouts {
+      read_header 10s
+      read_body 60s
+      # Admin UI/API (and phpMyAdmin) answers are short.
+      write 90s
+      idle 2m
+    }
+  }
+  # The gateway listener (install.sh fills in its port) has no write timeout:
+  # PROXY_TIMEOUT_MS is an idle timeout on the upstream socket, so a slow but
+  # live upstream may legitimately take longer than any fixed limit here, and
+  # the backend already ends a stalled upstream.
+  servers :__GATEWAY_PORT__ {
+    protocols h1 h2
+    timeouts {
+      read_header 10s
+      read_body 60s
+      idle 2m
+    }
+  }
 }
 
 (security_headers) {
   header {
+    # Apply after the upstream response, replacing (not duplicating) its values.
+    defer
     X-Content-Type-Options nosniff
     Referrer-Policy no-referrer
     X-Frame-Options DENY
+    -Server
   }
 }
 
-https://localhost:55000 {
+# Admin host only, on top of security_headers. The UI's CSP is set per
+# request by Next (frontend/proxy.ts, it needs a nonce), so it is not here;
+# the ?-default below is a strict fallback only for responses that came back
+# without one (the API's JSON, static files, errors).
+# Not for the gateway: proxied APIs may legitimately be used cross-origin.
+(admin_headers) {
+  header {
+    defer
+    ?Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    Cross-Origin-Opener-Policy same-origin
+    Cross-Origin-Resource-Policy same-origin
+    Permissions-Policy "accelerometer=(), autoplay=(), bluetooth=(), browsing-topics=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()"
+  }
+}
+
+# One JSON access log line per request, to stdout (journald via LogDriver).
+(access_log) {
+  log {
+    output stdout
+    format json
+  }
+}
+
+# Admin host: the UI plus the management API under /api. /api goes to the
+# backend's admin listener (3001), which has no proxy catch-all.
+https://admin.localhost:1100 {
   import security_headers
+  import admin_headers
+  import access_log
+  encode zstd gzip
+  request_body {
+    max_size 2MB
+  }
+  # Next passes the CSP nonce to the page in this request header; a client
+  # must never be able to supply one.
+  request_header -X-Nonce
   route {
+    # Sign-out: a successful one also tells the browser to drop this origin's
+    # HTTP cache. Not "cookies" (that clears the whole registrable domain; the
+    # backend already expires its own cookie) and not "storage" (that would
+    # wipe the saved theme). Only on a 2xx, so a rejected (cross-site) request
+    # does nothing.
+    @logout {
+      method POST
+      path /api/auth/logout
+    }
+    handle @logout {
+      uri strip_prefix /api
+      reverse_proxy 127.0.0.1:3001 {
+        header_up Host {host}
+        header_up X-Forwarded-Proto https
+        @ok status 2xx
+        handle_response @ok {
+          # The upstream's headers are already kept here; copy_response_headers
+          # on top would send each of them (Set-Cookie too) twice.
+          header Clear-Site-Data "\"cache\""
+          copy_response
+        }
+      }
+    }
+
     handle_path /api/* {
       reverse_proxy 127.0.0.1:3001 {
         header_up Host {host}
@@ -28,11 +119,49 @@ https://localhost:55000 {
   tls internal
 }
 
-https://localhost:55001 {
+# Plain localhost never serves the app: send it to the admin host.
+https://localhost:1100 {
   import security_headers
-  reverse_proxy 127.0.0.1:3001 {
+  redir https://admin.localhost:1100{uri} 308
+  tls internal
+}
+
+# Gateway host: proxied APIs ONLY, served by the backend's gateway listener
+# (3002). No admin routes, no UI, and the admin session cookie is never sent
+# here (it is a host-only __Host- cookie of the admin host) nor read.
+https://gw.localhost:1101 {
+  import security_headers
+  import access_log
+  # Same cap as the backend's PROXY_MAX_REQUEST_BYTES (install.sh fills it in
+  # from .env), so an oversized body is cut off at the edge.
+  request_body {
+    max_size __PROXY_MAX_REQUEST_BYTES__
+  }
+  # Belt and braces: the backend forces these on every gateway response; Caddy
+  # forces them too, so even a response the backend never produced (a 502 from
+  # Caddy itself) is sandboxed.
+  header {
+    defer
+    Content-Security-Policy "sandbox; default-src 'none'; frame-ancestors 'none'"
+    Cross-Origin-Resource-Policy same-origin
+  }
+  reverse_proxy 127.0.0.1:3002 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
+    header_up -Cookie
   }
   tls internal
+}
+
+https://localhost:1101 {
+  import security_headers
+  redir https://gw.localhost:1101{uri} 308
+  tls internal
+}
+
+# Pod-internal health endpoint for the edge container's HealthCmd. Plain HTTP
+# on loopback inside the pod only; never published.
+http://127.0.0.1:2080 {
+  bind 127.0.0.1
+  respond /healthz "ok" 200
 }

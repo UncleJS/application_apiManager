@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { t, type TSchema } from "elysia";
 
 /**
@@ -46,7 +48,16 @@ export const authErrors = { 401: ErrorResponse, 403: ErrorResponse };
 
 // ── auth ──────────────────────────────────────────────────────────────────────
 export const MeResponse = obj({
-  user: obj({ id: Num, role: Str, organizationId: Num, username: t.Optional(Str) })
+  user: obj({
+    id: Num,
+    role: Str,
+    organizationId: Num,
+    username: t.Optional(Str),
+    // True until the user sets a new password (POST /auth/password).
+    mustChangePassword: t.Optional(t.Boolean())
+  }),
+  // IANA zone access windows are evaluated in (ACCESS_WINDOW_TZ).
+  accessWindowTimeZone: t.String({ description: "IANA time zone of access windows, e.g. Africa/Johannesburg" })
 });
 
 // ── orgs ──────────────────────────────────────────────────────────────────────
@@ -81,7 +92,7 @@ export const ApiItem = obj({
   organization_id: Num,
   name: Str,
   base_path: Str,
-  target_url: Str,
+  target_url: t.Optional(Str), // admins only; omitted for plain users
   is_public: Flag,
   is_enabled: Flag,
   always_on: Flag,
@@ -102,7 +113,10 @@ export const WindowItem = obj({
   is_active: Flag,
   created_at_utc: Utc
 });
-export const WindowList = obj({ items: t.Array(WindowItem) });
+export const WindowList = obj({
+  items: t.Array(WindowItem),
+  timeZone: t.String({ description: "IANA time zone (ACCESS_WINDOW_TZ) that start_time and end_time are in, e.g. Africa/Johannesburg" })
+});
 
 // ── permissions ───────────────────────────────────────────────────────────────
 export const PermissionList = obj({ items: t.Array(Num) });
@@ -166,3 +180,29 @@ export const ReportResponse = obj({
   items: t.Array(ReportRow),
   totals: obj(reportMetrics)
 });
+
+// ── gateway API tokens ────────────────────────────────────────────────────────
+// No field here ever carries a token secret or hash; only the create response
+// (TokenCreated) holds the token, once.
+const TokenScope = obj({ id: Num, name: Str, base_path: Str });
+export const TokenItem = obj({
+  id: Num, // BIGINT → string under mysql2
+  name: Str,
+  token_prefix: Str,
+  user_id: Num,
+  username: Str,
+  organization_id: Num,
+  organization_name: Str,
+  created_at_utc: Utc,
+  expires_at_utc: Utc,
+  last_used_at_utc: UtcNull,
+  revoked_at_utc: UtcNull,
+  state: t.Union([t.Literal("active"), t.Literal("expired"), t.Literal("revoked")]),
+  apis: t.Array(TokenScope)
+});
+export const TokenList = obj({ items: t.Array(TokenItem) });
+export const MyTokenList = obj({ items: t.Array(TokenItem), max_ttl_days: Num });
+export const TokenScopeList = obj({
+  items: t.Array(obj({ id: Num, name: Str, base_path: Str, organization_id: Num, organization_name: Str }))
+});
+export const TokenCreated = obj({ id: Num, token: Str, token_prefix: Str, expires_at_utc: Utc });

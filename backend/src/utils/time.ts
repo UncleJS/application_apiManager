@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 export function isFiveMinuteIncrement(time: string): boolean {
   const parts = time.split(":");
   if (parts.length < 2) {

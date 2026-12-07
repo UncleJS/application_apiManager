@@ -38,3 +38,6 @@ credentials.json
 *.credentials
 *.htpasswd
 htpasswd
+
+# install.sh scratch directories
+.render.*/

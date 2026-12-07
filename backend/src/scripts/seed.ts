@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { DateTime } from "luxon";
-import type { PoolConnection } from "mysql2/promise";
 import { hashPassword } from "../auth";
 import { db, pool } from "../db/client";
+import { config } from "../config";
 import { sql } from "drizzle-orm";
 import { nowUtc, toUtcSql } from "../utils/datetime";
 import { assertSeedAllowed, assertSeedPassword } from "../utils/seedGuard";
@@ -11,10 +13,6 @@ const LOOKUP_TABLES = {
   user_statuses: "user_statuses",
   roles: "roles"
 } as const;
-
-type BatchConnection = PoolConnection & {
-  batch: (sqlText: string, values: unknown[][]) => Promise<unknown>;
-};
 
 function getSeedPassword(): string {
   return assertSeedPassword();
@@ -45,7 +43,7 @@ async function getIdByName(table: keyof typeof LOOKUP_TABLES, name: string): Pro
 async function ensureOrganization(name: string, statusId: number): Promise<number> {
   const now = nowUtc();
   await db.execute(
-    sql`INSERT IGNORE INTO organizations (name, status_id, created_at_utc, updated_at_utc) VALUES (${name}, ${statusId}, ${now}, ${now})`
+    sql`INSERT IGNORE INTO organizations (name, status_id, created_UTC, updated_UTC) VALUES (${name}, ${statusId}, ${now}, ${now})`
   );
   const rows = await db.execute(sql`SELECT id FROM organizations WHERE name = ${name}`);
   return (rows[0] as unknown as { id: number }[])[0].id;
@@ -60,7 +58,7 @@ async function ensureUser(params: {
   const now = nowUtc();
   const passwordHash = await hashPassword(getSeedPassword());
   await db.execute(
-    sql`INSERT IGNORE INTO users (username, password_hash, organization_id, role_id, status_id, created_at_utc, updated_at_utc) VALUES (${params.username}, ${passwordHash}, ${params.organizationId}, ${params.roleId}, ${params.statusId}, ${now}, ${now})`
+    sql`INSERT IGNORE INTO users (username, password_hash, organization_id, role_id, status_id, created_UTC, updated_UTC) VALUES (${params.username}, ${passwordHash}, ${params.organizationId}, ${params.roleId}, ${params.statusId}, ${now}, ${now})`
   );
   const rows = await db.execute(sql`SELECT id FROM users WHERE username = ${params.username}`);
   return (rows[0] as unknown as { id: number }[])[0].id;
@@ -77,7 +75,7 @@ async function ensureApi(params: {
 }): Promise<number> {
   const now = nowUtc();
   await db.execute(
-    sql`INSERT IGNORE INTO api_definitions (organization_id, name, base_path, target_url, is_public, is_enabled, always_on, created_at_utc, updated_at_utc) VALUES (${params.organizationId}, ${params.name}, ${params.basePath}, ${params.targetUrl}, ${params.isPublic ? 1 : 0}, ${params.isEnabled ? 1 : 0}, ${params.alwaysOn ? 1 : 0}, ${now}, ${now})`
+    sql`INSERT IGNORE INTO api_definitions (organization_id, name, base_path, target_url, is_public, is_enabled, always_on, created_UTC, updated_UTC) VALUES (${params.organizationId}, ${params.name}, ${params.basePath}, ${params.targetUrl}, ${params.isPublic ? 1 : 0}, ${params.isEnabled ? 1 : 0}, ${params.alwaysOn ? 1 : 0}, ${now}, ${now})`
   );
   const rows = await db.execute(
     sql`SELECT id FROM api_definitions WHERE organization_id = ${params.organizationId} AND base_path = ${params.basePath}`
@@ -94,7 +92,7 @@ async function replaceWindows(
   const now = nowUtc();
   for (const window of windows) {
     await db.execute(
-      sql`INSERT INTO access_windows (subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_at_utc) VALUES (${subjectType}, ${subjectId}, ${window.day}, ${window.start}, ${window.end}, 1, ${now})`
+      sql`INSERT INTO access_windows (subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC) VALUES (${subjectType}, ${subjectId}, ${window.day}, ${window.start}, ${window.end}, 1, ${now})`
     );
   }
 }
@@ -104,7 +102,7 @@ async function replaceAssignments(userId: number, apiIds: number[]) {
   const now = nowUtc();
   for (const apiId of apiIds) {
     await db.execute(
-      sql`INSERT INTO user_api_permissions (user_id, api_id, created_at_utc) VALUES (${userId}, ${apiId}, ${now})`
+      sql`INSERT INTO user_api_permissions (user_id, api_id, created_UTC) VALUES (${userId}, ${apiId}, ${now})`
     );
   }
 }
@@ -238,7 +236,7 @@ export async function seedAccessLogs(timezone: string): Promise<void> {
 
   const methods = ["GET", "POST", "PUT", "PATCH"];
 
-  const mysqlPool = await (pool as unknown as { getConnection: () => Promise<BatchConnection> }).getConnection();
+  const mysqlPool = await pool.getConnection();
   try {
     let inserted = 0;
     while (inserted < totalRows) {
@@ -278,9 +276,9 @@ export async function seedAccessLogs(timezone: string): Promise<void> {
         const durationMs = 10 + Math.floor(Math.random() * 1990);
         batch.push([api.organization_id, userId, api.id, method, path, status, requestBytes, responseBytes, responseHeaderBytes, durationMs, randomIp(), denyReasonId, createdAtUtc]);
       }
-      await mysqlPool.batch(
-        "INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        batch
+      await mysqlPool.query(
+        "INSERT INTO access_logs (organization_id, user_id, api_id, method, path, status, request_bytes, response_bytes, response_header_bytes, duration_ms, client_ip, deny_reason_id, created_UTC) VALUES ?",
+        [batch]
       );
       inserted += batchCount;
       if (inserted >= nextLogAt) {
@@ -297,7 +295,7 @@ async function ensureGlobalOrgId(): Promise<number> {
   const statusId = await getIdByName("organization_statuses", "active");
   const now = nowUtc();
   await db.execute(
-    sql`INSERT IGNORE INTO organizations (name, status_id, created_at_utc, updated_at_utc) VALUES ('Global', ${statusId}, ${now}, ${now})`
+    sql`INSERT IGNORE INTO organizations (name, status_id, created_UTC, updated_UTC) VALUES ('Global', ${statusId}, ${now}, ${now})`
   );
   const rows = await db.execute(sql`SELECT id FROM organizations WHERE name = 'Global'`);
   return (rows[0] as unknown as { id: number }[])[0].id;
@@ -315,7 +313,7 @@ async function runSeed() {
     await seedDevData(globalOrgId);
   }
   if (seedAccess) {
-    await seedAccessLogs("Africa/Johannesburg");
+    await seedAccessLogs(config.accessWindowTimeZone);
   }
 }
 

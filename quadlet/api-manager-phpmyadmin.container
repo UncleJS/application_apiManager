@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=API Manager - phpMyAdmin (opt-in)
+# Ordering only (Wants= + After=): a MariaDB restart leaves phpMyAdmin running.
+# Pod= adds the only hard dependency (BindsTo= the pod service).
+Wants=api-manager-mariadb.service
+After=api-manager-mariadb.service
+
+[Container]
+Image=docker.io/library/phpmyadmin:5.2.3
+ContainerName=api-manager-phpmyadmin
+Pod=api-manager-pod.pod
+# Started on its own (install.sh, start.sh, or default.target at boot), not by
+# the pod: starting the pod brings up MariaDB only, so install.sh can run the
+# migrations before a new backend starts. Still stopped with the pod.
+StartWithPod=false
+# Reached only through Caddy (https://pma.localhost:1102, basic_auth in front).
+# Users then log in with a MariaDB account (phpMyAdmin's cookie login).
+Environment=PMA_HOST=127.0.0.1
+Environment=PMA_PORT=3306
+# Apache listens on 8080 inside the pod, so it needs no NET_BIND_SERVICE.
+Environment=APACHE_PORT=8080
+Environment=PMA_ABSOLUTE_URI=https://pma.localhost:1102/
+# config.inc.php requires this file (the cookie-encryption key). The image's
+# entrypoint would write it into /etc/phpmyadmin, which root cannot do without
+# DAC_OVERRIDE; install.sh makes it a secret instead, readable by www-data (33).
+Secret=api-manager-pma-blowfish,type=mount,target=/etc/phpmyadmin/config.secret.inc.php,uid=0,gid=33,mode=0440
+# Apache starts as root and drops its workers to www-data: that setuid/setgid
+# is the only privilege it needs. Without SETUID/SETGID the workers stay root.
+# Not ReadOnly: the image's entrypoint rewrites /etc/apache2 for APACHE_PORT.
+DropCapability=ALL
+AddCapability=SETUID SETGID
+NoNewPrivileges=true
+Memory=256m
+PidsLimit=256
+Timezone=UTC
+LogDriver=journald
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1:8080/
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

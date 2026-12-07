@@ -1,17 +1,33 @@
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? "/api";
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
+import { parseRetryAfter } from "@/lib/password";
+
+// The admin API is only reachable same-origin, through the admin host's /api.
+// The backend's CSRF check rejects other origins, so there is no override.
+const API_BASE_URL = "/api";
 
 export type ApiError = { message: string; code?: string };
 
 export class RequestError extends Error {
   status: number;
   code?: string;
+  /** Server reference for support ("Reference: <id>"), from the body or X-Request-Id. */
+  requestId?: string;
+  /** Seconds from Retry-After on a 429. */
+  retryAfterSeconds?: number;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    extra: { requestId?: string; retryAfterSeconds?: number } = {}
+  ) {
     super(message);
     this.name = "RequestError";
     this.status = status;
     this.code = code;
+    this.requestId = extra.requestId;
+    this.retryAfterSeconds = extra.retryAfterSeconds;
   }
 }
 
@@ -25,6 +41,8 @@ export type User = {
   organization_name: string;
   status_name: string;
   status_id: number;
+  /** From /auth/me: the user must change their password before anything else. */
+  must_change_password?: boolean;
 };
 
 export type Org = {
@@ -38,7 +56,8 @@ export type ApiRecord = {
   id: number;
   name: string;
   base_path: string;
-  target_url: string;
+  /** Only sent to admins; plain users never see where an API points. */
+  target_url?: string;
   is_public: boolean;
   is_enabled: boolean;
   always_on: boolean;
@@ -99,45 +118,67 @@ export type ReportResult = {
   totals: ReportRow;
 };
 
+/**
+ * Requests whose 401/403 must not trigger the global sign-out redirect. On
+ * /auth/password a 401 usually means a wrong current password, which the form
+ * shows itself (it also handles SESSION_REVOKED there).
+ */
+const AUTH_FLOW_PATHS = new Set(["/auth/login", "/auth/logout", "/auth/password"]);
+
+/** Detail of the window "auth:required" event fired when the session is lost. */
+export type AuthRequiredDetail = { status: number; code?: string };
+
+/**
+ * Window event fired when any call answers 403 PASSWORD_CHANGE_REQUIRED: the
+ * signed-in user must set a new password before using the admin API.
+ */
+export const PASSWORD_CHANGE_REQUIRED_EVENT = "auth:password-change-required";
+
 async function request<T = unknown>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
-    credentials: "include",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
       ...(options.headers ?? {}),
+      // Required by the backend CSRF check on every state-changing request,
+      // including body-less POSTs (archive, unarchive, revoke, logout).
+      "X-Requested-With": "XMLHttpRequest",
     },
   });
 
-  if (res.status === 401) {
-    let message = "Unauthorized";
-    let code: string | undefined;
-    try {
-      const body = await res.json();
-      message = body?.message ?? message;
-      code = body?.code;
-    } catch {}
-
-    if (typeof window !== "undefined") {
-      if (code === "AUTH_REQUIRED" || code === "INVALID_TOKEN" || code === "SESSION_EXPIRED") {
-        window.dispatchEvent(new Event("auth:required"));
-      }
-    }
-    throw new RequestError(message, 401, code ?? "AUTH_REQUIRED");
-  }
-
   if (!res.ok) {
-    let msg = res.statusText;
+    let msg = res.status === 401 ? "Unauthorized" : res.statusText;
     let code: string | undefined;
+    let requestId: string | undefined;
     try {
       const body = await res.json();
-      msg = body?.message ?? msg;
-      code = body?.code;
+      if (typeof body?.message === "string") msg = body.message;
+      if (typeof body?.code === "string") code = body.code;
+      if (typeof body?.requestId === "string") requestId = body.requestId;
     } catch {}
-    throw new RequestError(msg, res.status, code);
+    if (res.status === 401) code ??= "AUTH_REQUIRED";
+    requestId ??= res.headers.get("x-request-id") ?? undefined;
+    const retryAfterSeconds =
+      res.status === 429 ? parseRetryAfter(res.headers.get("retry-after")) ?? undefined : undefined;
+
+    if (res.status === 403 && code === "PASSWORD_CHANGE_REQUIRED" && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(PASSWORD_CHANGE_REQUIRED_EVENT));
+    }
+
+    // The session is gone (401) or the user was archived while signed in
+    // (403 USER_ARCHIVED) or their organization was (403 ORG_ARCHIVED): sign
+    // out and send them to /login. A failed sign-in
+    // or sign-out is reported to the caller instead.
+    const sessionLost =
+      res.status === 401 || (res.status === 403 && (code === "USER_ARCHIVED" || code === "ORG_ARCHIVED"));
+    if (sessionLost && !AUTH_FLOW_PATHS.has(path) && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent<AuthRequiredDetail>("auth:required", { detail: { status: res.status, code } }));
+    }
+    throw new RequestError(msg, res.status, code, { requestId, retryAfterSeconds });
   }
 
   const text = await res.text();
@@ -162,7 +203,20 @@ export async function getMe() {
     role: string;
     organizationId: number;
     username?: string;
+    mustChangePassword?: boolean;
   } }>("/auth/me");
+}
+
+/**
+ * Change the signed-in user's password. On success the backend signs out every
+ * other session; this one stays valid. revokeApiTokens also revokes all of the
+ * user's gateway API tokens (off by default).
+ */
+export async function changePassword(currentPassword: string, newPassword: string, revokeApiTokens = false) {
+  return request<OkResult>("/auth/password", {
+    method: "POST",
+    body: JSON.stringify({ currentPassword, newPassword, revokeApiTokens }),
+  });
 }
 
 export async function logout() {
@@ -280,7 +334,9 @@ export async function unassignPermission(data: { userId: number; apiId: number }
 
 // Windows
 export async function getWindows(subjectType: "user" | "api", subjectId: number) {
-  return request<{ items: Window[] }>(
+  // timeZone: the zone windows are evaluated in (ACCESS_WINDOW_TZ), once the
+  // backend sends it.
+  return request<{ items: Window[]; timeZone?: string }>(
     `/windows?subjectType=${subjectType}&subjectId=${subjectId}`
   );
 }
@@ -352,4 +408,53 @@ export async function getSessions(opts?: { userId?: number; orgId?: number }) {
 
 export async function revokeSession(sessionId: number) {
   return request(`/sessions/${sessionId}/revoke`, { method: "POST" });
+}
+
+// Gateway API tokens
+export type GatewayTokenApi = { id: number; name: string; base_path: string };
+
+export type GatewayToken = {
+  id: number;
+  name: string;
+  token_prefix: string;
+  user_id: number;
+  username: string;
+  organization_id: number;
+  organization_name: string;
+  created_at_utc: string;
+  expires_at_utc: string;
+  last_used_at_utc: string | null;
+  revoked_at_utc: string | null;
+  state: "active" | "expired" | "revoked";
+  apis: GatewayTokenApi[];
+};
+
+export type GatewayTokenScope = GatewayTokenApi & { organization_id: number; organization_name: string };
+
+/** The create response: `token` is the secret, returned this once only. */
+export type GatewayTokenCreated = { id: number; token: string; token_prefix: string; expires_at_utc: string };
+
+export async function getMyTokens() {
+  return request<{ items: GatewayToken[]; max_ttl_days: number }>("/tokens/mine");
+}
+
+export async function getTokenScopes() {
+  return request<{ items: GatewayTokenScope[] }>("/tokens/scopes");
+}
+
+export async function getAllTokens(opts?: { userId?: number; orgId?: number }) {
+  const p = new URLSearchParams();
+  if (opts?.userId) p.set("userId", String(opts.userId));
+  if (opts?.orgId) p.set("orgId", String(opts.orgId));
+  const s = p.toString();
+  return request<{ items: GatewayToken[] }>(`/tokens${s ? `?${s}` : ""}`);
+}
+
+/** ttlDays: the server adds it to its own clock, so a skewed browser clock cannot push past the maximum. */
+export async function createToken(data: { name: string; apiIds: number[]; ttlDays: number }) {
+  return request<GatewayTokenCreated>("/tokens", { method: "POST", body: JSON.stringify(data) });
+}
+
+export async function revokeToken(tokenId: number) {
+  return request<OkResult>(`/tokens/${tokenId}/revoke`, { method: "POST" });
 }

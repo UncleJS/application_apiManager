@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=API Manager - Dev UI (next dev, replaces the frontend)
+# Development only; installed by scripts/dev.sh --ui, never by install.sh.
+# It takes the frontend's place inside the pod (same port 3000), so Caddy
+# keeps routing /api/* to the backend and everything else to Next: the
+# browser sees the same origin, cookies and CSRF Origin as in production.
+# Conflicts= makes starting one stop the other.
+Conflicts=api-manager-frontend.service
+Wants=api-manager-backend.service
+After=api-manager-backend.service
+
+[Container]
+Image=localhost/api-manager-dev:latest
+ContainerName=api-manager-dev-ui
+Pod=api-manager-pod.pod
+StartWithPod=false
+# No .env and no secrets: the UI only talks to the backend through Caddy.
+Environment=NEXT_TELEMETRY_DISABLED=1
+WorkingDir=/workspace/frontend
+Exec=bun --bun run next dev --hostname 0.0.0.0 --port 3000
+DropCapability=ALL
+NoNewPrivileges=true
+Memory=3g
+PidsLimit=1024
+Timezone=UTC
+LogDriver=journald
+HealthCmd=wget -q -O /dev/null http://127.0.0.1:3000/login
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=12
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=30

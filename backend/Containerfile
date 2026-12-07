@@ -1,28 +1,49 @@
-FROM oven/bun:1-alpine AS base
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Backend images. Two targets from one file:
+#   runner  (default, last stage): the API server. Production dependencies only,
+#           code owned by root and read-only to the app user.
+#   migrate (--target migrate):    drizzle-kit and the migration files, used by
+#           install.sh as a one-shot container to apply migrations.
+# Bun is pinned to the same 1.x.y-alpine tag in every Containerfile; see
+# "Image pinning" in docs/operations.md for how to bump it.
+FROM docker.io/oven/bun:1.4.5-alpine AS base
+# oven/bun 1.4.5-alpine (the newest 1.x) still ships Alpine packages that have
+# published fixes (busybox, openssl). Take them; drop this once the image has them.
+RUN apk upgrade --no-cache
 WORKDIR /app
 
-# Install dependencies only
-FROM base AS deps
-COPY package.json bun.lock* ./
+# All dependencies (drizzle-kit, eslint, types): only the migrate target uses them.
+FROM base AS deps-all
+COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
-# Production image
+# Runtime dependencies only.
+FROM base AS deps-prod
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
+
+FROM base AS migrate
+COPY --from=deps-all /app/node_modules ./node_modules
+COPY package.json drizzle.config.ts tsconfig.json ./
+COPY src/db ./src/db
+RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
+# No home dir: bun and drizzle-kit write their caches under $HOME (a tmpfs
+# /tmp at runtime; the root filesystem is read-only).
+ENV HOME=/tmp
+USER 10001
+CMD ["bun", "run", "db:migrate"]
+
 FROM base AS runner
-WORKDIR /app
-
-RUN apk add --no-cache openssl \
-  && addgroup -S app \
-  && adduser -S -G app app
-
-COPY --from=deps /app/node_modules ./node_modules
-COPY package.json ./
-COPY drizzle.config.ts ./
+# Fixed uid/gid so the Quadlet Secret= mounts can be owned by the app user.
+RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
+COPY --from=deps-prod /app/node_modules ./node_modules
+COPY package.json tsconfig.json ./
 COPY src ./src
-COPY tsconfig.json ./
-RUN chown -R app:app /app
-
 ENV NODE_ENV=production
-EXPOSE 3001
-USER app
-
+EXPOSE 3001 3002
+# No home dir: bun and drizzle-kit write their caches under $HOME (a tmpfs
+# /tmp at runtime; the root filesystem is read-only).
+ENV HOME=/tmp
+USER 10001
 CMD ["bun", "run", "src/index.ts"]

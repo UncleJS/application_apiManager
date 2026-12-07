@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { Elysia, t } from "elysia";
 import { db } from "../db/client";
 import { sql } from "drizzle-orm";
@@ -5,6 +7,7 @@ import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
 import { nowUtc } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
+import { checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { PermissionList, OkResponse, ErrorResponse, authErrors } from "../schemas/responses";
 
@@ -62,15 +65,14 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       if (roleError) { set.status = roleError.status; return roleError.error; }
       const sameOrg = await ensureSameOrg(body.userId, body.apiId);
       if (!sameOrg) { set.status = 403; return buildError("FORBIDDEN", "Cannot assign across organizations"); }
-      const userOrgId = await getUserOrganizationId(body.userId);
-      if (!userOrgId) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
-      if (authUser.role === "org_admin" && userOrgId !== authUser.organizationId) {
-        set.status = 403;
-        return buildError("FORBIDDEN", "Cannot assign permissions outside your organization");
-      }
+      const target = await loadTargetUser(body.userId);
+      if (!target) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
+      const manageError = checkUserManagement(authUser, target);
+      if (manageError) { set.status = manageError.status; return manageError.error; }
+      const userOrgId = target.organization_id;
       const now = nowUtc();
       await db.execute(
-        sql`INSERT IGNORE INTO user_api_permissions (user_id, api_id, created_at_utc) VALUES (${body.userId}, ${body.apiId}, ${now})`
+        sql`INSERT IGNORE INTO user_api_permissions (user_id, api_id, created_UTC) VALUES (${body.userId}, ${body.apiId}, ${now})`
       );
       await logAudit({
         organizationId: userOrgId,
@@ -84,7 +86,7 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       return { ok: true };
     },
     {
-      body: t.Object({ userId: t.Number(), apiId: t.Number() }),
+      body: t.Object({ userId: t.Integer({ minimum: 1 }), apiId: t.Integer({ minimum: 1 }) }),
       response: { 200: OkResponse, 404: ErrorResponse, ...authErrors }
     }
   )
@@ -97,12 +99,11 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       if (roleError) { set.status = roleError.status; return roleError.error; }
       const sameOrg = await ensureSameOrg(body.userId, body.apiId);
       if (!sameOrg) { set.status = 403; return buildError("FORBIDDEN", "Cannot unassign across organizations"); }
-      const userOrgId = await getUserOrganizationId(body.userId);
-      if (!userOrgId) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
-      if (authUser.role === "org_admin" && userOrgId !== authUser.organizationId) {
-        set.status = 403;
-        return buildError("FORBIDDEN", "Cannot unassign permissions outside your organization");
-      }
+      const target = await loadTargetUser(body.userId);
+      if (!target) { set.status = 404; return buildError("NOT_FOUND", "User not found"); }
+      const manageError = checkUserManagement(authUser, target);
+      if (manageError) { set.status = manageError.status; return manageError.error; }
+      const userOrgId = target.organization_id;
       await db.execute(
         sql`DELETE FROM user_api_permissions WHERE user_id = ${body.userId} AND api_id = ${body.apiId}`
       );
@@ -118,7 +119,7 @@ export const permissionsPlugin = new Elysia({ prefix: "/permissions" })
       return { ok: true };
     },
     {
-      body: t.Object({ userId: t.Number(), apiId: t.Number() }),
+      body: t.Object({ userId: t.Integer({ minimum: 1 }), apiId: t.Integer({ minimum: 1 }) }),
       response: { 200: OkResponse, 404: ErrorResponse, ...authErrors }
     }
   );

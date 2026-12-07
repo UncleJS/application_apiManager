@@ -1,116 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 "use client";
 
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useState } from "react";
 import {
   archiveApi, createApi, getApis, getOrgs, unarchiveApi, updateApi,
   type ApiRecord, type Org,
 } from "@/lib/api";
 import {
   Badge, Button, Card, CardContent,
-  Dialog, Input, Label, SelectNative,
+  Dialog, FormError, Input, Label, SelectNative,
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+  VisuallyHidden, useFormError,
 } from "@/components/ui";
 import WindowsEditor from "@/components/WindowsEditor";
 import { useAuth } from "@/lib/auth-context";
+import { useAsyncData } from "@/lib/useAsyncData";
 import { normalizeRole } from "@/lib/utils";
 import { Plus, Pencil, Archive, ChevronDown, ChevronUp } from "lucide-react";
 import ErrorBanner from "@/components/ErrorBanner";
 import RoleGate from "@/components/RoleGate";
 import { getErrorMessage } from "@/lib/page-utils";
 
+type ApiForm = {
+  name: string;
+  basePath: string;
+  targetUrl: string;
+  isPublic: boolean;
+  isEnabled: boolean;
+  alwaysOn: boolean;
+  organizationId: number;
+};
+
+const EMPTY_FORM: ApiForm = {
+  name: "", basePath: "", targetUrl: "",
+  isPublic: false, isEnabled: true, alwaysOn: false,
+  organizationId: 0,
+};
+
+const FLAGS = [
+  { key: "isPublic", label: "Public" },
+  { key: "isEnabled", label: "Enabled" },
+  { key: "alwaysOn", label: "Always On" },
+] as const;
+
+/** Client-side checks; returns the field in error and its message, or null. */
+function validateApiForm(form: ApiForm, requireTarget: boolean): { field: keyof ApiForm; message: string } | null {
+  if (form.name.trim().length < 2) {
+    return { field: "name", message: "Name must be at least 2 characters" };
+  }
+  if (!form.basePath.startsWith("/") || form.basePath.trim().length < 2) {
+    return { field: "basePath", message: "Base path must start with / and be at least 2 characters" };
+  }
+  if (!requireTarget && !form.targetUrl.trim()) return null;
+  try {
+    const target = new URL(form.targetUrl);
+    if (!["http:", "https:"].includes(target.protocol)) {
+      return { field: "targetUrl", message: "Target URL must use http or https" };
+    }
+  } catch {
+    return { field: "targetUrl", message: "Target URL must be a valid absolute URL" };
+  }
+  return null;
+}
+
+function ApiFormFields({
+  form,
+  setForm,
+  orgOptions,
+  showOrg,
+  errors,
+  targetPlaceholder,
+}: {
+  form: ApiForm;
+  setForm: (update: (f: ApiForm) => ApiForm) => void;
+  orgOptions: Org[];
+  showOrg: boolean;
+  errors: ReturnType<typeof useFormError>;
+  targetPlaceholder?: string;
+}) {
+  const edit = <K extends keyof ApiForm>(key: K, value: ApiForm[K]) => {
+    errors.clearField(key);
+    setForm((f) => ({ ...f, [key]: value }));
+  };
+  return (
+    <div className="grid grid-cols-2 gap-4">
+      <div className="col-span-2 space-y-1.5">
+        <Label htmlFor={errors.fieldId("name")}>Name</Label>
+        <Input
+          id={errors.fieldId("name")}
+          value={form.name}
+          onChange={(e) => edit("name", e.target.value)}
+          required
+          minLength={2}
+          autoComplete="off"
+          {...errors.describe("name")}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={errors.fieldId("basePath")}>Base Path</Label>
+        <Input
+          id={errors.fieldId("basePath")}
+          value={form.basePath}
+          onChange={(e) => edit("basePath", e.target.value)}
+          placeholder="/api/v1/..."
+          required
+          autoComplete="off"
+          spellCheck={false}
+          autoCapitalize="none"
+          {...errors.describe("basePath")}
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor={errors.fieldId("targetUrl")}>Target URL</Label>
+        <Input
+          id={errors.fieldId("targetUrl")}
+          type="url"
+          value={form.targetUrl}
+          onChange={(e) => edit("targetUrl", e.target.value)}
+          placeholder={targetPlaceholder}
+          autoComplete="off"
+          spellCheck={false}
+          autoCapitalize="none"
+          {...errors.describe("targetUrl")}
+        />
+      </div>
+      {showOrg && (
+        <div className="space-y-1.5">
+          <Label htmlFor={errors.fieldId("organizationId")}>Organisation</Label>
+          <SelectNative
+            id={errors.fieldId("organizationId")}
+            value={form.organizationId}
+            onChange={(e) => edit("organizationId", Number(e.target.value))}
+          >
+            {orgOptions.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+          </SelectNative>
+        </div>
+      )}
+      <fieldset className="col-span-2">
+        <legend className="visually-hidden">Options</legend>
+        <div className="flex items-center gap-4">
+          {FLAGS.map(({ key, label }) => (
+            <div key={key} className="flex items-center gap-2 text-sm">
+              <input
+                id={errors.fieldId(key)}
+                type="checkbox"
+                checked={form[key]}
+                onChange={(e) => edit(key, e.target.checked)}
+              />
+              <label htmlFor={errors.fieldId(key)} className="cursor-pointer">{label}</label>
+            </div>
+          ))}
+        </div>
+      </fieldset>
+    </div>
+  );
+}
+
 export default function ApisPage() {
   const { user: me } = useAuth();
   const role = normalizeRole(me?.role ?? me?.role_name ?? "");
   const orgId = me?.organization_id ?? 0;
+  const isAdmin = role === "global_admin" || role === "org_admin";
 
-  const [apis, setApis] = useState<ApiRecord[]>([]);
-  const [orgs, setOrgs] = useState<Org[]>([]);
-  const [loading, setLoading] = useState(true);
+  const fetchPage = useCallback(async () => {
+    const [ad, od] = await Promise.all([
+      getApis(),
+      role === "user" ? Promise.resolve({ items: [] as Org[] }) : getOrgs(),
+    ]);
+    const apis = role === "global_admin" ? ad.items : ad.items.filter((a) => Number(a.organization_id) === Number(orgId));
+    return { apis, orgs: od.items };
+  }, [orgId, role]);
+  const { data, error: loadError, loading, reload } = useAsyncData(fetchPage);
+  const apis = data?.apis ?? [];
+  const orgs = data?.orgs ?? [];
+
+  const [actionError, setActionError] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  const [error, setError] = useState("");
 
   // Create modal
   const [showCreate, setShowCreate] = useState(false);
-  const [createForm, setCreateForm] = useState({
-    name: "", basePath: "", targetUrl: "",
-    isPublic: false, isEnabled: true, alwaysOn: false,
-    organizationId: 0,
-  });
+  const [createForm, setCreateForm] = useState<ApiForm>(EMPTY_FORM);
+  const createErrors = useFormError();
 
   // Edit modal
   const [editTarget, setEditTarget] = useState<ApiRecord | null>(null);
-  const [editForm, setEditForm] = useState({
-    name: "", basePath: "", targetUrl: "",
-    isPublic: false, isEnabled: true, alwaysOn: false,
-    organizationId: 0,
-  });
+  const [editForm, setEditForm] = useState<ApiForm>(EMPTY_FORM);
+  const editErrors = useFormError();
   const [saving, setSaving] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const [ad, od] = await Promise.all([
-        getApis(),
-        role === "user" ? Promise.resolve({ items: [] as Org[] }) : getOrgs(),
-      ]);
-      const visibleApis = role === "global_admin" ? ad.items : ad.items.filter((a) => Number(a.organization_id) === Number(orgId));
-      setApis(visibleApis);
-      setOrgs(od.items);
-    } catch (err) {
-      setError(getErrorMessage(err, "Failed to load APIs"));
-    } finally {
-      setLoading(false);
-    }
-  }, [orgId, role]);
-
-  useEffect(() => { load(); }, [load]);
 
   const defaultOrgId = role === "global_admin" ? (orgs[0]?.id ?? 0) : orgId;
   const visibleOrgs = role === "global_admin" ? orgs : orgs.filter((o) => o.id === orgId);
 
-  const handleCreate = async () => {
-    if (createForm.name.trim().length < 2) {
-      setError("Name must be at least 2 characters");
-      return;
-    }
-    if (!createForm.basePath.startsWith("/") || createForm.basePath.trim().length < 2) {
-      setError("Base path must start with / and be at least 2 characters");
-      return;
-    }
-    try {
-      const target = new URL(createForm.targetUrl);
-      if (!["http:", "https:"].includes(target.protocol)) {
-        setError("Target URL must use http or https");
-        return;
-      }
-    } catch {
-      setError("Target URL must be a valid absolute URL");
+  const retry = () => {
+    setActionError("");
+    void reload();
+  };
+
+  const openCreate = () => {
+    createErrors.clear();
+    setShowCreate(true);
+  };
+
+  const handleCreate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const invalid = validateApiForm(createForm, true);
+    if (invalid) {
+      createErrors.fail(invalid.message, invalid.field);
       return;
     }
     setSaving(true);
-    setError("");
+    createErrors.clear();
     try {
       await createApi({
         ...createForm,
         organizationId: createForm.organizationId || defaultOrgId,
       });
       setShowCreate(false);
-      setCreateForm({ name: "", basePath: "", targetUrl: "", isPublic: false, isEnabled: true, alwaysOn: false, organizationId: 0 });
-      await load();
+      setCreateForm(EMPTY_FORM);
+      await reload();
     } catch (err) {
-      setError(getErrorMessage(err, "Failed to create API"));
+      createErrors.fail(getErrorMessage(err, "Failed to create API"));
     } finally {
       setSaving(false);
     }
   };
 
   const handleEditOpen = (api: ApiRecord) => {
+    editErrors.clear();
     setEditTarget(api);
     setEditForm({
       name: api.name,
       basePath: api.base_path,
-      targetUrl: api.target_url,
+      // Plain users don't get target_url; admins (who can edit) always do.
+      targetUrl: api.target_url ?? "",
       isPublic: api.is_public,
       isEnabled: api.is_enabled,
       alwaysOn: api.always_on,
@@ -118,47 +241,54 @@ export default function ApisPage() {
     });
   };
 
-  const handleEditSave = async () => {
+  const handleEditSave = async (event: React.FormEvent) => {
+    event.preventDefault();
     if (!editTarget) return;
+    const invalid = validateApiForm(editForm, false);
+    if (invalid) {
+      editErrors.fail(invalid.message, invalid.field);
+      return;
+    }
     setSaving(true);
-    setError("");
+    editErrors.clear();
     try {
       await updateApi(editTarget.id, {
         name: editForm.name,
         basePath: editForm.basePath,
-        targetUrl: editForm.targetUrl,
+        // Empty means "keep the current target".
+        targetUrl: editForm.targetUrl.trim() || undefined,
         isPublic: editForm.isPublic,
         isEnabled: editForm.isEnabled,
         alwaysOn: editForm.alwaysOn,
         organizationId: editForm.organizationId,
       });
       setEditTarget(null);
-      await load();
+      await reload();
     } catch (err) {
-      setError(getErrorMessage(err, "Failed to update API"));
+      editErrors.fail(getErrorMessage(err, "Failed to update API"));
     } finally {
       setSaving(false);
     }
   };
 
   const handleUnarchive = async (id: number) => {
-    setError("");
+    setActionError("");
     try {
       await unarchiveApi(id);
-      await load();
+      await reload();
     } catch (err) {
-      setError(getErrorMessage(err, "Failed to unarchive API"));
+      setActionError(getErrorMessage(err, "Failed to unarchive API"));
     }
   };
 
   const handleArchive = async (id: number) => {
     if (!confirm("Archive this API?")) return;
-    setError("");
+    setActionError("");
     try {
       await archiveApi(id);
-      await load();
+      await reload();
     } catch (err) {
-      setError(getErrorMessage(err, "Failed to archive API"));
+      setActionError(getErrorMessage(err, "Failed to archive API"));
     }
   };
 
@@ -166,23 +296,25 @@ export default function ApisPage() {
     setExpandedId((prev) => (prev === id ? null : id));
   };
 
+  const error = actionError || (loadError ? getErrorMessage(loadError, "Failed to load APIs") : "");
+
   return (
     <RoleGate roles={["global_admin", "org_admin", "user"]}>
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-semibold">APIs</h1>
-        {(role === "global_admin" || role === "org_admin") && (
-          <Button onClick={() => setShowCreate(true)}>
-            <Plus className="h-4 w-4 mr-1" /> Add API
+        {isAdmin && (
+          <Button onClick={openCreate}>
+            <Plus className="h-4 w-4 mr-1" aria-hidden="true" /> Add API
           </Button>
         )}
       </div>
 
-      {error ? <ErrorBanner message={error} onRetry={load} /> : null}
+      {error ? <ErrorBanner message={error} onRetry={retry} /> : null}
 
       <Card>
         <CardContent className="p-0">
-          <Table>
+          <Table caption="APIs">
             <TableHeader>
               <TableRow>
                 <TableHead>Name</TableHead>
@@ -190,7 +322,9 @@ export default function ApisPage() {
                 <TableHead>Organisation</TableHead>
                 <TableHead>Public</TableHead>
                 <TableHead>Enabled</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
+                <TableHead className="text-right">
+                  {isAdmin ? "Actions" : <VisuallyHidden>Actions</VisuallyHidden>}
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -200,7 +334,10 @@ export default function ApisPage() {
               {!loading && apis.length === 0 && (
                 <TableRow><TableCell colSpan={6} className="text-center py-8 text-foreground/70">No APIs found.</TableCell></TableRow>
               )}
-              {apis.map((api) => (
+              {apis.map((api) => {
+                const expanded = expandedId === api.id;
+                const detailsId = `api-${api.id}-windows`;
+                return (
                 <Fragment key={api.id}>
                   <TableRow>
                     <TableCell className="font-medium">{api.name}</TableCell>
@@ -218,25 +355,28 @@ export default function ApisPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-1 flex-wrap">
-                        {(role === "global_admin" || role === "org_admin") && (
+                        {isAdmin && (
                           <>
                             <Button variant="outline" size="sm" onClick={() => handleEditOpen(api)}>
-                              <Pencil className="h-3.5 w-3.5 mr-1" />Edit
+                              <Pencil className="h-3.5 w-3.5 mr-1" aria-hidden="true" />Edit<VisuallyHidden> {api.name}</VisuallyHidden>
                             </Button>
                             <Button
                               variant="ghost" size="sm"
-                              className={expandedId === api.id ? "text-primary" : "text-foreground/70"}
+                              className={expanded ? "text-primary" : "text-foreground/70"}
                               onClick={() => toggleExpand(api.id)}
+                              aria-expanded={expanded}
+                              aria-controls={detailsId}
                             >
-                              Windows {expandedId === api.id ? <ChevronUp className="h-3.5 w-3.5 ml-1" /> : <ChevronDown className="h-3.5 w-3.5 ml-1" />}
+                              Windows<VisuallyHidden> for {api.name}</VisuallyHidden>
+                              {expanded ? <ChevronUp className="h-3.5 w-3.5 ml-1" aria-hidden="true" /> : <ChevronDown className="h-3.5 w-3.5 ml-1" aria-hidden="true" />}
                             </Button>
                             {api.is_enabled ? (
                               <Button variant="destructive" size="sm" onClick={() => handleArchive(api.id)}>
-                                <Archive className="h-3.5 w-3.5 mr-1" />Archive
+                                <Archive className="h-3.5 w-3.5 mr-1" aria-hidden="true" />Archive<VisuallyHidden> {api.name}</VisuallyHidden>
                               </Button>
                             ) : (
                               <Button variant="outline" size="sm" onClick={() => handleUnarchive(api.id)}>
-                                Unarchive
+                                Unarchive<VisuallyHidden> {api.name}</VisuallyHidden>
                               </Button>
                             )}
                           </>
@@ -244,112 +384,56 @@ export default function ApisPage() {
                       </div>
                     </TableCell>
                   </TableRow>
-                  {expandedId === api.id && (
-                    <TableRow>
+                  {expanded && (
+                    <TableRow id={detailsId}>
                       <TableCell colSpan={6} className="bg-muted/20 p-4">
-                        <WindowsEditor subjectType="api" subjectId={api.id} />
+                        <WindowsEditor subjectType="api" subjectId={api.id} subjectName={api.name} />
                       </TableCell>
                     </TableRow>
                   )}
                 </Fragment>
-              ))}
+                );
+              })}
             </TableBody>
           </Table>
         </CardContent>
       </Card>
 
       {/* Create Dialog */}
-      <Dialog open={showCreate} onClose={() => setShowCreate(false)} title="Add API">
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
-            <div className="col-span-2 space-y-1.5">
-              <Label>Name</Label>
-              <Input value={createForm.name} onChange={(e) => setCreateForm((f) => ({ ...f, name: e.target.value }))} />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Base Path</Label>
-              <Input value={createForm.basePath} onChange={(e) => setCreateForm((f) => ({ ...f, basePath: e.target.value }))} placeholder="/api/v1/..." />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Target URL</Label>
-              <Input value={createForm.targetUrl} onChange={(e) => setCreateForm((f) => ({ ...f, targetUrl: e.target.value }))} placeholder="https://..." />
-            </div>
-            {role === "global_admin" && (
-              <div className="space-y-1.5">
-                <Label>Organisation</Label>
-                <SelectNative
-                  value={createForm.organizationId || defaultOrgId}
-                  onChange={(e) => setCreateForm((f) => ({ ...f, organizationId: Number(e.target.value) }))}
-                >
-                  {visibleOrgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
-                </SelectNative>
-              </div>
-            )}
-            <div className="flex items-center gap-4 col-span-2">
-              {(["isPublic", "isEnabled", "alwaysOn"] as const).map((key) => (
-                <label key={key} className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={createForm[key]}
-                    onChange={(e) => setCreateForm((f) => ({ ...f, [key]: e.target.checked }))}
-                  />
-                  {key === "isPublic" ? "Public" : key === "isEnabled" ? "Enabled" : "Always On"}
-                </label>
-              ))}
-            </div>
-          </div>
+      <Dialog open={showCreate} onClose={() => setShowCreate(false)} dismissible={!saving} title="Add API">
+        <form className="space-y-4" onSubmit={handleCreate} noValidate>
+          <ApiFormFields
+            form={{ ...createForm, organizationId: createForm.organizationId || defaultOrgId }}
+            setForm={setCreateForm}
+            orgOptions={visibleOrgs}
+            showOrg={role === "global_admin"}
+            errors={createErrors}
+            targetPlaceholder="https://..."
+          />
+          <FormError id={createErrors.errorId} message={createErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setShowCreate(false)}>Cancel</Button>
-            <Button onClick={handleCreate} disabled={saving || createForm.name.trim().length < 2 || createForm.basePath.trim().length < 2 || !createForm.targetUrl.trim()}>Create</Button>
+            <Button type="button" variant="outline" onClick={() => setShowCreate(false)} disabled={saving}>Cancel</Button>
+            <Button type="submit" disabled={saving}>Create</Button>
           </div>
-        </div>
+        </form>
       </Dialog>
 
       {/* Edit Dialog */}
-      <Dialog open={!!editTarget} onClose={() => setEditTarget(null)} title="Edit API">
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
-            <div className="col-span-2 space-y-1.5">
-              <Label>Name</Label>
-              <Input value={editForm.name} onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))} />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Base Path</Label>
-              <Input value={editForm.basePath} onChange={(e) => setEditForm((f) => ({ ...f, basePath: e.target.value }))} />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Target URL</Label>
-              <Input value={editForm.targetUrl} onChange={(e) => setEditForm((f) => ({ ...f, targetUrl: e.target.value }))} />
-            </div>
-            {role === "global_admin" && (
-              <div className="space-y-1.5">
-                <Label>Organisation</Label>
-                <SelectNative
-                  value={editForm.organizationId}
-                  onChange={(e) => setEditForm((f) => ({ ...f, organizationId: Number(e.target.value) }))}
-                >
-                  {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
-                </SelectNative>
-              </div>
-            )}
-            <div className="flex items-center gap-4 col-span-2">
-              {(["isPublic", "isEnabled", "alwaysOn"] as const).map((key) => (
-                <label key={key} className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={editForm[key]}
-                    onChange={(e) => setEditForm((f) => ({ ...f, [key]: e.target.checked }))}
-                  />
-                  {key === "isPublic" ? "Public" : key === "isEnabled" ? "Enabled" : "Always On"}
-                </label>
-              ))}
-            </div>
-          </div>
+      <Dialog open={!!editTarget} onClose={() => setEditTarget(null)} dismissible={!saving} title="Edit API">
+        <form className="space-y-4" onSubmit={handleEditSave} noValidate>
+          <ApiFormFields
+            form={editForm}
+            setForm={setEditForm}
+            orgOptions={orgs}
+            showOrg={role === "global_admin"}
+            errors={editErrors}
+          />
+          <FormError id={editErrors.errorId} message={editErrors.message} />
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setEditTarget(null)}>Cancel</Button>
-            <Button onClick={handleEditSave} disabled={saving}>Save</Button>
+            <Button type="button" variant="outline" onClick={() => setEditTarget(null)} disabled={saving}>Cancel</Button>
+            <Button type="submit" disabled={saving}>Save</Button>
           </div>
-        </div>
+        </form>
       </Dialog>
     </div>
     </RoleGate>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import type { User } from "@/lib/api";
 import { normalizeRole } from "@/lib/utils";
 
@@ -12,6 +14,7 @@ export type MePayload = {
   organization_name?: string;
   status_name?: string;
   status_id?: number | string;
+  mustChangePassword?: boolean;
 };
 
 function asId(value: unknown): number {
@@ -31,5 +34,6 @@ export function normalizeUser(user: MePayload): User {
     organization_name: user.organization_name ?? "",
     status_name: user.status_name ?? "",
     status_id: asId(user.status_id),
+    must_change_password: user.mustChangePassword === true,
   };
 }

@@ -1,5 +1,8 @@
-# Stage 1 — build (Bun)
-FROM oven/bun:1-alpine AS builder
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Stage 1 — build (Bun). Bun is pinned to the same 1.x.y-alpine tag in every
+# Containerfile; see "Image pinning" in docs/operations.md for how to bump it.
+FROM docker.io/oven/bun:1.4.5-alpine AS builder
 
 WORKDIR /app
 COPY package.json bun.lock ./
@@ -10,7 +13,10 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN bun run build
 
 # Stage 2 — runtime (Next.js standalone on Bun)
-FROM oven/bun:1-alpine AS runner
+FROM docker.io/oven/bun:1.4.5-alpine AS runner
+
+# Take Alpine package fixes the bun image does not carry yet (see backend/Containerfile).
+RUN apk upgrade --no-cache
 
 WORKDIR /app
 ENV NODE_ENV=production
@@ -22,11 +28,15 @@ ENV HOSTNAME=0.0.0.0
 RUN addgroup -g 1001 -S nodejs && \
     adduser -u 1001 -S -G nodejs nextjs
 
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-
-RUN mkdir -p ./public && chown nextjs:nodejs ./public
+# The code stays owned by root, so the app user cannot change it. The unit runs
+# the container read-only with a tmpfs on /app/.next/cache (Next's only
+# runtime write path).
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
+RUN mkdir -p ./public ./.next/cache
 
 USER nextjs
 EXPOSE 3000
-CMD ["bun", "server.js"]
+# Podman sets HOSTNAME to the pod name for PID 1, overriding the ENV above, so
+# Next.js would bind only to the pod IP and Caddy's 127.0.0.1:3000 upstream fails.
+CMD ["env", "HOSTNAME=0.0.0.0", "bun", "server.js"]

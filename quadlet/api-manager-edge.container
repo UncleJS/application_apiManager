@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=API Manager - Caddy Edge Proxy
+# Ordering: Caddy starts after the services it proxies, but restarting either of
+# them leaves it running (it answers 502 meanwhile). Only the backend is Wants=;
+# the frontend is After= only, so starting the edge never starts the frontend
+# and so never stops a dev UI (which Conflicts= with it). start.sh and install.sh
+# start the frontend explicitly; boot does via its WantedBy=default.target.
+# Pod= adds the only hard dependency (BindsTo= the pod service).
+Wants=api-manager-backend.service
+After=api-manager-frontend.service api-manager-backend.service
+
+[Container]
+# Caddy 2.11, pinned to a patch tag: bump it by hand to get security patches
+# (see "Image pinning" in docs/operations.md).
+Image=docker.io/library/caddy:2.11.9
+ContainerName=api-manager-edge
+Pod=api-manager-pod.pod
+# Started on its own (install.sh, start.sh, or default.target at boot), not by
+# the pod: starting the pod brings up MariaDB only, so install.sh can run the
+# migrations before a new backend starts. Still stopped with the pod.
+StartWithPod=false
+# install.sh writes the Caddyfile into the config volume; Caddy only reads it.
+Volume=api-manager-caddy-config.volume:/etc/caddy:ro,Z
+# Internal CA and certificates.
+Volume=api-manager-caddy-data.volume:/data:Z
+# Caddy listens on 1100+ inside the pod (above 1024), so it needs no
+# capabilities: the binary's cap_net_bind_service file capability is
+# permitted-only (not effective), so exec still works with every cap dropped.
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+# XDG_CONFIG_HOME of the image (autosave.json); unused with admin off.
+Tmpfs=/config:rw,nosuid,nodev,noexec,size=4m
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=16m
+Memory=256m
+PidsLimit=128
+Timezone=UTC
+LogDriver=journald
+# Real probe: Caddy's pod-internal health site (Caddyfile, 127.0.0.1:2080).
+HealthCmd=wget -q -O /dev/null http://127.0.0.1:2080/healthz
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=20s
+HealthOnFailure=kill
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

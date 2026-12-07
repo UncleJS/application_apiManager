@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
 import { Elysia } from "elysia";
-import { db } from "../db/client";
-import { sql } from "drizzle-orm";
+import { checkUserManagement, type TargetUser } from "../authz";
 import { buildError } from "../utils/errors";
 import { revokeSession } from "../sessions";
+import { logSecurityEvent } from "../logging";
 import { requireRole } from "../middleware/requireRole";
 import { query as dbQuery, type QueryValue } from "../db/index";
 import { serializeUtcFields } from "../utils/datetime";
@@ -51,8 +53,13 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const conditions: string[] = ["1=1"];
     const params: QueryValue[] = [];
     if (authUser.role !== "global_admin") {
+      // org_admins see the sessions they may manage (see authz.ts): plain users
+      // in their org, and their own. Allow-list on the role so an unexpected
+      // role name stays hidden.
       conditions.push("u.organization_id = ?");
       params.push(authUser.organizationId);
+      conditions.push("(r.name = 'user' OR s.user_id = ?)");
+      params.push(authUser.id);
     } else if (orgId) {
       conditions.push("u.organization_id = ?");
       params.push(orgId);
@@ -65,13 +72,13 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const limit = resolveListLimit(query?.limit);
     const where = conditions.join(" AND ");
     const rows = await dbQuery<SessionRow[]>(
-      `SELECT s.id, s.user_id, u.username, u.organization_id, o.name as organization_name, r.name as role, s.created_at_utc, s.last_activity_utc, s.expires_at_utc, s.revoked_at_utc, s.user_agent, s.client_ip
+      `SELECT s.id, s.user_id, u.username, u.organization_id, o.name as organization_name, r.name as role, s.created_UTC AS created_at_utc, s.last_activity_UTC AS last_activity_utc, s.expires_UTC AS expires_at_utc, s.revoked_UTC AS revoked_at_utc, s.user_agent, s.client_ip
        FROM sessions s
        JOIN users u ON s.user_id = u.id
        JOIN organizations o ON u.organization_id = o.id
        JOIN roles r ON u.role_id = r.id
        WHERE ${where}
-       ORDER BY s.last_activity_utc DESC
+       ORDER BY s.last_activity_UTC DESC
        LIMIT ?`,
       [...params, limit]
     );
@@ -93,18 +100,26 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const sessionId = Number.parseInt(params.id, 10);
     if (Number.isNaN(sessionId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid session id"); }
 
-    const rows = await db.execute(
-      sql`SELECT u.organization_id FROM sessions s JOIN users u ON s.user_id = u.id WHERE s.id = ${sessionId}`
+    const data = await dbQuery<TargetUser[]>(
+      "SELECT u.id, u.organization_id, r.name AS role FROM sessions s JOIN users u ON s.user_id = u.id JOIN roles r ON u.role_id = r.id WHERE s.id = ?",
+      [sessionId]
     );
-    const data = rows[0] as unknown as { organization_id: number }[];
 
     if (!data || data.length === 0) { set.status = 404; return buildError("NOT_FOUND", "Session not found"); }
 
-    if (authUser.role !== "global_admin" && data[0].organization_id !== authUser.organizationId) {
-      set.status = 403;
-      return buildError("FORBIDDEN", "Cannot revoke sessions outside your organization");
-    }
+    // Same rule as editing the session's owner: an org_admin can't log out a
+    // global_admin or a peer org_admin.
+    const manageError = checkUserManagement(authUser, data[0]);
+    if (manageError) { set.status = manageError.status; return manageError.error; }
 
     await revokeSession(sessionId);
+    await logSecurityEvent({
+      organizationId: data[0].organization_id,
+      userId: authUser.id,
+      actionCode: "SESSION_REVOKE",
+      entityName: "session",
+      entityId: sessionId,
+      metadata: { sessionId, sessionUserId: data[0].id }
+    });
     return { ok: true };
   }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } });

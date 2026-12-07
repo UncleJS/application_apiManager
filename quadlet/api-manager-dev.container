@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=API Manager - Dev Container (tests and tools)
+
+[Container]
+Image=localhost/api-manager-dev:latest
+ContainerName=api-manager-dev
+# Isolated: not in the app pod (no access to MariaDB or the app ports), no
+# EnvironmentFile and no secrets. It only runs tests and tools on the sources
+# baked into the image (scripts/dev.sh).
+# Non-root: the image runs as its "bun" user (uid 1000).
+# Tests load backend/src/config.ts, which needs a bootstrap password unless
+# bootstrap is off. No .env here, so turn it off for the test environment.
+Environment=NODE_ENV=test
+Environment=BOOTSTRAP_ADMIN=false
+DropCapability=ALL
+NoNewPrivileges=true
+Memory=2g
+PidsLimit=1024
+Timezone=UTC
+LogDriver=journald
+HealthCmd=bun --version
+HealthInterval=60s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=10s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

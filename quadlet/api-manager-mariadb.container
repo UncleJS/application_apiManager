@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=API Manager - MariaDB
+# No [Unit] dependencies of its own: Pod= (below) makes Quadlet add BindsTo= and
+# After= on the pod service, the only hard dependency. The app units only
+# Want MariaDB, so restarting it (e.g. to mount a rotated root password) leaves
+# them running.
+
+[Container]
+# MariaDB 11.8 LTS, pinned to a patch tag: bump it by hand to get security patches
+# (see "Image pinning" in docs/operations.md).
+Image=docker.io/library/mariadb:11.8.10
+ContainerName=api-manager-mariadb
+Pod=api-manager-pod.pod
+Volume=api-manager-db.volume:/var/lib/mysql:Z
+# Never published: containers in the pod reach it on 127.0.0.1:3306.
+# Passwords come from Podman secrets mounted as files (never Environment=), so
+# podman inspect shows no password. Owned by the mysql user (999), mode 0400.
+# Targets are relative (under /run/secrets): an absolute target fails to
+# mount on a ReadOnly=true root filesystem.
+Secret=api-manager-db-root-pw,type=mount,target=db-root-pw,uid=999,gid=999,mode=0400
+Secret=api-manager-db-app-pw,type=mount,target=db-app-pw,uid=999,gid=999,mode=0400
+# Non-secret settings (MARIADB_DATABASE, MARIADB_USER): install.sh writes them
+# from .env with every password key removed.
+EnvironmentFile=__RUNTIME_ENV__
+Environment=MARIADB_ROOT_PASSWORD_FILE=/run/secrets/db-root-pw
+Environment=MARIADB_ROOT_HOST=localhost
+# First start only: the entrypoint creates MARIADB_DATABASE and the runtime
+# user MARIADB_USER. install.sh then narrows that user's grants and creates the
+# migrator account.
+Environment=MARIADB_PASSWORD_FILE=/run/secrets/db-app-pw
+Environment=MARIADB_AUTO_UPGRADE=1
+Exec=--default-time-zone=+00:00 --character-set-server=utf8mb4 --collation-server=utf8mb4_uca1400_ai_ci
+# Runs as mysql (999) from the start, so the entrypoint needs no chown/gosu and
+# the container keeps no capabilities at all. The data volume is owned by 999
+# (the .volume unit sets that for new volumes; older volumes already are,
+# because earlier images chowned them).
+User=999
+Group=999
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+# Socket dir and temp files; everything else lives in the data volume.
+Tmpfs=/run/mysqld:rw,nosuid,nodev,noexec,mode=0777,size=4m
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m
+Memory=1g
+PidsLimit=256
+Timezone=UTC
+LogDriver=journald
+HealthCmd=healthcheck.sh --connect --innodb_initialized
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=6
+HealthStartPeriod=60s
+HealthOnFailure=kill
+# Ready (and dependent units start) only once the healthcheck passes.
+Notify=healthy
+
+[Service]
+Restart=always
+RestartSec=5
+# First start initialises the data dir; an upgrade can take a while too.
+TimeoutStartSec=300
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
