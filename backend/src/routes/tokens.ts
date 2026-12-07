@@ -29,7 +29,8 @@ import { requireRole } from "../middleware/requireRole";
 import { MyTokenList, TokenCreated, TokenList, TokenScopeList, OkResponse, ErrorResponse, authErrors } from "../schemas/responses";
 import type { ProtectedContext } from "../types/http";
 import type { AuthUser } from "../middleware/authenticate";
-import { nowUtc, serializeUtcFields, toUtcSql } from "../utils/datetime";
+import { auditChanges } from "../utils/audit";
+import { nowUtc, serializeUtcFields, toUtcIso, toUtcSql } from "../utils/datetime";
 import { buildError } from "../utils/errors";
 import { resolveListLimit } from "../utils/listLimit";
 
@@ -198,6 +199,37 @@ async function insertToken(
   });
 }
 
+type RevokeFields = { revokedUtc: string | null; revokedByUserId: number | null };
+
+/**
+ * Revokes one token in a transaction that locks only its gateway_tokens row
+ * (FOR UPDATE, the first statement), so the audit's before value is the row
+ * this update changes. Returns null when it is gone (purged) or already
+ * revoked: nothing to change, nothing to audit. Bulk revocations (archive,
+ * move, password reset) lock the users row and then the token rows; this
+ * holds a single token row and waits for nothing else, so no lock cycle.
+ */
+function revokeToken(tokenId: number, revokedByUserId: number): Promise<{ before: RevokeFields; after: RevokeFields } | null> {
+  return withTransaction(async (q) => {
+    const rows = await q<{ revoked_UTC: string | null; revoked_by_user_id: number | string | null }[]>(
+      "SELECT revoked_UTC, revoked_by_user_id FROM gateway_tokens WHERE id = ? FOR UPDATE",
+      [tokenId]
+    );
+    const row = rows[0];
+    if (!row || row.revoked_UTC !== null) return null;
+    const now = nowUtc();
+    await q("UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE id = ? AND revoked_UTC IS NULL", [
+      now,
+      revokedByUserId,
+      tokenId
+    ]);
+    return {
+      before: { revokedUtc: null, revokedByUserId: row.revoked_by_user_id === null ? null : Number(row.revoked_by_user_id) },
+      after: { revokedUtc: toUtcIso(now), revokedByUserId }
+    };
+  });
+}
+
 export const tokensPlugin = new Elysia({ prefix: "/tokens" })
   // ── own tokens (every role) ────────────────────────────────────────────────
   .get("/mine", async (context) => {
@@ -257,7 +289,14 @@ export const tokensPlugin = new Elysia({ prefix: "/tokens" })
         actionCode: "GATEWAY_TOKEN_CREATE",
         entityName: "gateway_token",
         entityId: created.id,
-        metadata: { tokenId: created.id, tokenPrefix: created.prefix, name, apiIds: granted, expiresUtc: expiry.expires.toISO() }
+        metadata: { tokenId: created.id, tokenPrefix: created.prefix, name, apiIds: granted, expiresUtc: expiry.expires.toISO() },
+        // Never the token or its hash: the prefix identifies it.
+        changes: auditChanges(null, {
+          name,
+          tokenPrefix: created.prefix,
+          expiresUtc: toUtcIso(expiresUtc),
+          apiIds: [...granted].sort((a, b) => a - b)
+        })
       });
       set.status = 201;
       return { id: created.id, token: created.token, token_prefix: created.prefix, expires_at_utc: expiry.expires.toISO() ?? "" };
@@ -297,17 +336,17 @@ export const tokensPlugin = new Elysia({ prefix: "/tokens" })
       return { ok: true };
     }
 
-    await dbQuery(
-      "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE id = ? AND revoked_UTC IS NULL",
-      [nowUtc(), authUser.id, tokenId]
-    );
+    const revoked = await revokeToken(tokenId, authUser.id);
+    // Revoked (or purged) meanwhile: nothing changed, nothing to audit.
+    if (!revoked) return { ok: true };
     await logSecurityEvent({
       organizationId: Number(owner.organization_id),
       userId: authUser.id,
       actionCode: "GATEWAY_TOKEN_REVOKE",
       entityName: "gateway_token",
       entityId: tokenId,
-      metadata: { tokenId, tokenPrefix: owner.token_prefix, tokenUserId: Number(owner.id) }
+      metadata: { tokenId, tokenPrefix: owner.token_prefix, tokenUserId: Number(owner.id) },
+      changes: auditChanges(revoked.before, revoked.after)
     });
     return { ok: true };
   }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })

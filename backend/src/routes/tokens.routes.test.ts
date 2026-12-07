@@ -61,6 +61,8 @@ type State = {
   revokedSessions: number[];
   /** The next statement starting with this text fails once with a deadlock. */
   deadlockSql: string | null;
+  /** Runs once just before the revoke's FOR UPDATE read (a change that commits meanwhile). */
+  beforeTokenLock: (() => void) | null;
 };
 let state: State;
 
@@ -84,7 +86,8 @@ function resetState() {
     txSql: [],
     sessionUser: Object.fromEntries(Object.values(U).map((u) => [1000 + u.id, u.id])),
     revokedSessions: [],
-    deadlockSql: null
+    deadlockSql: null,
+    beforeTokenLock: null
   };
 }
 resetState();
@@ -185,6 +188,12 @@ function run(s: string, params: unknown[]): unknown {
     const u = userById(t.user_id)!;
     return [{ id: u.id, organization_id: u.organization_id, role: u.role, token_prefix: t.token_prefix, revoked_at_utc: t.revoked_UTC }];
   }
+  if (s === "SELECT revoked_UTC, revoked_by_user_id FROM gateway_tokens WHERE id = ? FOR UPDATE") {
+    state.beforeTokenLock?.();
+    state.beforeTokenLock = null;
+    const t = state.tokens.find((x) => x.id === Number(params[0]));
+    return t ? [{ revoked_UTC: t.revoked_UTC, revoked_by_user_id: t.revoked_by_user_id }] : [];
+  }
   if (s === "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE id = ? AND revoked_UTC IS NULL") {
     const t = state.tokens.find((x) => x.id === Number(params[2]) && !x.revoked_UTC);
     if (t) { t.revoked_UTC = String(params[0]); t.revoked_by_user_id = Number(params[1]); }
@@ -193,6 +202,12 @@ function run(s: string, params: unknown[]): unknown {
   if (/^SELECT id FROM (audit_actions|audit_entities) WHERE /.test(s)) return [{ id: 1 }];
   if (s.startsWith("INSERT INTO audit_logs ")) { state.audits.push({ params }); return { affectedRows: 1 }; }
   throw new Error(`fake db: unexpected SQL: ${s}`);
+}
+
+/** target_id and changes of an audit row (params as logAudit binds them). */
+function auditRow(i: number) {
+  const p = state.audits[i].params;
+  return { targetId: p[4], metadata: JSON.parse(String(p[5])), changes: JSON.parse(String(p[6])) };
 }
 
 function pick(a: ApiRow) {
@@ -585,5 +600,71 @@ describe("revoke and lists by role", () => {
     as(U.globalAdmin);
     expect((await call("POST", "/tokens/12345/revoke")).status).toBe(404);
     expect((await call("POST", "/tokens/abc/revoke")).status).toBe(400);
+  });
+});
+
+describe("audit changes", () => {
+  test("create records name, prefix, expiry and scopes: before null, never the secret or hash", async () => {
+    as(U.acmeUser);
+    const res = await create([2, 1]);
+    expect(res.status).toBe(201);
+    const stored = state.tokens.find((t) => t.id === res.body.id)!;
+    const audit = auditRow(0);
+    expect(audit.targetId).toBe(res.body.id);
+    expect(audit.changes).toEqual({
+      name: { before: null, after: "ci" },
+      tokenPrefix: { before: null, after: res.body.token_prefix },
+      expiresUtc: { before: null, after: stored.expires_UTC.replace(" ", "T") + ".000Z" },
+      apiIds: { before: null, after: [1, 2] }
+    });
+    expect(audit.changes.expiresUtc.after).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    const json = JSON.stringify(state.audits);
+    expect(json).not.toContain(res.body.token.slice(18));
+    expect(json).not.toContain(stored.token_hash);
+  });
+
+  test("revoke records revokedUtc and revokedByUserId, read under the token row lock", async () => {
+    as(U.acmeUser);
+    const id = (await create([1])).body.id as number;
+    as(U.acmeAdmin);
+    state.txSql = [];
+    state.tx = [];
+    expect((await call("POST", `/tokens/${id}/revoke`)).status).toBe(200);
+    const row = state.tokens.find((t) => t.id === id)!;
+    const audit = auditRow(1);
+    expect(audit.targetId).toBe(id);
+    expect(audit.changes).toEqual({
+      revokedUtc: { before: null, after: row.revoked_UTC!.replace(" ", "T") + ".000Z" },
+      revokedByUserId: { before: null, after: U.acmeAdmin.id }
+    });
+    expect(audit.metadata).toMatchObject({ tokenId: id, tokenUserId: U.acmeUser.id });
+    // One transaction: the row lock first, then the update.
+    expect(state.tx).toEqual(["begin", "commit", "release"]);
+    expect(state.txSql).toEqual([
+      "SELECT revoked_UTC, revoked_by_user_id FROM gateway_tokens WHERE id = ? FOR UPDATE",
+      "UPDATE gateway_tokens SET revoked_UTC = ?, revoked_by_user_id = ? WHERE id = ? AND revoked_UTC IS NULL"
+    ]);
+  });
+
+  test("a token revoked meanwhile (after the pre-check, before the lock) is not audited again", async () => {
+    as(U.acmeUser);
+    const id = (await create([1])).body.id as number;
+    // The pre-check reads it as open; another revoke commits before our lock.
+    const original = state.tokens.find((t) => t.id === id)!;
+    state.beforeTokenLock = () => { original.revoked_UTC = sqlNow(); original.revoked_by_user_id = U.globalAdmin.id; };
+    expect((await call("POST", `/tokens/${id}/revoke`)).status).toBe(200);
+    expect(original.revoked_by_user_id).toBe(U.globalAdmin.id);
+    expect(state.audits).toHaveLength(1);
+  });
+
+  test("a deadlock re-runs the revoke once: one audit, after the commit", async () => {
+    as(U.acmeUser);
+    const id = (await create([1])).body.id as number;
+    state.tx = [];
+    state.deadlockSql = "UPDATE gateway_tokens SET revoked_UTC";
+    expect((await call("POST", `/tokens/${id}/revoke`)).status).toBe(200);
+    expect(state.tx).toEqual(["begin", "rollback", "release", "begin", "commit", "release"]);
+    expect(state.audits).toHaveLength(2);
+    expect(auditRow(1).changes.revokedByUserId).toEqual({ before: null, after: U.acmeUser.id });
   });
 });
