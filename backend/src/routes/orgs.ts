@@ -9,7 +9,7 @@ import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
-import { query, type QueryValue } from "../db/index";
+import { query, withTransaction, type Query, type QueryValue } from "../db/index";
 import { resolveListLimit } from "../utils/listLimit";
 import { revokeSessionsForOrg } from "../sessions";
 import { revokeGatewayTokensForOrg } from "../gatewayTokens";
@@ -25,6 +25,16 @@ type OrgParams = {
   id: string;
 };
 
+
+/**
+ * Org archive, first statement of its transaction: lock the org's users rows
+ * before the organizations row. Token create locks a users row, then the org
+ * row (shared); taking the org row first here and the users rows after (the
+ * session revoke joins users) would be the opposite order, and a deadlock.
+ */
+async function lockOrgUsers(q: Query, orgId: number): Promise<void> {
+  await q("SELECT id FROM users WHERE organization_id = ? ORDER BY id FOR UPDATE", [orgId]);
+}
 
 async function getStatusId(name: string): Promise<number> {
   const rows = await db.execute(sql`SELECT id FROM organization_statuses WHERE name = ${name}`);
@@ -112,20 +122,25 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       if (updates.length === 1) { set.status = 400; return buildError("INVALID_REQUEST", "No updates provided"); }
 
       values.push(orgId);
+      // Archiving through PUT signs the org's users out, like POST /:id/archive.
+      const archiving = Boolean(body.statusId) && body.statusId === (await getStatusId("archived"));
       try {
-        await query(`UPDATE organizations SET ${updates.join(", ")} WHERE id = ?`, values);
+        // One transaction, re-run once on a deadlock; when archiving, the org's
+        // users rows are locked first (see POST /:id/archive).
+        await withTransaction(async (q) => {
+          if (archiving) await lockOrgUsers(q, orgId);
+          await q(`UPDATE organizations SET ${updates.join(", ")} WHERE id = ?`, values);
+          if (archiving) {
+            await revokeSessionsForOrg(orgId, q);
+            await revokeGatewayTokensForOrg(orgId, authUser.id, q);
+          }
+        });
       } catch (error) {
         if (isDuplicateEntryError(error)) {
           set.status = 409;
           return buildError("CONFLICT", "Organization name already exists");
         }
         throw error;
-      }
-
-      // Archiving through PUT signs the org's users out, like POST /:id/archive.
-      if (body.statusId && body.statusId === (await getStatusId("archived"))) {
-        await revokeSessionsForOrg(orgId);
-        await revokeGatewayTokensForOrg(orgId, authUser.id);
       }
 
       await logAudit({
@@ -156,10 +171,16 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     if (Number.isNaN(orgId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid organization id"); }
     const statusId = await getStatusId("archived");
     const now = nowUtc();
-    await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${orgId}`);
-    // Users of an archived org cannot log in; end the sessions they already have.
-    await revokeSessionsForOrg(orgId);
-    await revokeGatewayTokensForOrg(orgId, authUser.id);
+    // Status, sessions and tokens change together or not at all, so an org is
+    // never left archived with open tokens. The token revoke can lose a
+    // deadlock to the token purge; withTransaction then re-runs it once.
+    await withTransaction(async (q) => {
+      await lockOrgUsers(q, orgId);
+      await q("UPDATE organizations SET status_id = ?, updated_UTC = ? WHERE id = ?", [statusId, now, orgId]);
+      // Users of an archived org cannot log in; end the sessions they already have.
+      await revokeSessionsForOrg(orgId, q);
+      await revokeGatewayTokensForOrg(orgId, authUser.id, q);
+    });
     await logAudit({
       organizationId: orgId,
       userId: authUser.id,

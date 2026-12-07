@@ -175,6 +175,17 @@ describe("purgeOldGatewayTokens", () => {
     expect(await purgeOldGatewayTokens(180, { ...deps, batchSize: 2, maxBatches: 3 })).toBe(6);
     expect(state.tokens).toHaveLength(4);
   });
+
+  test("shouldStop ends the run before the next batch (shutdown)", async () => {
+    const backlog: Token[] = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, expires_UTC: daysAgo(400), revoked_UTC: null }));
+    const { state, deps } = fakeDb(backlog, []);
+    let batches = 0;
+    const counting = { ...deps, transaction: (async (fn) => { batches += 1; return deps.transaction(fn); }) as TokenPurgeDeps["transaction"] };
+    expect(await purgeOldGatewayTokens(180, { ...counting, batchSize: 2, shouldStop: () => batches >= 1 })).toBe(2);
+    expect(state.tokens).toHaveLength(8);
+    expect(await purgeOldGatewayTokens(180, { ...deps, shouldStop: () => true })).toBe(0);
+    expect(state.tokens).toHaveLength(8);
+  });
 });
 
 describe("runGatewayTokenPurge", () => {

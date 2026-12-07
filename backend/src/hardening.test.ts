@@ -18,7 +18,7 @@ import {
   verifyAgainstDummy,
   verifyPassword
 } from "./auth";
-import { bootstrapPasswordProblem, config, configWarnings, validateConfig, type AppConfig } from "./config";
+import { bootstrapPasswordProblem, config, configWarnings, strictIntEnv, validateConfig, type AppConfig } from "./config";
 import { adminServeOptions, createAdminApp, gatewayServeOptions, protectedRouteGate } from "./app";
 import { clientIpFrom } from "./utils/clientIp";
 import { truncateChars } from "./utils/text";
@@ -139,16 +139,26 @@ describe("validateConfig", () => {
     ["fixed-offset access window zone", { accessWindowTimeZone: "+02:00" }, "ACCESS_WINDOW_TZ"],
     ["negative token retention", { gatewayTokenRetentionDays: -1 }, "GATEWAY_TOKEN_RETENTION_DAYS"],
     ["NaN token retention", { gatewayTokenRetentionDays: Number.NaN }, "GATEWAY_TOKEN_RETENTION_DAYS"],
-    ["fractional token retention", { gatewayTokenRetentionDays: 1.5 }, "GATEWAY_TOKEN_RETENTION_DAYS"]
+    ["fractional token retention", { gatewayTokenRetentionDays: 1.5 }, "GATEWAY_TOKEN_RETENTION_DAYS"],
+    ["token retention over 3650", { gatewayTokenRetentionDays: 3651 }, "GATEWAY_TOKEN_RETENTION_DAYS"]
   ] as [string, Partial<AppConfig>, string][])("rejects %s", (_name, change, fragment) => {
     const errors = validateConfig({ ...valid, ...change });
     expect(errors.some((error) => error.includes(fragment))).toBe(true);
   });
 
-  test("GATEWAY_TOKEN_RETENTION_DAYS defaults to 180 and accepts 0 (never purge)", () => {
-    expect(config.gatewayTokenRetentionDays).toBe(180);
+  test("GATEWAY_TOKEN_RETENTION_DAYS accepts 0 (never purge) up to 3650", () => {
     expect(validateConfig({ ...valid, gatewayTokenRetentionDays: 0 })).toEqual([]);
     expect(validateConfig({ ...valid, gatewayTokenRetentionDays: 1 })).toEqual([]);
+    expect(validateConfig({ ...valid, gatewayTokenRetentionDays: 3650 })).toEqual([]);
+  });
+
+  test("strictIntEnv: default when unset, digits only otherwise", () => {
+    expect(strictIntEnv(undefined, 180)).toBe(180);
+    expect(strictIntEnv("0", 180)).toBe(0);
+    expect(strictIntEnv(" 30 ", 180)).toBe(30);
+    for (const bad of ["", "0.5", "30d", "1e3", "-1", "abc"]) {
+      expect(strictIntEnv(bad, 180)).toBeNaN();
+    }
   });
 
   test("the bootstrap password is not checked when bootstrap is off", () => {

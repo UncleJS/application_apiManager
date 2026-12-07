@@ -291,20 +291,53 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'archived'`);
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();
-    await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${userId}`);
-    await revokeSessionsForUser(userId);
-    await revokeGatewayTokensForUser(userId, authUser.id);
+    // Status, sessions and tokens change together or not at all, so a user is
+    // never left archived with open tokens. The users row is locked first,
+    // like PUT /:id and token create. The token revoke can lose a deadlock to
+    // the token purge; withTransaction then re-runs the whole of it once.
+    let gatewayTokensRevokedCount = 0;
+    try {
+      gatewayTokensRevokedCount = await withTransaction(async (q) => {
+        // The management check above used a read taken before the lock. If the
+        // user moved org in between, it is stale: refuse rather than apply it.
+        const locked = await lockUserRow(q, userId);
+        if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "User not found");
+        if (Number(locked.organization_id) !== Number(targetOrganizationId)) {
+          throw new TransactionRefused(409, "CONFLICT", "The user was changed meanwhile. Reload and try again.");
+        }
+        await q("UPDATE users SET status_id = ?, updated_UTC = ? WHERE id = ?", [statusId, now, userId]);
+        await revokeSessionsForUser(userId, q);
+        return revokeGatewayTokensForUser(userId, authUser.id, q);
+      });
+    } catch (error) {
+      if (error instanceof TransactionRefused) {
+        set.status = error.status;
+        return buildError(error.code, error.message);
+      }
+      throw error;
+    }
     await logAudit({
       organizationId: targetOrganizationId,
       userId: authUser.id,
       actionCode: "USER_ARCHIVE",
       entityName: "user",
       entityId: userId,
-      metadata: { sessionsRevoked: true },
+      metadata: { sessionsRevoked: true, gatewayTokensRevokedCount },
       createdAtUtc: now
     });
+    if (gatewayTokensRevokedCount > 0) {
+      await logAudit({
+        organizationId: targetOrganizationId,
+        userId: authUser.id,
+        actionCode: "GATEWAY_TOKEN_REVOKE",
+        entityName: "user",
+        entityId: userId,
+        metadata: { ownerUserId: userId, count: gatewayTokensRevokedCount, reason: "user_archived" },
+        createdAtUtc: now
+      });
+    }
     return { ok: true };
-  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors } })
   .post("/:id/unarchive", async (context) => {
     const { params, authUser, _authError, set } = context as unknown as ProtectedContext<Record<string, unknown>, unknown, UserParams>;
     if (!authUser) { set.status = 401; return _authError; }

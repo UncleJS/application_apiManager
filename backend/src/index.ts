@@ -16,7 +16,29 @@ let ready = false;
  * Periodic housekeeping, at startup and every SESSION_PURGE_INTERVAL_SECONDS:
  * old session rows, old gateway API tokens and stale login-limit buckets.
  */
-function startHousekeeping(): ReturnType<typeof setInterval> {
+type Housekeeping = { stop: () => Promise<void> };
+
+/**
+ * Longest wait on shutdown for a housekeeping run in progress, well under the
+ * unit's TimeoutStopSec (30 s). The token purge stops between batches once
+ * shutdown starts, so normally this is one short batch.
+ */
+const HOUSEKEEPING_STOP_WAIT_MS = 10_000;
+
+function startHousekeeping(): Housekeeping {
+  // One run at a time: a slow run (a large token purge) is not overlapped by
+  // the next tick, which is skipped instead.
+  let current: Promise<void> | null = null;
+  let stopping = false;
+  const tick = () => {
+    if (current) {
+      console.log("housekeeping: previous run still going, skipping this tick");
+      return;
+    }
+    current = run()
+      .catch((error) => { console.error("housekeeping failed:", loggableError(error)); })
+      .finally(() => { current = null; });
+  };
   const run = async () => {
     try {
       const removed = await purgeSessions();
@@ -27,13 +49,27 @@ function startHousekeeping(): ReturnType<typeof setInterval> {
       console.error("session purge failed:", dbErrorMessage(error));
     }
     // Logs its own count and failures; never throws.
-    await runGatewayTokenPurge(config.gatewayTokenRetentionDays);
+    await runGatewayTokenPurge(config.gatewayTokenRetentionDays, { shouldStop: () => stopping });
     loginLimiter.sweep();
   };
-  void run();
-  const timer = setInterval(() => void run(), config.sessionPurgeIntervalSeconds * 1000);
+  tick();
+  const timer = setInterval(tick, config.sessionPurgeIntervalSeconds * 1000);
   timer.unref?.();
-  return timer;
+  return {
+    // Stop the timer, ask a run in progress to stop after its current batch,
+    // and wait for it (bounded) before the pool closes.
+    stop: async () => {
+      stopping = true;
+      clearInterval(timer);
+      if (!current) return;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        current,
+        new Promise<void>((resolve) => { timeout = setTimeout(resolve, HOUSEKEEPING_STOP_WAIT_MS); })
+      ]);
+      clearTimeout(timeout);
+    }
+  };
 }
 
 async function start() {
@@ -75,10 +111,9 @@ async function start() {
     }
     shuttingDown = true;
     ready = false;
-    clearInterval(housekeeping);
     console.log(`Received ${signal}, shutting down gracefully…`);
     try {
-      await Promise.all([admin.stop(), gateway.stop()]);
+      await Promise.all([admin.stop(), gateway.stop(), housekeeping.stop()]);
       await pool.end();
     } catch (error) {
       console.error("Error during shutdown:", dbErrorMessage(error));

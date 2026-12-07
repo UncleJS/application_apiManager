@@ -178,8 +178,8 @@ export async function revokeOtherSessionsForUser(userId: number, keepSessionId: 
 }
 
 /** Revoke every open session of every user in an organization (on archive). */
-export async function revokeSessionsForOrg(organizationId: number): Promise<void> {
-  await query(
+export async function revokeSessionsForOrg(organizationId: number, q: Query = query): Promise<void> {
+  await q(
     "UPDATE sessions s JOIN users u ON s.user_id = u.id SET s.revoked_UTC = ? WHERE u.organization_id = ? AND s.revoked_UTC IS NULL",
     [nowUtc(), organizationId]
   );

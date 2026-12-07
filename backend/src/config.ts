@@ -82,6 +82,18 @@ function accessWindowTimeZone(): string {
 }
 
 /**
+ * A non-negative whole number from the environment: digits only (surrounding
+ * spaces allowed). Unset gives the default. Anything else (`0.5`, `30d`,
+ * `1e3`, empty) gives NaN, which validateConfig rejects at startup, instead of
+ * parseInt quietly reading `0.5` as 0 and turning a feature off.
+ */
+export function strictIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const text = raw.trim();
+  return /^\d+$/.test(text) ? Number(text) : Number.NaN;
+}
+
+/**
  * A true/false environment variable (any case). Unset or empty gives the
  * default; any other value gives null, which validateConfig reports.
  */
@@ -150,7 +162,7 @@ export const config = {
   gatewayTokenMaxTtlDays: Number.parseInt(process.env.GATEWAY_TOKEN_MAX_TTL_DAYS ?? "90", 10),
   // Revoked or expired gateway tokens are deleted this many days after they
   // ended (housekeeping, every SESSION_PURGE_INTERVAL_SECONDS). 0 = never.
-  gatewayTokenRetentionDays: Number.parseInt(process.env.GATEWAY_TOKEN_RETENTION_DAYS ?? "180", 10)
+  gatewayTokenRetentionDays: strictIntEnv(process.env.GATEWAY_TOKEN_RETENTION_DAYS, 180)
 };
 
 export type AppConfig = typeof config;
