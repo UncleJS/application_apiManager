@@ -83,7 +83,6 @@ export default function AuditLogPage() {
     }),
     [isGlobal, orgId, userId, action, entity, range],
   );
-  const queryKey = JSON.stringify([query, range.error ?? ""]);
 
   // Lists for the filter selects
   const fetchLookups = useCallback(async () => {
@@ -103,11 +102,13 @@ export default function AuditLogPage() {
   }, [query, range.error]);
   const { data, error: loadError, loading, reload } = useAsyncData(fetchFirst);
 
-  // Further pages, kept only for the filters they were loaded with.
-  const [more, setMore] = useState<{ key: string; items: AuditItem[]; cursor: string | null } | null>(null);
+  // Further pages, kept only for the first page they continue: any new first
+  // page (a filter change, even back to earlier values, or a retry) drops them,
+  // so their cursor never continues from a different list.
+  const [more, setMore] = useState<{ base: unknown; items: AuditItem[]; cursor: string | null } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState("");
-  const extra = more && more.key === queryKey ? more : null;
+  const extra = more && data && more.base === data ? more : null;
 
   const items = useMemo(() => [...(data?.items ?? []), ...(extra?.items ?? [])], [data, extra]);
   const nextCursor = extra ? extra.cursor : (data?.next_cursor ?? null);
@@ -118,7 +119,7 @@ export default function AuditLogPage() {
     setLoadingMore(true);
     try {
       const page = await getAuditLogs({ ...query, cursor: nextCursor });
-      setMore({ key: queryKey, items: [...(extra?.items ?? []), ...page.items], cursor: page.next_cursor });
+      setMore({ base: data, items: [...(extra?.items ?? []), ...page.items], cursor: page.next_cursor });
     } catch (err) {
       setMoreError(getErrorMessage(err, "Failed to load more entries"));
     } finally {

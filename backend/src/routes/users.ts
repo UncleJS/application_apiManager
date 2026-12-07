@@ -10,7 +10,7 @@ import { revokeGatewayTokensForUser } from "../gatewayTokens";
 import { resolveListLimit } from "../utils/listLimit";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
-import { auditChanges } from "../utils/audit";
+import { auditChanges, splitOrgMoveChanges } from "../utils/audit";
 import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
@@ -288,6 +288,23 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       if (body.roleId !== undefined) { before.role = await getRoleName(Number(previous.role_id)); after.role = newRoleName; }
       if (body.statusId !== undefined) { before.status = await getStatusName(Number(previous.status_id)); after.status = await getStatusName(body.statusId); }
 
+      const changes = auditChanges(before, after);
+      const sourceOrganizationId = Number(previous.organization_id);
+      const moved = sourceOrganizationId !== Number(targetOrganizationId);
+      // A move: one row for each org, each with only that org's values.
+      const split = moved ? splitOrgMoveChanges(changes) : null;
+      if (split) {
+        await logAudit({
+          organizationId: sourceOrganizationId,
+          userId: authUser.id,
+          actionCode: "USER_UPDATE",
+          entityName: "user",
+          entityId: userId,
+          metadata: { movedToOrganizationId: targetOrganizationId },
+          changes: split.source,
+          createdAtUtc: nowUtc()
+        });
+      }
       await logAudit({
         organizationId: targetOrganizationId,
         userId: authUser.id,
@@ -296,11 +313,12 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         entityId: userId,
         metadata: {
           ...(body as Record<string, unknown>),
+          ...(moved ? { movedFromOrganizationId: sourceOrganizationId } : {}),
           sessionsRevoked: passwordChanged || roleChanged || orgChanged || archivedByStatus,
           gatewayTokensRevoked: tokensRevoked,
           gatewayTokensRevokedCount
         },
-        changes: auditChanges(before, after),
+        changes: split ? split.destination : changes,
         createdAtUtc: nowUtc()
       });
       if (gatewayTokensRevokedCount > 0) {

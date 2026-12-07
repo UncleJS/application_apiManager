@@ -64,9 +64,9 @@ test.describe.serial("audit log", () => {
     await expect(table.getByRole("row").filter({ hasText: NEW_NAME }).first()).toBeVisible();
     await expect(table).not.toContainText("ORG_CREATE");
     // A day far in the past has no entries: the empty state.
-    await page.getByLabel("To").fill("2000-01-01");
+    await page.getByLabel("To", { exact: true }).fill("2000-01-01");
     await expect(page.getByText("No audit entries found.")).toBeVisible();
-    await page.getByLabel("To").fill("");
+    await page.getByLabel("To", { exact: true }).fill("");
     await expect(table.getByRole("row").filter({ hasText: NEW_NAME }).first()).toBeVisible();
   });
 

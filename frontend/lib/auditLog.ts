@@ -40,10 +40,19 @@ export function formatChanges(changes: AuditChanges | null | undefined): Formatt
   return Object.entries(changes).map(([field, change]) => {
     const before = change?.before;
     const after = change?.after;
-    if (before === REDACTED || after === REDACTED) {
+    // A secret: both sides hidden (or one side empty). In a move between
+    // organisations, one side is hidden: the other org's value.
+    const beforeHidden = before === REDACTED;
+    const afterHidden = after === REDACTED;
+    if ((beforeHidden || before === null || before === undefined) && (afterHidden || after === null || after === undefined) && (beforeHidden || afterHidden)) {
       return { field, text: `${field}: changed (hidden)`, hidden: true };
     }
-    return { field, text: `${field}: ${formatChangeValue(before)} → ${formatChangeValue(after)}`, hidden: false };
+    const side = (value: unknown, hidden: boolean) => (hidden ? "(hidden)" : formatChangeValue(value));
+    return {
+      field,
+      text: `${field}: ${side(before, beforeHidden)} → ${side(after, afterHidden)}`,
+      hidden: beforeHidden || afterHidden,
+    };
   });
 }
 
@@ -77,7 +86,7 @@ export function auditDateRange(from: string, to: string): AuditDateRange {
     const end = localDayStartUtcIso(
       `${String(dayAfter.year).padStart(4, "0")}-${String(dayAfter.month).padStart(2, "0")}-${String(dayAfter.day).padStart(2, "0")}`,
     );
-    if (!end) return { error: `${to.trim()} does not exist in your time zone.` };
+    if (!end) return { error: `The day after ${to.trim()} does not start at midnight in your time zone; pick another To date.` };
     range.to = end;
   }
   return range;

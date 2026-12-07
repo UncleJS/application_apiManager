@@ -95,3 +95,29 @@ export function auditChangesJson(changes: AuditChanges | null | undefined): stri
   for (const key of Object.keys(changes)) names[key] = { before: "[TRUNCATED]", after: "[TRUNCATED]" };
   return JSON.stringify(names);
 }
+
+/**
+ * The two audit rows of a move between organisations (a user or an API whose
+ * organizationId changed). Org admins read only their own org's rows, so each
+ * row shows only that org's side: the source row keeps the before values and
+ * hides the after values of the other fields, the destination row the
+ * reverse. organizationId itself is shown in full in both. A global admin
+ * reads both rows, so nothing is lost.
+ */
+export function splitOrgMoveChanges(
+  changes: AuditChanges,
+  key = "organizationId"
+): { source: AuditChanges; destination: AuditChanges } {
+  const source: AuditChanges = {};
+  const destination: AuditChanges = {};
+  for (const [field, change] of Object.entries(changes)) {
+    if (field === key) {
+      source[field] = change;
+      destination[field] = change;
+      continue;
+    }
+    source[field] = { before: change.before, after: change.after === null ? null : REDACTED };
+    destination[field] = { before: change.before === null ? null : REDACTED, after: change.after };
+  }
+  return { source, destination };
+}

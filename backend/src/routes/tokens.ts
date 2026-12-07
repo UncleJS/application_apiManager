@@ -205,9 +205,12 @@ type RevokeFields = { revokedUtc: string | null; revokedByUserId: number | null 
  * Revokes one token in a transaction that locks only its gateway_tokens row
  * (FOR UPDATE, the first statement), so the audit's before value is the row
  * this update changes. Returns null when it is gone (purged) or already
- * revoked: nothing to change, nothing to audit. Bulk revocations (archive,
- * move, password reset) lock the users row and then the token rows; this
- * holds a single token row and waits for nothing else, so no lock cycle.
+ * revoked: nothing to change, nothing to audit. The UPDATE also takes a
+ * shared lock on the revoker's users row (revoked_by_user_id is a foreign
+ * key), so it can deadlock with a bulk revoke (archive, move, password reset:
+ * users row, then token rows) of the revoker's own tokens. The loser is
+ * rolled back and withTransaction re-runs it once; the audit is written after
+ * commit, so the retry adds no row.
  */
 function revokeToken(tokenId: number, revokedByUserId: number): Promise<{ before: RevokeFields; after: RevokeFields } | null> {
   return withTransaction(async (q) => {

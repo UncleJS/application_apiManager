@@ -12,7 +12,7 @@ import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
 import { assertSafeTargetUrl } from "../utils/network";
 import { query, TransactionRefused, withTransaction, type Query, type QueryValue } from "../db/index";
-import { auditChanges, type AuditChanges } from "../utils/audit";
+import { auditChanges, splitOrgMoveChanges, type AuditChanges } from "../utils/audit";
 import { resolveListLimit } from "../utils/listLimit";
 import { hasCrossOrgConflict, type BasePathOwner } from "../basePath";
 import type { ProtectedContext } from "../types/http";
@@ -452,11 +452,9 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       values.push(apiId);
       const updateSql = `UPDATE api_definitions SET ${updates.join(", ")} WHERE id = ?`;
       // Locks the row first (its values are "before"), refuses when the org or
-      // path changed since the checks above, then applies the UPDATE. Returns
-      // null when `conflicts` finds an ownership conflict (nothing written).
-      const applyUpdate = async (q: Query, conflicts?: () => Promise<boolean>) => {
+      // path changed since the checks above, then applies the UPDATE.
+      const applyUpdate = async (q: Query) => {
         const locked = assertUnchangedApi(await lockApiRow(q, apiId), targetOrgId, current.base_path);
-        if (conflicts && (await conflicts())) return null;
         await q(updateSql, values);
         const before = apiSnapshot(locked);
         const after = {
@@ -476,8 +474,13 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
         if (pathChanged || orgChanged) {
           // Ownership check and UPDATE under one lock, on one connection, in one
           // transaction committed before the lock is released.
-          changes = await withBasePathLock((conn) =>
-            conn.transaction((q) => applyUpdate(q, () => basePathConflicts(q, effectivePath, effectiveOrgId, apiId)))
+          // The conflict check is a plain read, so it runs before the
+          // transaction (autocommit, on the lock's connection): inside it, it
+          // would fix the snapshot before the UPDATE's foreign-key lock on the
+          // new org row (ER_CHECKREAD). Base paths and API orgs change only
+          // under this lock, and applyUpdate refuses if this API changed.
+          changes = await withBasePathLock(async (conn) =>
+            (await basePathConflicts(conn.q, effectivePath, effectiveOrgId, apiId)) ? null : conn.transaction((q) => applyUpdate(q))
           );
           if (!changes) {
             set.status = 409;
@@ -490,16 +493,41 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
         return basePathWriteError(error, set);
       }
 
-      await logAudit({
-        organizationId: body.organizationId ?? targetOrgId,
-        userId: authUser.id,
-        actionCode: "API_UPDATE",
-        entityName: "api",
-        entityId: apiId,
-        metadata: body as Record<string, unknown>,
-        changes,
-        createdAtUtc: nowUtc()
-      });
+      if (orgChanged) {
+        // A move: one row for each org, each with only that org's values.
+        const { source, destination } = splitOrgMoveChanges(changes ?? {});
+        await logAudit({
+          organizationId: targetOrgId,
+          userId: authUser.id,
+          actionCode: "API_UPDATE",
+          entityName: "api",
+          entityId: apiId,
+          metadata: { movedToOrganizationId: effectiveOrgId },
+          changes: source,
+          createdAtUtc: nowUtc()
+        });
+        await logAudit({
+          organizationId: effectiveOrgId,
+          userId: authUser.id,
+          actionCode: "API_UPDATE",
+          entityName: "api",
+          entityId: apiId,
+          metadata: { ...(body as Record<string, unknown>), movedFromOrganizationId: targetOrgId },
+          changes: destination,
+          createdAtUtc: nowUtc()
+        });
+      } else {
+        await logAudit({
+          organizationId: targetOrgId,
+          userId: authUser.id,
+          actionCode: "API_UPDATE",
+          entityName: "api",
+          entityId: apiId,
+          metadata: body as Record<string, unknown>,
+          changes,
+          createdAtUtc: nowUtc()
+        });
+      }
       return { ok: true };
     },
     {

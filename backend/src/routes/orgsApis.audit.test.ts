@@ -382,7 +382,7 @@ describe("API audit changes", () => {
     ]);
   });
 
-  test("API_UPDATE with a path change: lock, transaction (locked read, check, update), commit, unlock", async () => {
+  test("API_UPDATE with a path change: lock, check, transaction (locked read, update), commit, unlock", async () => {
     const res = await call("PUT", "/apis/1", { basePath: "/acme/orders2", targetUrl: "https://93.184.215.14/v2" });
     expect(res.status).toBe(200);
     expect(audit().changes).toEqual({
@@ -391,9 +391,9 @@ describe("API audit changes", () => {
     });
     expect(state.events.slice(state.events.indexOf("lock")).map((e) => e.split(" ").slice(0, 4).join(" "))).toEqual([
       "lock",
+      "SELECT id, organization_id, base_path",
       "begin",
       "SELECT organization_id, name, base_path,",
-      "SELECT id, organization_id, base_path",
       "UPDATE api_definitions SET base_path",
       "commit",
       "unlock",
@@ -402,10 +402,23 @@ describe("API audit changes", () => {
     ]);
   });
 
-  test("API_UPDATE moving an API to another org records organizationId", async () => {
-    const res = await call("PUT", "/apis/1", { organizationId: GLOBEX });
+  test("API_UPDATE moving an API to another org: one row per org, each with only its own values", async () => {
+    const res = await call("PUT", "/apis/1", { organizationId: GLOBEX, targetUrl: "https://93.184.215.14/v2" });
     expect(res.status).toBe(200);
-    expect(audit()).toEqual({ organizationId: GLOBEX, targetId: 1, changes: { organizationId: { before: ACME, after: GLOBEX } } });
+    expect(state.audits).toHaveLength(2);
+    const move = { before: ACME, after: GLOBEX };
+    expect(audit(0)).toEqual({
+      organizationId: ACME,
+      targetId: 1,
+      changes: { organizationId: move, targetUrl: { before: "https://93.184.215.14/orders", after: "[REDACTED]" } }
+    });
+    expect(audit(1)).toEqual({
+      organizationId: GLOBEX,
+      targetId: 1,
+      changes: { organizationId: move, targetUrl: { before: "[REDACTED]", after: "https://93.184.215.14/v2" } }
+    });
+    // The source org's row does not carry the request (the new values).
+    expect(String(state.audits[0][5])).not.toContain("v2");
   });
 
   test("API_UPDATE ownership conflict: 409, nothing written, no audit", async () => {

@@ -41,6 +41,13 @@ describe("change lists", () => {
     expect(formatChanges({ secret: { before: null, after: "[REDACTED]" } })[0]?.hidden).toBe(true);
   });
 
+  test("a move between organisations hides only the other org's side", () => {
+    expect(formatChanges({ targetUrl: { before: "[REDACTED]", after: "https://b.example" } })).toEqual([
+      { field: "targetUrl", text: "targetUrl: (hidden) → https://b.example", hidden: true },
+    ]);
+    expect(formatChanges({ name: { before: "orders", after: "[REDACTED]" } })[0]?.text).toBe("name: orders → (hidden)");
+  });
+
   test("no changes gives an empty list", () => {
     expect(formatChanges(null)).toEqual([]);
     expect(formatChanges(undefined)).toEqual([]);

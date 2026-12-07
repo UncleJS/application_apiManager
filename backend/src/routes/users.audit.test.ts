@@ -255,15 +255,29 @@ describe("USER_UPDATE", () => {
   test("every field the request changed, with the locked row's values as before", async () => {
     const res = await call("PUT", "/users/3", { username: "acme-renamed", password: "a-new-long-password", organizationId: GLOBEX, roleId: 2, statusId: 2 });
     expect(res.status).toBe(200);
-    const [row] = audit("USER_UPDATE");
-    expect(row.targetId).toBe(3);
-    expect(row.changes).toEqual({
-      username: { before: "acme-user", after: "acme-renamed" },
+    // A move to another org: one row per org, each with only its own side.
+    const [source, destination] = audit("USER_UPDATE");
+    expect(source.organizationId).toBe(ACME);
+    expect(destination.organizationId).toBe(GLOBEX);
+    expect(source.targetId).toBe(3);
+    expect(destination.targetId).toBe(3);
+    const hidden = "[REDACTED]";
+    expect(source.changes).toEqual({
+      username: { before: "acme-user", after: hidden },
       password: REDACTED,
       organizationId: { before: ACME, after: GLOBEX },
-      role: { before: "user", after: "org_admin" },
-      status: { before: "active", after: "archived" }
+      role: { before: "user", after: hidden },
+      status: { before: "active", after: hidden }
     });
+    expect(destination.changes).toEqual({
+      username: { before: hidden, after: "acme-renamed" },
+      password: REDACTED,
+      organizationId: { before: ACME, after: GLOBEX },
+      role: { before: hidden, after: "org_admin" },
+      status: { before: hidden, after: "archived" }
+    });
+    expect(source.metadata).toEqual({ movedToOrganizationId: GLOBEX });
+    expect(destination.metadata).toEqual(expect.objectContaining({ movedFromOrganizationId: ACME }));
     expect(JSON.stringify(state.audits)).not.toContain("$2b$");
     // The bulk token revoke row targets the owning user and carries no changes.
     expect(audit("GATEWAY_TOKEN_REVOKE")).toEqual([

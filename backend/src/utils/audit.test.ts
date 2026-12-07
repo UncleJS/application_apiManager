@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { describe, expect, test } from "bun:test";
-import { AUDIT_VALUE_MAX_CHARS, auditChanges, auditChangesJson, auditValue, sanitizeAuditMetadata } from "./audit";
+import { AUDIT_VALUE_MAX_CHARS, auditChanges, auditChangesJson, splitOrgMoveChanges, auditValue, sanitizeAuditMetadata } from "./audit";
 
 describe("sanitizeAuditMetadata", () => {
   test("redacts password-like keys", () => {
@@ -87,5 +87,25 @@ describe("auditChangesJson", () => {
     const json = auditChangesJson(changes) as string;
     expect(json.length).toBeLessThan(16_000);
     expect(JSON.parse(json).field79).toEqual({ before: "[TRUNCATED]", after: "[TRUNCATED]" });
+  });
+});
+
+describe("splitOrgMoveChanges", () => {
+  test("each org sees only its own side of a move", () => {
+    const { source, destination } = splitOrgMoveChanges({
+      organizationId: { before: 2, after: 3 },
+      targetUrl: { before: "https://a.example", after: "https://b.example" },
+      note: { before: null, after: "x" }
+    });
+    expect(source).toEqual({
+      organizationId: { before: 2, after: 3 },
+      targetUrl: { before: "https://a.example", after: "[REDACTED]" },
+      note: { before: null, after: "[REDACTED]" }
+    });
+    expect(destination).toEqual({
+      organizationId: { before: 2, after: 3 },
+      targetUrl: { before: "[REDACTED]", after: "https://b.example" },
+      note: { before: null, after: "x" }
+    });
   });
 });

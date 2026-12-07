@@ -835,12 +835,13 @@ describe("base-path writes are serialised by GET_LOCK", () => {
     expect(state.txEvents).toEqual(["begin", "commit", "release"]);
   });
 
-  test("path-changing update: lock, locked read, ownership check and update in one transaction",async () => {
+  test("path-changing update: ownership check under the lock, then locked read and update in one transaction", async () => {
     as(U.globexAdmin);
     expect((await call("PUT", "/apis/3", { basePath: "/globex/billing2" })).status).toBe(200);
+    // The ownership check runs before the transaction (a plain read inside it
+    // would fix the snapshot before the locking statements: ER_CHECKREAD).
     expect(state.txSql.map((s) => s.replace(/\s+/g, " ").split(" ").slice(0, 2).join(" "))).toEqual([
-      "SELECT organization_id,", // FOR UPDATE, first
-      "SELECT id,", // ownership check
+      "SELECT organization_id,", // FOR UPDATE, first in the transaction
       "UPDATE api_definitions"
     ]);
     expect(state.writes).toEqual(["UPDATE api_definitions SET base_path = ?, updated_UTC = ? WHERE id = ?"]);

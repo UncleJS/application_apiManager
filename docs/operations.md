@@ -641,6 +641,8 @@ How before/after values are recorded:
 - Secrets never reach the log. A field whose name contains `password`, `hash` or `secret`, or is exactly `token`, is recorded as changed with both values `"[REDACTED]"` (or `null` when it was or became empty). The same rule redacts such keys in `metadata_json`.
 - A value longer than 500 characters is cut and ends with `…`. If all changes together exceed 16,000 characters, only the field names are kept, with values `"[TRUNCATED]"`.
 - Events that change no data (login, logout, a refused login) have `changes_json = NULL`, as do rows written before migration 0009.
+- Moving a user or an API to another organisation writes two `USER_UPDATE`/`API_UPDATE` rows, one per organisation, so each org admin sees the move. `organizationId` shows in full in both rows. The source row keeps the old values of the other changed fields and hides the new ones (`"[REDACTED]"`); the destination row does the reverse. A global admin sees both rows, so has the full before and after. The admin UI shows a hidden side as `(hidden)`.
+- The "must change password" flag is recorded as `forcedChange`: a key containing `password` would always be redacted.
 
 Reading it:
 - `GET /api/audit-logs` lists rows newest first. Global admins see every row; org admins see their own organisation's rows; plain users get 403.
