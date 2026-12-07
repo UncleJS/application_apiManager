@@ -9,7 +9,8 @@ import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
-import { withTransaction, type Query, type QueryValue } from "../db/index";
+import { TransactionRefused, withTransaction, type Query, type QueryValue } from "../db/index";
+import { auditChanges, type AuditChanges } from "../utils/audit";
 import { resolveListLimit } from "../utils/listLimit";
 import { revokeSessionsForOrg } from "../sessions";
 import { revokeGatewayTokensForOrg } from "../gatewayTokens";
@@ -36,6 +37,27 @@ async function lockOrgUsers(q: Query, orgId: number): Promise<void> {
   await q("SELECT id FROM users WHERE organization_id = ? ORDER BY id FOR UPDATE", [orgId]);
 }
 
+/**
+ * Locks one organizations row (FOR UPDATE) and returns its audited columns.
+ * Only that row: joining organization_statuses would lock the shared status
+ * row too. Status names are resolved with statusName, read outside the
+ * transaction. Undefined when the org is gone.
+ */
+async function lockOrgRow(q: Query, orgId: number): Promise<{ name: string; status_id: number | string } | undefined> {
+  const rows = await q<{ name: string; status_id: number | string }[]>(
+    "SELECT name, status_id FROM organizations WHERE id = ? FOR UPDATE",
+    [orgId]
+  );
+  return rows[0];
+}
+
+/** Organization status names by id (a small lookup table, read outside any transaction). */
+async function getStatusNames(): Promise<Map<number, string>> {
+  const rows = await db.execute(sql`SELECT id, name FROM organization_statuses`);
+  const data = rows[0] as unknown as { id: number | string; name: string }[];
+  return new Map((data ?? []).map((row) => [Number(row.id), row.name]));
+}
+
 async function getStatusId(name: string): Promise<number> {
   const rows = await db.execute(sql`SELECT id FROM organization_statuses WHERE name = ${name}`);
   const data = rows[0] as unknown as { id: number }[];
@@ -43,6 +65,12 @@ async function getStatusId(name: string): Promise<number> {
     throw new Error(`Missing organization status ${name}`);
   }
   return data[0].id;
+}
+
+/** The audited fields of an org, keyed by API field name, status resolved to its name. */
+function orgSnapshot(row: { name: string; status_id: number | string }, statusNames: Map<number, string>) {
+  const statusId = Number(row.status_id);
+  return { name: row.name, status: statusNames.get(statusId) ?? statusId };
 }
 
 export const orgsPlugin = new Elysia({ prefix: "/orgs" })
@@ -92,6 +120,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
         entityName: "org",
         entityId: createdId,
         metadata: { name: body.name },
+        changes: auditChanges(null, { name: body.name, status: "active" }),
         createdAtUtc: now
       });
       set.status = 201;
@@ -124,18 +153,32 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       values.push(orgId);
       // Archiving through PUT signs the org's users out, like POST /:id/archive.
       const archiving = Boolean(body.statusId) && body.statusId === (await getStatusId("archived"));
+      const statusNames = await getStatusNames();
+      let changes: AuditChanges;
       try {
         // One transaction, re-run once on a deadlock; when archiving, the org's
-        // users rows are locked first (see POST /:id/archive).
-        await withTransaction(async (q) => {
+        // users rows are locked first (see POST /:id/archive). The org row is
+        // locked next, so "before" is the row this UPDATE changes.
+        changes = await withTransaction(async (q) => {
           if (archiving) await lockOrgUsers(q, orgId);
+          const locked = await lockOrgRow(q, orgId);
+          if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "Organization not found");
           await q(`UPDATE organizations SET ${updates.join(", ")} WHERE id = ?`, values);
           if (archiving) {
             await revokeSessionsForOrg(orgId, q);
             await revokeGatewayTokensForOrg(orgId, authUser.id, q);
           }
+          const after = {
+            name: body.name ? body.name : locked.name,
+            status_id: body.statusId ? body.statusId : locked.status_id
+          };
+          return auditChanges(orgSnapshot(locked, statusNames), orgSnapshot(after, statusNames));
         });
       } catch (error) {
+        if (error instanceof TransactionRefused) {
+          set.status = error.status;
+          return buildError(error.code, error.message);
+        }
         if (isDuplicateEntryError(error)) {
           set.status = 409;
           return buildError("CONFLICT", "Organization name already exists");
@@ -150,6 +193,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
         entityName: "org",
         entityId: orgId,
         metadata: body as Record<string, unknown>,
+        changes,
         createdAtUtc: nowUtc()
       });
       return { ok: true };
@@ -159,7 +203,7 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
         name: t.Optional(t.String({ minLength: 2, maxLength: 120 })),
         statusId: t.Optional(t.Integer({ minimum: 1 }))
       }),
-      response: { 200: OkResponse, 400: ErrorResponse, 409: ErrorResponse, ...authErrors }
+      response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors }
     }
   )
   .post("/:id/archive", async (context) => {
@@ -170,17 +214,23 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     const orgId = Number.parseInt(params.id, 10);
     if (Number.isNaN(orgId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid organization id"); }
     const statusId = await getStatusId("archived");
+    const statusNames = await getStatusNames();
     const now = nowUtc();
     // Status, sessions and tokens change together or not at all, so an org is
     // never left archived with open tokens. The token revoke can lose a
     // deadlock to the token purge; withTransaction then re-runs it once.
-    await withTransaction(async (q) => {
+    // Lock order: the org's users rows, then the org row (see lockOrgUsers).
+    const changes = await withTransaction(async (q) => {
       await lockOrgUsers(q, orgId);
+      const locked = await lockOrgRow(q, orgId);
+      if (!locked) return null;
       await q("UPDATE organizations SET status_id = ?, updated_UTC = ? WHERE id = ?", [statusId, now, orgId]);
       // Users of an archived org cannot log in; end the sessions they already have.
       await revokeSessionsForOrg(orgId, q);
       await revokeGatewayTokensForOrg(orgId, authUser.id, q);
+      return auditChanges(orgSnapshot(locked, statusNames), orgSnapshot({ ...locked, status_id: statusId }, statusNames));
     });
+    if (!changes) { set.status = 404; return buildError("NOT_FOUND", "Organization not found"); }
     await logAudit({
       organizationId: orgId,
       userId: authUser.id,
@@ -188,10 +238,11 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       entityName: "org",
       entityId: orgId,
       metadata: { sessionsRevoked: true },
+      changes,
       createdAtUtc: now
     });
     return { ok: true };
-  }, { response: { 200: OkResponse, 400: ErrorResponse, ...authErrors } })
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })
   .post("/:id/unarchive", async (context) => {
     const { params, authUser, _authError, set } = context as unknown as ProtectedContext<Record<string, unknown>, unknown, OrgParams>;
     if (!authUser) { set.status = 401; return _authError; }
@@ -200,8 +251,16 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
     const orgId = Number.parseInt(params.id, 10);
     if (Number.isNaN(orgId)) { set.status = 400; return buildError("INVALID_REQUEST", "Invalid organization id"); }
     const statusId = await getStatusId("active");
+    const statusNames = await getStatusNames();
     const now = nowUtc();
-    await db.execute(sql`UPDATE organizations SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${orgId}`);
+    // The org row alone is locked: nothing else changes, so no lock-order concern.
+    const changes = await withTransaction(async (q) => {
+      const locked = await lockOrgRow(q, orgId);
+      if (!locked) return null;
+      await q("UPDATE organizations SET status_id = ?, updated_UTC = ? WHERE id = ?", [statusId, now, orgId]);
+      return auditChanges(orgSnapshot(locked, statusNames), orgSnapshot({ ...locked, status_id: statusId }, statusNames));
+    });
+    if (!changes) { set.status = 404; return buildError("NOT_FOUND", "Organization not found"); }
     await logAudit({
       organizationId: orgId,
       userId: authUser.id,
@@ -209,7 +268,8 @@ export const orgsPlugin = new Elysia({ prefix: "/orgs" })
       entityName: "org",
       entityId: orgId,
       metadata: {},
+      changes,
       createdAtUtc: now
     });
     return { ok: true };
-  }, { response: { 200: OkResponse, 400: ErrorResponse, ...authErrors } });
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } });
