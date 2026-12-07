@@ -37,6 +37,7 @@
 - [Ports](#ports)
 - [Reverse proxy usage](#reverse-proxy-usage)
 - [Gateway API tokens](#gateway-api-tokens)
+- [Audit log](#audit-log)
 - [Base path ownership](#base-path-ownership)
 - [Reports date range](#reports-date-range)
 - [Timestamps and UTC columns](#timestamps-and-utc-columns)
@@ -274,6 +275,7 @@ Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migra
 - Migrations 0000-0005 were written by hand. `meta/0005_snapshot.json` is the baseline: it was generated from `schema.ts` after `schema.ts` was checked against a database built by 0000-0005 (`SHOW CREATE TABLE` and `drizzle-kit pull`). There are no snapshots for 0000-0004; drizzle-kit does not need them.
 - 0006 (`gateway_tokens`, `gateway_token_apis`, `access_logs.gateway_token_id`, indexed but deliberately without a foreign key so the column is added without an `ALGORITHM=COPY` rebuild of `access_logs`) was generated with `db:generate` as described below; 0007 (lookup rows for the token deny reasons and audit actions) with `db:generate --custom`.
 - 0008 adds the index `idx_audit_org_time` on `audit_logs (organization_id, created_UTC)`, for reading one organisation's audit trail newest first (`WHERE organization_id = ? ORDER BY created_UTC DESC LIMIT n`) without a filesort over all its rows. It has the same shape and naming as `idx_access_org_time` on `access_logs`. An earlier `idx_audit_org` was declared in `schema.ts` but never created by a migration and was removed; the new index replaces that idea with the time column added. Because `organization_id` is its first column it also serves the `fk_audit_org` foreign key, and MariaDB drops the implicit single-column index it had made for that key (`SHOW INDEX FROM audit_logs` no longer lists `fk_audit_org`). MariaDB adds it in place (`ALGORITHM=INPLACE, LOCK=NONE`): audit writes go on while it builds. Generated with `db:generate`. To roll it back by hand, first add back an index for the foreign key (`CREATE INDEX fk_audit_org ON audit_logs (organization_id)`), then `DROP INDEX idx_audit_org_time ON audit_logs`; dropping it alone fails with error 1553 (needed in a foreign key constraint).
+- 0009 adds two nullable columns to `audit_logs`: `target_id` (the id of the changed row; no foreign key, because it points at the table named by `entity_id`) and `changes_json` (the before/after values, see [Audit log](#audit-log)). It also adds the index `idx_audit_time (created_UTC)` for the newest-first list over all organisations. Both columns go at the end of the table, so MariaDB adds them instantly (`ALGORITHM=INSTANT`, no rebuild); the index is built in place while writes go on. Rows written before 0009 keep both columns `NULL`. Generated with `db:generate`. To roll it back by hand: `DROP INDEX idx_audit_time ON audit_logs`, then `ALTER TABLE audit_logs DROP COLUMN changes_json, DROP COLUMN target_id` (this drops the recorded before/after values).
 - A dev or test database created from a pre-release build of the gateway-token branch has an older 0006 (with a foreign key on `access_logs.gateway_token_id`), which the current migrations do not undo. Reset it with `scripts/uninstall.sh --purge` and install again.
 
 [↑ Back to TOC](#table-of-contents)
@@ -621,6 +623,37 @@ Migrating clients off session tokens:
 
 [↑ Back to TOC](#table-of-contents)
 
+## Audit log
+Every change made through the admin API writes one row to `audit_logs`, after the change has committed. Logins, logouts and lockouts are recorded too.
+
+Each row holds:
+- `created_UTC`: when, in UTC.
+- `user_id`: who did it (the signed-in user; `NULL` for a failed login with an unknown username).
+- `organization_id`: the organisation the row belongs to. Org admins see the rows of their own organisation.
+- `action_id`: what happened (`audit_actions.code`, e.g. `USER_UPDATE`, `ORG_ARCHIVE`, `GATEWAY_TOKEN_CREATE`).
+- `entity_id` and `target_id`: the kind of row that changed (`audit_entities.name`: `user`, `org`, `api`, `window`, `permission`, `gateway_token`, `session`, `auth`) and its id. `target_id` is `NULL` when there is no single row (a failed login).
+- `metadata_json`: context such as a reason or a count of revoked tokens.
+- `changes_json`: the before and after values of the fields the action changed, as `{"field": {"before": x, "after": y}}`.
+
+How before/after values are recorded:
+- The old values are read in the same transaction as the change, with the row locked (`SELECT ... FOR UPDATE`). A concurrent edit cannot slip in between, so `before` is exactly what the change replaced.
+- Only fields whose value changed are stored. A create has `before: null` for each field, a removal `after: null`. Field names are the API's (`name`, `status`, `role`, `organizationId`, `revokedUtc`, ...). Lookups are stored by name (`"archived"`, `"org_admin"`), not by id. Times are ISO 8601 UTC with `Z`.
+- Secrets never reach the log. A field whose name contains `password`, `hash` or `secret`, or is exactly `token`, is recorded as changed with both values `"[REDACTED]"` (or `null` when it was or became empty). The same rule redacts such keys in `metadata_json`.
+- A value longer than 500 characters is cut and ends with `…`. If all changes together exceed 16,000 characters, only the field names are kept, with values `"[TRUNCATED]"`.
+- Events that change no data (login, logout, a refused login) have `changes_json = NULL`, as do rows written before migration 0009.
+
+Reading it:
+- `GET /api/audit-logs` lists rows newest first. Global admins see every row; org admins see their own organisation's rows; plain users get 403.
+- Filters: `orgId` (global admins only), `userId` (the actor), `action`, `entity`, `targetId`, `from` (inclusive) and `to` (exclusive). `from` and `to` are ISO 8601 instants with `Z` or an offset.
+- Paging: `limit` (default 50, max 200) and `cursor`. Pass the `next_cursor` of the previous page; it is `null` on the last page. The cursor is the position of the last row (`created_UTC`, `id`), so rows written while you page are neither repeated nor skipped.
+- Each item is `{ id, created_at_utc, organization_id, organization_name, user_id, username, action, entity, target_id, metadata, changes }`.
+- `GET /api/audit-logs/actions` lists the action codes, for a filter.
+- The admin UI shows the same list under **Audit log** (global and org admins). Times are in your local time as `yyyy-MM-dd HH:mm:ss`, and each row shows `field: before → after`. Secret fields read "changed (hidden)".
+
+Rows are never updated or deleted by the app, and there is no automatic retention. To trim old rows, delete by `created_UTC` in batches during a quiet period.
+
+[↑ Back to TOC](#table-of-contents)
+
 ## Base path ownership
 A base path belongs to one organisation. Matching is exact and case-sensitive: a request path matches `base_path` only when it equals it or continues with `/`, and the longest match wins.
 
@@ -728,7 +761,13 @@ erDiagram
   }
   audit_logs {
     int id PK
-    int user_id
+    int organization_id FK
+    int user_id FK
+    int action_id FK
+    int entity_id FK
+    int target_id
+    text metadata_json
+    text changes_json
     datetime created_UTC
   }
 ```
