@@ -9,7 +9,7 @@ import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
-import { query, withTransaction, type Query, type QueryValue } from "../db/index";
+import { withTransaction, type Query, type QueryValue } from "../db/index";
 import { resolveListLimit } from "../utils/listLimit";
 import { revokeSessionsForOrg } from "../sessions";
 import { revokeGatewayTokensForOrg } from "../gatewayTokens";
