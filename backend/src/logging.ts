@@ -3,7 +3,7 @@
 import { db } from "./db/client";
 import { dbErrorMessage } from "./db/errors";
 import { sql } from "drizzle-orm";
-import { sanitizeAuditMetadata, type AuditChanges } from "./utils/audit";
+import { auditChangesJson, sanitizeAuditMetadata, type AuditChanges } from "./utils/audit";
 import { nowUtc } from "./utils/datetime";
 import { truncateChars } from "./utils/text";
 
@@ -68,19 +68,6 @@ export type AuditEntry = {
   changes?: AuditChanges | null;
   createdAtUtc: string;
 };
-
-/** Longest changes_json kept (TEXT holds 65,535 bytes; values are cut first). */
-const AUDIT_CHANGES_MAX_CHARS = 16_000;
-
-export function auditChangesJson(changes: AuditChanges | null | undefined): string | null {
-  if (!changes) return null;
-  const json = JSON.stringify(changes);
-  // Very wide changes (many long values): keep the field names, drop values.
-  if (json.length <= AUDIT_CHANGES_MAX_CHARS) return json;
-  const names: AuditChanges = {};
-  for (const key of Object.keys(changes)) names[key] = { before: "[TRUNCATED]", after: "[TRUNCATED]" };
-  return JSON.stringify(names);
-}
 
 export async function logAudit(params: AuditEntry): Promise<void> {
   const actionId = await getAuditActionId(params.actionCode);

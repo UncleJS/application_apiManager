@@ -15,6 +15,7 @@ import { reportsPlugin } from "./routes/reports";
 import { sessionsPlugin } from "./routes/sessions";
 import { tokensPlugin } from "./routes/tokens";
 import { lookupsPlugin } from "./routes/lookups";
+import { auditPlugin } from "./routes/audit";
 import { authenticatePlugin } from "./middleware/authenticate";
 import { csrfGuard } from "./middleware/csrf";
 import { applyForcedProxyHeaders, handleProxy, type ProxyContext } from "./proxy";
@@ -205,6 +206,7 @@ export function createAdminApp(options: { isReady: () => boolean; adminOrigin?: 
           .use(sessionsPlugin)
           .use(tokensPlugin)
           .use(lookupsPlugin)
+          .use(auditPlugin)
     );
 }
 

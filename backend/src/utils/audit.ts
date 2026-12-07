@@ -82,3 +82,16 @@ export function auditChanges(
   }
   return changes;
 }
+
+/** Longest changes_json kept (TEXT holds 65,535 bytes; values are cut first). */
+const AUDIT_CHANGES_MAX_CHARS = 16_000;
+
+export function auditChangesJson(changes: AuditChanges | null | undefined): string | null {
+  if (!changes) return null;
+  const json = JSON.stringify(changes);
+  // Very wide changes (many long values): keep the field names, drop values.
+  if (json.length <= AUDIT_CHANGES_MAX_CHARS) return json;
+  const names: AuditChanges = {};
+  for (const key of Object.keys(changes)) names[key] = { before: "[TRUNCATED]", after: "[TRUNCATED]" };
+  return JSON.stringify(names);
+}
