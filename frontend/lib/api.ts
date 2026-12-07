@@ -458,3 +458,51 @@ export async function createToken(data: { name: string; apiIds: number[]; ttlDay
 export async function revokeToken(tokenId: number) {
   return request<OkResult>(`/tokens/${tokenId}/revoke`, { method: "POST" });
 }
+
+// Audit log
+export type AuditItem = {
+  id: number;
+  created_at_utc: string;
+  organization_id: number | null;
+  organization_name: string | null;
+  user_id: number | null;
+  username: string | null;
+  action: string;
+  entity: string;
+  target_id: number | null;
+  metadata: Record<string, unknown>;
+  changes: Record<string, { before: unknown; after: unknown }> | null;
+};
+
+export type AuditQuery = {
+  orgId?: number;
+  userId?: number;
+  action?: string;
+  entity?: string;
+  targetId?: number;
+  /** ISO 8601 UTC with Z, inclusive. */
+  from?: string;
+  /** ISO 8601 UTC with Z, exclusive. */
+  to?: string;
+  cursor?: string;
+  limit?: number;
+};
+
+export async function getAuditLogs(q: AuditQuery = {}) {
+  const p = new URLSearchParams();
+  if (q.orgId) p.set("orgId", String(q.orgId));
+  if (q.userId) p.set("userId", String(q.userId));
+  if (q.action) p.set("action", q.action);
+  if (q.entity) p.set("entity", q.entity);
+  if (q.targetId) p.set("targetId", String(q.targetId));
+  if (q.from) p.set("from", q.from);
+  if (q.to) p.set("to", q.to);
+  if (q.cursor) p.set("cursor", q.cursor);
+  if (q.limit) p.set("limit", String(q.limit));
+  const s = p.toString();
+  return request<{ items: AuditItem[]; next_cursor: string | null }>(`/audit-logs${s ? `?${s}` : ""}`);
+}
+
+export async function getAuditActions() {
+  return request<{ items: string[] }>("/audit-logs/actions");
+}

@@ -202,6 +202,19 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     await expect(page.getByRole("heading", { level: 1, name: "Sessions" })).toBeVisible();
   });
 
+  test("audit log: filters and rows", async () => {
+    await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Audit log" }).click();
+    await expect(page).toHaveURL(/\/audit-log$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Audit log" })).toBeVisible();
+    await page.getByLabel("Entity").selectOption("org");
+    await page.getByRole("button", { name: "Choose date" }).first().click();
+    const calendar = page.getByRole("dialog");
+    await expect(calendar).toBeVisible();
+    await calendar.getByRole("gridcell").getByRole("button").first().click();
+    await expect(calendar).toBeHidden();
+    await expect(page.getByRole("table", { name: "Audit log" })).toBeVisible();
+  });
+
   test("theme toggle on an admin page", async () => {
     const html = page.locator("html");
     const toggle = page.getByRole("button", { name: "Dark theme" });
