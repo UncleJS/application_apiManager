@@ -38,6 +38,8 @@ Restart=always
 RestartSec=5
 TimeoutStartSec=120
 TimeoutStopSec=30
+# Next.js exits 143 on SIGTERM: a normal stop (e.g. by scripts/dev.sh --ui), not a failure.
+SuccessExitStatus=143
 
 [Install]
 WantedBy=default.target
