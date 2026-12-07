@@ -6,12 +6,13 @@ import type { PoolConnection, ResultSetHeader } from "mysql2/promise";
 import { sql } from "drizzle-orm";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
-import { isDuplicateEntryError } from "../db/errors";
+import { isDeadlockError, isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
 import { assertSafeTargetUrl } from "../utils/network";
-import { query, type QueryValue } from "../db/index";
+import { query, TransactionRefused, withTransaction, type Query, type QueryValue } from "../db/index";
+import { auditChanges, splitOrgMoveChanges, type AuditChanges } from "../utils/audit";
 import { resolveListLimit } from "../utils/listLimit";
 import { hasCrossOrgConflict, type BasePathOwner } from "../basePath";
 import type { ProtectedContext } from "../types/http";
@@ -73,6 +74,52 @@ async function getApiOwnership(apiId: number): Promise<{ organization_id: number
   return rows?.[0] ?? null;
 }
 
+/** The audited columns of an API, read under a row lock. */
+type ApiAuditRow = {
+  organization_id: number | string;
+  name: string;
+  base_path: string;
+  target_url: string;
+  is_public: number | string | boolean;
+  is_enabled: number | string | boolean;
+  always_on: number | string | boolean;
+};
+
+/**
+ * Locks one api_definitions row (FOR UPDATE) inside a transaction and returns
+ * its audited columns; undefined when the API is gone. Call it before any
+ * plain read in the transaction (see lockUserRow in db/index.ts).
+ */
+async function lockApiRow(q: Query, apiId: number): Promise<ApiAuditRow | undefined> {
+  const rows = await q<ApiAuditRow[]>(
+    "SELECT organization_id, name, base_path, target_url, is_public, is_enabled, always_on FROM api_definitions WHERE id = ? FOR UPDATE",
+    [apiId]
+  );
+  return rows[0];
+}
+
+/** The audited fields of an API, keyed by API field name. */
+function apiSnapshot(row: ApiAuditRow) {
+  return {
+    organizationId: Number(row.organization_id),
+    name: row.name,
+    basePath: row.base_path,
+    targetUrl: row.target_url,
+    isPublic: Number(row.is_public) === 1,
+    isEnabled: Number(row.is_enabled) === 1,
+    alwaysOn: Number(row.always_on) === 1
+  };
+}
+
+/** Refuses a write whose pre-checks (made before the lock) no longer match the locked row. */
+function assertUnchangedApi(locked: ApiAuditRow | undefined, orgId: number, basePath?: string): ApiAuditRow {
+  if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "API not found");
+  if (Number(locked.organization_id) !== orgId || (basePath !== undefined && locked.base_path !== basePath)) {
+    throw new TransactionRefused(409, "CONFLICT", "The API was changed meanwhile. Reload and try again.");
+  }
+  return locked;
+}
+
 // One message for every ownership conflict, so a 409 never reveals which base
 // paths other organizations use.
 const BASE_PATH_CONFLICT_MESSAGE = "Base path conflicts with an existing API";
@@ -88,29 +135,69 @@ const BASE_PATH_LOCK_TIMEOUT_SECONDS = 5;
 
 class BasePathLockTimeout extends Error {}
 
-type Executor = Pick<PoolConnection, "execute">;
+/** The lock's connection: single statements, or one transaction. */
+type LockConnection = {
+  /** Runs one statement on the lock's connection (autocommit). */
+  q: Query;
+  /**
+   * Runs `fn` in one transaction on the lock's connection, committed before
+   * the lock is released. A deadlock re-runs `fn` once, so `fn` must have no
+   * side effects outside the transaction.
+   */
+  transaction: <T>(fn: (q: Query) => Promise<T>) => Promise<T>;
+};
 
-async function withBasePathLock<T>(fn: (conn: Executor) => Promise<T>): Promise<T> {
-  const conn = await pool.getConnection();
+async function withBasePathLock<T>(fn: (conn: LockConnection) => Promise<T>): Promise<T> {
+  const conn: PoolConnection = await pool.getConnection();
   let locked = false;
+  // False once a rollback failed: the session may still hold an open transaction.
+  let reusable = true;
+  const q: Query = async <R = unknown>(sqlText: string, params: QueryValue[] = []) => {
+    const [rows] = await conn.execute(sqlText, params);
+    return rows as R;
+  };
+  const runOnce = async <R>(txFn: (tq: Query) => Promise<R>): Promise<R> => {
+    await conn.beginTransaction();
+    try {
+      const result = await txFn(q);
+      await conn.commit();
+      return result;
+    } catch (error) {
+      try {
+        await conn.rollback();
+      } catch {
+        reusable = false;
+      }
+      throw error;
+    }
+  };
+  const transaction = async <R>(txFn: (tq: Query) => Promise<R>): Promise<R> => {
+    try {
+      return await runOnce(txFn);
+    } catch (error) {
+      if (!reusable || !isDeadlockError(error)) throw error;
+      return runOnce(txFn);
+    }
+  };
   try {
     const [rows] = await conn.execute("SELECT GET_LOCK(?, ?) AS acquired", [BASE_PATH_LOCK, BASE_PATH_LOCK_TIMEOUT_SECONDS]);
     locked = Number((rows as { acquired: number | null }[])[0]?.acquired) === 1;
     if (!locked) {
       throw new BasePathLockTimeout("Timed out waiting for the base path lock");
     }
-    return await fn(conn);
+    return await fn({ q, transaction });
   } finally {
-    let releaseFailed = false;
-    if (locked) {
+    let releaseFailed = !reusable;
+    if (locked && reusable) {
       try {
         await conn.execute("SELECT RELEASE_LOCK(?)", [BASE_PATH_LOCK]);
       } catch {
         releaseFailed = true;
       }
     }
-    // A connection whose lock could not be released is destroyed, not pooled:
-    // closing the session frees the lock.
+    // A connection whose lock could not be released (or whose transaction
+    // could not be rolled back) is destroyed, not pooled: closing the session
+    // frees the lock and ends the transaction.
     if (releaseFailed) conn.destroy();
     else conn.release();
   }
@@ -124,20 +211,24 @@ async function withBasePathLock<T>(fn: (conn: Executor) => Promise<T>): Promise<
  * Call it inside withBasePathLock, on the lock's connection.
  */
 async function basePathConflicts(
-  conn: Executor,
+  q: Query,
   basePath: string,
   organizationId: number,
   excludeApiId?: number
 ): Promise<boolean> {
-  const [rows] = await conn.execute(
+  const rows = await q<BasePathOwner[]>(
     "SELECT id, organization_id, base_path FROM api_definitions WHERE organization_id <> ?",
     [organizationId]
   );
-  return hasCrossOrgConflict(basePath, organizationId, (rows as BasePathOwner[]) ?? [], excludeApiId);
+  return hasCrossOrgConflict(basePath, organizationId, rows ?? [], excludeApiId);
 }
 
-/** Maps lock timeouts and duplicate keys to responses; rethrows anything else. */
+/** Maps lock timeouts, refusals and duplicate keys to responses; rethrows anything else. */
 function basePathWriteError(error: unknown, set: { status?: number | string }) {
+  if (error instanceof TransactionRefused) {
+    set.status = error.status;
+    return buildError(error.code, error.message);
+  }
   if (error instanceof BasePathLockTimeout) {
     set.status = 503;
     return buildError("BUSY", "Another API change is in progress; retry");
@@ -244,15 +335,15 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       let createdId: number | null;
       try {
         // Ownership check and INSERT under one lock, on one connection.
-        createdId = await withBasePathLock(async (conn) => {
-          if (await basePathConflicts(conn, body.basePath, body.organizationId)) {
+        createdId = await withBasePathLock(async ({ q }) => {
+          if (await basePathConflicts(q, body.basePath, body.organizationId)) {
             return null;
           }
-          const [result] = await conn.execute(
+          const result = await q<ResultSetHeader>(
             "INSERT INTO api_definitions (organization_id, name, base_path, target_url, is_public, is_enabled, always_on, created_UTC, updated_UTC) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [body.organizationId, body.name, body.basePath, body.targetUrl, body.isPublic ? 1 : 0, body.isEnabled === false ? 0 : 1, body.alwaysOn ? 1 : 0, now, now]
           );
-          return Number((result as ResultSetHeader).insertId);
+          return Number(result.insertId);
         });
       } catch (error) {
         return basePathWriteError(error, set);
@@ -268,6 +359,15 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
         entityName: "api",
         entityId: createdId,
         metadata: { name: body.name },
+        changes: auditChanges(null, {
+          organizationId: body.organizationId,
+          name: body.name,
+          basePath: body.basePath,
+          targetUrl: body.targetUrl,
+          isPublic: body.isPublic,
+          isEnabled: body.isEnabled !== false,
+          alwaysOn: Boolean(body.alwaysOn)
+        }),
         createdAtUtc: now
       });
       set.status = 201;
@@ -351,36 +451,83 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       values.push(nowUtc());
       values.push(apiId);
       const updateSql = `UPDATE api_definitions SET ${updates.join(", ")} WHERE id = ?`;
+      // Locks the row first (its values are "before"), refuses when the org or
+      // path changed since the checks above, then applies the UPDATE.
+      const applyUpdate = async (q: Query) => {
+        const locked = assertUnchangedApi(await lockApiRow(q, apiId), targetOrgId, current.base_path);
+        await q(updateSql, values);
+        const before = apiSnapshot(locked);
+        const after = {
+          ...before,
+          ...(body.name ? { name: body.name } : {}),
+          ...(body.basePath ? { basePath: body.basePath } : {}),
+          ...(body.targetUrl ? { targetUrl: body.targetUrl } : {}),
+          ...(body.isPublic !== undefined ? { isPublic: body.isPublic } : {}),
+          ...(body.isEnabled !== undefined ? { isEnabled: body.isEnabled } : {}),
+          ...(body.alwaysOn !== undefined ? { alwaysOn: body.alwaysOn } : {}),
+          ...(body.organizationId !== undefined ? { organizationId: body.organizationId } : {})
+        };
+        return auditChanges(before, after);
+      };
+      let changes: AuditChanges | null;
       try {
         if (pathChanged || orgChanged) {
-          // Ownership check and UPDATE under one lock, on one connection.
-          const updated = await withBasePathLock(async (conn) => {
-            if (await basePathConflicts(conn, effectivePath, effectiveOrgId, apiId)) {
-              return false;
-            }
-            await conn.execute(updateSql, values);
-            return true;
-          });
-          if (!updated) {
+          // Ownership check and UPDATE under one lock, on one connection, in one
+          // transaction committed before the lock is released.
+          // The conflict check is a plain read, so it runs before the
+          // transaction (autocommit, on the lock's connection): inside it, it
+          // would fix the snapshot before the UPDATE's foreign-key lock on the
+          // new org row (ER_CHECKREAD). Base paths and API orgs change only
+          // under this lock, and applyUpdate refuses if this API changed.
+          changes = await withBasePathLock(async (conn) =>
+            (await basePathConflicts(conn.q, effectivePath, effectiveOrgId, apiId)) ? null : conn.transaction((q) => applyUpdate(q))
+          );
+          if (!changes) {
             set.status = 409;
             return buildError("CONFLICT", BASE_PATH_CONFLICT_MESSAGE);
           }
         } else {
-          await query(updateSql, values);
+          changes = await withTransaction((q) => applyUpdate(q));
         }
       } catch (error) {
         return basePathWriteError(error, set);
       }
 
-      await logAudit({
-        organizationId: body.organizationId ?? targetOrgId,
-        userId: authUser.id,
-        actionCode: "API_UPDATE",
-        entityName: "api",
-        entityId: apiId,
-        metadata: body as Record<string, unknown>,
-        createdAtUtc: nowUtc()
-      });
+      if (orgChanged) {
+        // A move: one row for each org, each with only that org's values.
+        const { source, destination } = splitOrgMoveChanges(changes ?? {});
+        await logAudit({
+          organizationId: targetOrgId,
+          userId: authUser.id,
+          actionCode: "API_UPDATE",
+          entityName: "api",
+          entityId: apiId,
+          metadata: { movedToOrganizationId: effectiveOrgId },
+          changes: source,
+          createdAtUtc: nowUtc()
+        });
+        await logAudit({
+          organizationId: effectiveOrgId,
+          userId: authUser.id,
+          actionCode: "API_UPDATE",
+          entityName: "api",
+          entityId: apiId,
+          metadata: { ...(body as Record<string, unknown>), movedFromOrganizationId: targetOrgId },
+          changes: destination,
+          createdAtUtc: nowUtc()
+        });
+      } else {
+        await logAudit({
+          organizationId: targetOrgId,
+          userId: authUser.id,
+          actionCode: "API_UPDATE",
+          entityName: "api",
+          entityId: apiId,
+          metadata: body as Record<string, unknown>,
+          changes,
+          createdAtUtc: nowUtc()
+        });
+      }
       return { ok: true };
     },
     {
@@ -410,7 +557,19 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       return buildError("FORBIDDEN", "Cannot archive APIs outside your organization");
     }
     const now = nowUtc();
-    await db.execute(sql`UPDATE api_definitions SET is_enabled = 0, updated_UTC = ${now} WHERE id = ${apiId}`);
+    let changes: AuditChanges;
+    try {
+      changes = await withTransaction(async (q) => {
+        const locked = assertUnchangedApi(await lockApiRow(q, apiId), targetOrgId);
+        await q("UPDATE api_definitions SET is_enabled = 0, updated_UTC = ? WHERE id = ?", [now, apiId]);
+        const before = apiSnapshot(locked);
+        return auditChanges(before, { ...before, isEnabled: false });
+      });
+    } catch (error) {
+      if (!(error instanceof TransactionRefused)) throw error;
+      set.status = error.status;
+      return buildError(error.code, error.message);
+    }
     await logAudit({
       organizationId: targetOrgId,
       userId: authUser.id,
@@ -418,10 +577,11 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       entityName: "api",
       entityId: apiId,
       metadata: {},
+      changes,
       createdAtUtc: now
     });
     return { ok: true };
-  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } })
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors } })
   .post("/:id/unarchive", async (context) => {
     const { params, authUser, _authError, set } = context as unknown as ProtectedContext<Record<string, unknown>, unknown, ApiParams>;
     if (!authUser) { set.status = 401; return _authError; }
@@ -436,7 +596,19 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       return buildError("FORBIDDEN", "Cannot unarchive APIs outside your organization");
     }
     const now = nowUtc();
-    await db.execute(sql`UPDATE api_definitions SET is_enabled = 1, updated_UTC = ${now} WHERE id = ${apiId}`);
+    let changes: AuditChanges;
+    try {
+      changes = await withTransaction(async (q) => {
+        const locked = assertUnchangedApi(await lockApiRow(q, apiId), targetOrgId);
+        await q("UPDATE api_definitions SET is_enabled = 1, updated_UTC = ? WHERE id = ?", [now, apiId]);
+        const before = apiSnapshot(locked);
+        return auditChanges(before, { ...before, isEnabled: true });
+      });
+    } catch (error) {
+      if (!(error instanceof TransactionRefused)) throw error;
+      set.status = error.status;
+      return buildError(error.code, error.message);
+    }
     await logAudit({
       organizationId: targetOrgId,
       userId: authUser.id,
@@ -444,7 +616,8 @@ export const apisPlugin = new Elysia({ prefix: "/apis" })
       entityName: "api",
       entityId: apiId,
       metadata: {},
+      changes,
       createdAtUtc: now
     });
     return { ok: true };
-  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } });
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors } });

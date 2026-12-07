@@ -384,12 +384,22 @@ export const auditLogs = mysqlTable(
     actionId: int("action_id").notNull(),
     entityId: int("entity_id").notNull(),
     metadataJson: text("metadata_json").notNull(),
-    createdUtc: datetime("created_UTC").notNull()
+    createdUtc: datetime("created_UTC").notNull(),
+    // Migration 0009. The id of the changed row in the table named by
+    // entity_id (a user, org, API, ...); no foreign key, it points at
+    // different tables. NULL for events with no single target (login).
+    targetId: int("target_id"),
+    // Migration 0009. {"field": {"before": x, "after": y}} for the fields the
+    // action changed (utils/audit.ts auditChanges); NULL for events that
+    // change no data and for rows written before 0009.
+    changesJson: text("changes_json")
   },
   (t) => ({
     // Migration 0008: one organisation's audit rows, newest first. Also serves
     // fk_audit_org (organization_id is its leading column).
     idxAuditOrgTime: index("idx_audit_org_time").on(t.organizationId, t.createdUtc),
+    // Migration 0009: all audit rows newest first (global admins, no org filter).
+    idxAuditTime: index("idx_audit_time").on(t.createdUtc),
     fkAuditOrg: foreignKey({
       name: "fk_audit_org",
       columns: [t.organizationId],

@@ -37,6 +37,7 @@
 - [Ports](#ports)
 - [Reverse proxy usage](#reverse-proxy-usage)
 - [Gateway API tokens](#gateway-api-tokens)
+- [Audit log](#audit-log)
 - [Base path ownership](#base-path-ownership)
 - [Reports date range](#reports-date-range)
 - [Timestamps and UTC columns](#timestamps-and-utc-columns)
@@ -274,6 +275,7 @@ Migrations live in `backend/src/db/migrations/`: one `NNNN_<name>.sql` per migra
 - Migrations 0000-0005 were written by hand. `meta/0005_snapshot.json` is the baseline: it was generated from `schema.ts` after `schema.ts` was checked against a database built by 0000-0005 (`SHOW CREATE TABLE` and `drizzle-kit pull`). There are no snapshots for 0000-0004; drizzle-kit does not need them.
 - 0006 (`gateway_tokens`, `gateway_token_apis`, `access_logs.gateway_token_id`, indexed but deliberately without a foreign key so the column is added without an `ALGORITHM=COPY` rebuild of `access_logs`) was generated with `db:generate` as described below; 0007 (lookup rows for the token deny reasons and audit actions) with `db:generate --custom`.
 - 0008 adds the index `idx_audit_org_time` on `audit_logs (organization_id, created_UTC)`, for reading one organisation's audit trail newest first (`WHERE organization_id = ? ORDER BY created_UTC DESC LIMIT n`) without a filesort over all its rows. It has the same shape and naming as `idx_access_org_time` on `access_logs`. An earlier `idx_audit_org` was declared in `schema.ts` but never created by a migration and was removed; the new index replaces that idea with the time column added. Because `organization_id` is its first column it also serves the `fk_audit_org` foreign key, and MariaDB drops the implicit single-column index it had made for that key (`SHOW INDEX FROM audit_logs` no longer lists `fk_audit_org`). MariaDB adds it in place (`ALGORITHM=INPLACE, LOCK=NONE`): audit writes go on while it builds. Generated with `db:generate`. To roll it back by hand, first add back an index for the foreign key (`CREATE INDEX fk_audit_org ON audit_logs (organization_id)`), then `DROP INDEX idx_audit_org_time ON audit_logs`; dropping it alone fails with error 1553 (needed in a foreign key constraint).
+- 0009 adds two nullable columns to `audit_logs`: `target_id` (the id of the changed row; no foreign key, because it points at the table named by `entity_id`) and `changes_json` (the before/after values, see [Audit log](#audit-log)). It also adds the index `idx_audit_time (created_UTC)` for the newest-first list over all organisations. Both columns go at the end of the table, so MariaDB adds them instantly (`ALGORITHM=INSTANT`, no rebuild); the index is built in place while writes go on. Rows written before 0009 keep both columns `NULL`. Generated with `db:generate`. To roll it back by hand: `DROP INDEX idx_audit_time ON audit_logs`, then `ALTER TABLE audit_logs DROP COLUMN changes_json, DROP COLUMN target_id` (this drops the recorded before/after values).
 - A dev or test database created from a pre-release build of the gateway-token branch has an older 0006 (with a foreign key on `access_logs.gateway_token_id`), which the current migrations do not undo. Reset it with `scripts/uninstall.sh --purge` and install again.
 
 [↑ Back to TOC](#table-of-contents)
@@ -584,7 +586,7 @@ Compromised account: resetting the password is not enough if the attacker made g
 Purging old tokens: revoked and expired rows are kept for a while (for the lists and the audit trail), then deleted automatically.
 - The backend's housekeeping timer (the one that purges sessions: at startup, then every `SESSION_PURGE_INTERVAL_SECONDS`, default 3600) deletes tokens revoked, or expired, more than `GATEWAY_TOKEN_RETENTION_DAYS` days ago (default 180), together with their scope rows in `gateway_token_apis`. `GATEWAY_TOKEN_RETENTION_DAYS=0` turns the purge off. A token that ended inside the window stays listed as `revoked` or `expired`.
 - It works in batches of 500 tokens. Each batch is one short transaction that locks only those token rows, deletes their scopes, then the tokens. It never locks `users` rows, so it does not hold up token creation.
-- It can deadlock with a bulk token revoke (user or org archive, an admin password reset or move to another org, a password change that revokes tokens), because those lock the same rows through the user or org index in the opposite order. MariaDB then rolls one side back. Every bulk revoke runs in one transaction with the rest of its change (status, sessions), so a user or org is never left archived with open tokens: the change commits whole or not at all. The transaction is re-run once on a deadlock; a second deadlock in a row returns an error (500) and changes nothing, and the admin can retry. A purge batch that loses is re-run, or picked up on the next run.
+- It can deadlock with a bulk token revoke (user or org archive, an admin password reset or move to another org, a password change that revokes tokens), because those lock the same rows through the user or org index in the opposite order. MariaDB then rolls one side back. Every bulk revoke runs in one transaction with the rest of its change (status, sessions), so a user or org is never left archived with open tokens: the change commits whole or not at all. The transaction is re-run once on a deadlock, and the backend logs `transaction deadlock (1213), InnoDB rolled back; retrying once` each time; a second deadlock in a row returns an error (500) and changes nothing, and the admin can retry. A purge batch that loses is re-run, or picked up on the next run.
 - Org archive locks the org's users rows before the org row, the same order as token create, so the two cannot deadlock.
 - Runs never overlap: while one is still going, the next timer tick is skipped (and logged). On shutdown the purge stops after the batch in progress, and the backend waits at most 10 seconds for it before closing the database pool, well inside systemd's 30 second stop timeout.
 - A value that is not a whole number of days (`0.5`, `30d`) stops the backend at startup instead of turning the purge off.
@@ -618,6 +620,39 @@ Migrating clients off session tokens:
 1. Create a gateway API token for each client and switch it to `Authorization: Bearer amgw_...`.
 2. Watch the access logs: rows without a `gateway_token_id` and with a user are session-token calls.
 3. Set `GATEWAY_ACCEPT_SESSION_TOKENS=false` in `.env` and run `scripts/install.sh` (it rewrites `.env.runtime`). A later release will make `false` the default.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Audit log
+Every change made through the admin API writes one row to `audit_logs`, after the change has committed. Logins, logouts and lockouts are recorded too.
+
+Each row holds:
+- `created_UTC`: when, in UTC.
+- `user_id`: who did it (the signed-in user; `NULL` for a failed login with an unknown username).
+- `organization_id`: the organisation the row belongs to. Org admins see the rows of their own organisation.
+- `action_id`: what happened (`audit_actions.code`, e.g. `USER_UPDATE`, `ORG_ARCHIVE`, `GATEWAY_TOKEN_CREATE`).
+- `entity_id` and `target_id`: the kind of row that changed (`audit_entities.name`: `user`, `org`, `api`, `window`, `permission`, `gateway_token`, `session`, `auth`) and its id. `target_id` is `NULL` when there is no single row (a failed login).
+- `metadata_json`: context such as a reason or a count of revoked tokens.
+- `changes_json`: the before and after values of the fields the action changed, as `{"field": {"before": x, "after": y}}`.
+
+How before/after values are recorded:
+- The old values are read in the same transaction as the change, with the row locked (`SELECT ... FOR UPDATE`). A concurrent edit cannot slip in between, so `before` is exactly what the change replaced.
+- Only fields whose value changed are stored. A create has `before: null` for each field, a removal `after: null`. Field names are the API's (`name`, `status`, `role`, `organizationId`, `revokedUtc`, ...). Lookups are stored by name (`"archived"`, `"org_admin"`), not by id. Times are ISO 8601 UTC with `Z`.
+- Secrets never reach the log. A field whose name contains `password`, `hash` or `secret`, or is exactly `token`, is recorded as changed with both values `"[REDACTED]"` (or `null` when it was or became empty). The same rule redacts such keys in `metadata_json`.
+- A value longer than 500 characters is cut and ends with `…`. If all changes together exceed 16,000 characters, only the field names are kept, with values `"[TRUNCATED]"`.
+- Events that change no data (login, logout, a refused login) have `changes_json = NULL`, as do rows written before migration 0009.
+- Moving a user or an API to another organisation writes two `USER_UPDATE`/`API_UPDATE` rows, one per organisation, so each org admin sees the move. `organizationId` shows in full in both rows. The source row keeps the old values of the other changed fields and hides the new ones (`"[REDACTED]"`); the destination row does the reverse. A global admin sees both rows, so has the full before and after. The admin UI shows a hidden side as `(hidden)`.
+- The "must change password" flag is recorded as `forcedChange`: a key containing `password` would always be redacted.
+
+Reading it:
+- `GET /api/audit-logs` lists rows newest first. Global admins see every row; org admins see their own organisation's rows; plain users get 403.
+- Filters: `orgId` (global admins only), `userId` (the actor), `action`, `entity`, `targetId`, `from` (inclusive) and `to` (exclusive). `from` and `to` are ISO 8601 instants with `Z` or an offset.
+- Paging: `limit` (default 50, max 200) and `cursor`. Pass the `next_cursor` of the previous page; it is `null` on the last page. The cursor is the position of the last row (`created_UTC`, `id`), so rows written while you page are neither repeated nor skipped.
+- Each item is `{ id, created_at_utc, organization_id, organization_name, user_id, username, action, entity, target_id, metadata, changes }`.
+- `GET /api/audit-logs/actions` lists the action codes, for a filter.
+- The admin UI shows the same list under **Audit log** (global and org admins). Times are in your local time as `yyyy-MM-dd HH:mm:ss`, and each row shows `field: before → after`. Secret fields read "changed (hidden)".
+
+Rows are never updated or deleted by the app, and there is no automatic retention. To trim old rows, delete by `created_UTC` in batches during a quiet period.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -728,7 +763,13 @@ erDiagram
   }
   audit_logs {
     int id PK
-    int user_id
+    int organization_id FK
+    int user_id FK
+    int action_id FK
+    int entity_id FK
+    int target_id
+    text metadata_json
+    text changes_json
     datetime created_UTC
   }
 ```
@@ -786,7 +827,7 @@ flowchart LR
   F[production frontend :3000] -. stopped while dev UI runs .- D
 ```
 
-- **How.** `quadlet/api-manager-dev-ui.container` joins the app pod, listens on 3000 (the frontend's port) and has `Conflicts=` the frontend unit, so starting one stops the other. It runs the dev image (`Containerfile.dev`, non-root, all capabilities dropped, no `.env`, no secrets). `scripts/dev.sh --ui` installs the unit, rebuilds the image and starts it. Anything that starts the production frontend ends the dev UI: `scripts/dev.sh --ui-stop`, `scripts/start.sh`, `scripts/restart.sh` (no arguments, and `frontend`), `scripts/rebuild.sh frontend` and `scripts/install.sh` (which lists the stop in its summary). Starting or restarting the edge does not (it only has `After=` the frontend). The unit is installed by `dev.sh --ui` only, never by `install.sh`; `uninstall.sh`, `stop.sh` and `logs.sh dev-ui` know it.
+- **How.** `quadlet/api-manager-dev-ui.container` joins the app pod, listens on 3000 (the frontend's port) and has `Conflicts=` the frontend unit, so starting one stops the other. It runs the dev image (`Containerfile.dev`, non-root, all capabilities dropped, no `.env`, no secrets). `scripts/dev.sh --ui` installs the unit, rebuilds the image and starts it. Anything that starts the production frontend ends the dev UI: `scripts/dev.sh --ui-stop`, `scripts/start.sh`, `scripts/restart.sh` (no arguments, and `frontend`), `scripts/rebuild.sh frontend` and `scripts/install.sh` (which lists the stop in its summary). Starting or restarting the edge does not (it only has `After=` the frontend). The unit is installed by `dev.sh --ui` only, never by `install.sh`; `uninstall.sh`, `stop.sh` and `logs.sh dev-ui` know it. The frontend unit has `SuccessExitStatus=143`, so the production frontend stopped by `--ui` shows as `inactive`, not `failed`.
 - **Why behind Caddy, not a rewrite.** The backend's CSRF check wants `Origin` to equal the admin origin, and the session cookie is a `Secure`, host-only `__Host-` cookie of the admin host. Serving `next dev` at its own port with `/api` rewrites would change both. Behind Caddy the browser uses `https://admin.localhost:<web port>`, so API paths, cookies and `Origin` are identical to production, and the production build contains no dev rewrite or proxy code.
 - **Edits.** Sources are copied into the image (no bind mounts); rerun `scripts/dev.sh --ui` after a change. HMR works between a browser and edits made inside the container only. `next.config.mjs` sets `allowedDevOrigins: ["admin.localhost"]`, which only `next dev` reads.
 - **What dev relaxes (and only in dev).** When `NODE_ENV=development` (set by `next dev`, never in a `next build`/`next start` production image), `frontend/proxy.ts` adds `'unsafe-eval'` to `script-src` plus `style-src-attr 'unsafe-inline'` and `style-src-elem 'self' 'unsafe-inline'`, and `frontend/lib/trustedTypes.ts` makes the `default` policy's `createScript` pass its input. Reason: Turbopack's dev runtime wraps modules in `eval()`, and the dev indicator and error overlay inject `<style>` elements and style attributes without the nonce. Trusted Types stay enforced in dev for script URLs and HTML, so app code that breaks them is still caught. The production CSP and policy are unchanged; `frontend/lib/trustedTypes.test.ts` checks that they contain no `unsafe-*` and refuse script text.

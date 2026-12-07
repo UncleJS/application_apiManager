@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 UncleJS
 import { Elysia, t } from "elysia";
-import { db, pool } from "../db/client";
+import { db } from "../db/client";
 import { sql } from "drizzle-orm";
 import { buildError } from "../utils/errors";
 import { isFiveMinuteIncrement, isValidTime } from "../utils/time";
@@ -10,9 +10,9 @@ import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
 import { checkUserManagement, loadTargetUser } from "../authz";
-import type { ResultSetHeader } from "mysql2/promise";
 import type { AuthUser } from "../middleware/authenticate";
-import { query, type QueryValue } from "../db/index";
+import { TransactionRefused, withTransaction, type Query, type QueryValue } from "../db/index";
+import { auditChanges } from "../utils/audit";
 import { resolveListLimit } from "../utils/listLimit";
 import type { ProtectedContext } from "../types/http";
 import { WindowList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
@@ -94,6 +94,73 @@ function ensureWindowAccess(authUser: AuthUser, organizationId: number) {
   return null;
 }
 
+type WindowRow = {
+  subject_type: string;
+  subject_id: number | string;
+  day_of_week: number | string;
+  start_time: string;
+  end_time: string;
+  is_active: number | string;
+};
+
+/** The audited fields of a window, by API field name. */
+export type WindowFields = {
+  subjectType: string;
+  subjectId: number;
+  dayOfWeek: number;
+  startTime: string;
+  endTime: string;
+  isActive: boolean;
+};
+
+/**
+ * Locks one access_windows row (FOR UPDATE) and returns its audited fields.
+ * Call it first in the transaction (see lockUserRow on ER_CHECKREAD), or again
+ * after a write to read the row as written (the lock is already held).
+ */
+async function lockWindowRow(q: Query, windowId: number): Promise<WindowFields | undefined> {
+  const rows = await q<WindowRow[]>(
+    "SELECT subject_type, subject_id, day_of_week, start_time, end_time, is_active FROM access_windows WHERE id = ? FOR UPDATE",
+    [windowId]
+  );
+  const row = rows[0];
+  return row === undefined
+    ? undefined
+    : {
+        subjectType: row.subject_type,
+        subjectId: Number(row.subject_id),
+        dayOfWeek: Number(row.day_of_week),
+        startTime: String(row.start_time),
+        endTime: String(row.end_time),
+        isActive: Number(row.is_active) === 1
+      };
+}
+
+type WindowChange = { before: WindowFields; after: WindowFields };
+
+/**
+ * Updates one window in a transaction that locks its row first, and returns
+ * the row before and after the update for the audit (written after commit:
+ * withTransaction may re-run this on a deadlock). A window that is gone
+ * answers 404.
+ */
+function updateWindow(windowId: number, assignments: string[], values: QueryValue[]): Promise<WindowChange> {
+  return withTransaction(async (q) => {
+    const before = await lockWindowRow(q, windowId);
+    if (!before) throw new TransactionRefused(404, "NOT_FOUND", "Window not found");
+    await q(`UPDATE access_windows SET ${assignments.join(", ")} WHERE id = ?`, [...values, windowId]);
+    const after = await lockWindowRow(q, windowId);
+    if (!after) throw new Error("access window vanished under its row lock");
+    return { before, after };
+  });
+}
+
+function refusal(error: unknown, set: { status?: number | string }) {
+  if (!(error instanceof TransactionRefused)) throw error;
+  set.status = error.status;
+  return buildError(error.code, error.message);
+}
+
 function validateTimes(startTime?: string, endTime?: string): string | null {
   if (startTime && (!isValidTime(startTime) || !isFiveMinuteIncrement(startTime))) {
     return "Invalid start time";
@@ -147,11 +214,19 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       const timeError = validateTimes(body.startTime, body.endTime);
       if (timeError) { set.status = 400; return buildError("INVALID_TIME", timeError); }
       const now = nowUtc();
-      const [result] = await pool.execute<ResultSetHeader>(
-        "INSERT INTO access_windows (subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC) VALUES (?, ?, ?, ?, ?, 1, ?)",
-        [body.subjectType, body.subjectId, body.dayOfWeek, body.startTime, body.endTime, now] as QueryValue[]
-      );
-      const createdId = Number(result.insertId);
+      // The insert and the read-back (the row as stored, e.g. "08:00" as
+      // "08:00:00") in one transaction; the audit goes after the commit.
+      const created = await withTransaction(async (q) => {
+        const result = await q<{ insertId: number | string }>(
+          "INSERT INTO access_windows (subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC) VALUES (?, ?, ?, ?, ?, 1, ?)",
+          [body.subjectType, body.subjectId, body.dayOfWeek, body.startTime, body.endTime, now] as QueryValue[]
+        );
+        const id = Number(result.insertId);
+        const row = await lockWindowRow(q, id);
+        if (!row) throw new Error("access window vanished under its row lock");
+        return { id, row };
+      });
+      const createdId = created.id;
       await logAudit({
         organizationId,
         userId: authUser.id,
@@ -159,6 +234,7 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
         entityName: "window",
         entityId: createdId,
         metadata: body,
+        changes: auditChanges(null, created.row),
         createdAtUtc: now
       });
       set.status = 201;
@@ -199,8 +275,12 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       if (body.isActive !== undefined) { updates.push("is_active = ?"); values.push(body.isActive ? 1 : 0); }
 
       if (updates.length === 0) { set.status = 400; return buildError("INVALID_REQUEST", "No updates provided"); }
-      values.push(windowId);
-      await query(`UPDATE access_windows SET ${updates.join(", ")} WHERE id = ?`, values);
+      let change: WindowChange;
+      try {
+        change = await updateWindow(windowId, updates, values);
+      } catch (error) {
+        return refusal(error, set);
+      }
 
       await logAudit({
         organizationId: scope.organizationId,
@@ -209,6 +289,7 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
         entityName: "window",
         entityId: windowId,
         metadata: body,
+        changes: auditChanges(change.before, change.after),
         createdAtUtc: nowUtc()
       });
       return { ok: true };
@@ -234,7 +315,12 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     if (accessError) { set.status = accessError.status; return accessError.error; }
     const subjectError = await ensureWindowSubjectAccess(authUser, scope.subjectType, scope.subjectId);
     if (subjectError) { set.status = subjectError.status; return subjectError.error; }
-    await db.execute(sql`UPDATE access_windows SET is_active = 0 WHERE id = ${windowId}`);
+    let change: WindowChange;
+    try {
+      change = await updateWindow(windowId, ["is_active = 0"], []);
+    } catch (error) {
+      return refusal(error, set);
+    }
     await logAudit({
       organizationId: scope.organizationId,
       userId: authUser.id,
@@ -242,6 +328,7 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       entityName: "window",
       entityId: windowId,
       metadata: {},
+      changes: auditChanges(change.before, change.after),
       createdAtUtc: nowUtc()
     });
     return { ok: true };
@@ -257,7 +344,12 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
     if (accessError) { set.status = accessError.status; return accessError.error; }
     const subjectError = await ensureWindowSubjectAccess(authUser, scope.subjectType, scope.subjectId);
     if (subjectError) { set.status = subjectError.status; return subjectError.error; }
-    await db.execute(sql`UPDATE access_windows SET is_active = 1 WHERE id = ${windowId}`);
+    let change: WindowChange;
+    try {
+      change = await updateWindow(windowId, ["is_active = 1"], []);
+    } catch (error) {
+      return refusal(error, set);
+    }
     await logAudit({
       organizationId: scope.organizationId,
       userId: authUser.id,
@@ -265,6 +357,7 @@ export const windowsPlugin = new Elysia({ prefix: "/windows" })
       entityName: "window",
       entityId: windowId,
       metadata: {},
+      changes: auditChanges(change.before, change.after),
       createdAtUtc: nowUtc()
     });
     return { ok: true };

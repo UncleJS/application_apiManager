@@ -8,6 +8,7 @@ import { reportBasePathOverlaps } from "./access";
 import { nowUtc } from "./utils/datetime";
 import { assertSeedPassword } from "./utils/seedGuard";
 import { logSecurityEvent } from "./logging";
+import { auditChanges, type AuditChanges } from "./utils/audit";
 
 const GLOBAL_ORG_NAME = "Global";
 
@@ -64,7 +65,7 @@ export type BootstrapOutcome = "disabled" | "admin_exists" | "username_taken" | 
 export type BootstrapDeps = {
   query: <T>(sqlText: string, params?: QueryValue[]) => Promise<T>;
   hashPassword: (password: string) => Promise<string>;
-  audit: (entry: { organizationId: number | null; userId: number | null; actionCode: string; entityName: string; entityId: number | null; metadata?: Record<string, unknown> }) => Promise<void>;
+  audit: (entry: { organizationId: number | null; userId: number | null; actionCode: string; entityName: string; entityId: number | null; metadata?: Record<string, unknown>; changes?: AuditChanges | null }) => Promise<void>;
 };
 
 const defaultDeps: BootstrapDeps = {
@@ -131,7 +132,16 @@ export async function ensureBootstrapAdmin(
     entityName: "user",
     entityId: userId,
     // Not "mustChangePassword": keys containing "password" are redacted.
-    metadata: { username: BOOTSTRAP_USERNAME, forcedChange: true }
+    metadata: { username: BOOTSTRAP_USERNAME, forcedChange: true },
+    changes: auditChanges(null, {
+      username: BOOTSTRAP_USERNAME,
+      organizationId: globalOrgId,
+      role: "global_admin",
+      status: "active",
+      forcedChange: true,
+      // Redacted by auditChanges: records only that a password was set.
+      password: passwordHash
+    })
   });
   console.log(`Created bootstrap user '${BOOTSTRAP_USERNAME}'; it must change its password at first login.`);
   return "created";

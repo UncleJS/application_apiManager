@@ -206,3 +206,22 @@ export const TokenScopeList = obj({
   items: t.Array(obj({ id: Num, name: Str, base_path: Str, organization_id: Num, organization_name: Str }))
 });
 export const TokenCreated = obj({ id: Num, token: Str, token_prefix: Str, expires_at_utc: Utc });
+
+// ── audit log ─────────────────────────────────────────────────────────────────
+// changes: {"field": {"before": x, "after": y}}; secret fields hold "[REDACTED]".
+const AuditChange = obj({ before: t.Unknown(), after: t.Unknown() });
+export const AuditItem = obj({
+  id: Num,
+  created_at_utc: Utc,
+  organization_id: NumNull,
+  organization_name: StrNull,
+  user_id: NumNull,
+  username: StrNull,
+  action: Str,
+  entity: Str,
+  target_id: NumNull,
+  metadata: t.Record(t.String(), t.Unknown()),
+  changes: t.Union([t.Record(t.String(), AuditChange), t.Null()])
+});
+export const AuditList = obj({ items: t.Array(AuditItem), next_cursor: StrNull });
+export const AuditActionList = obj({ items: t.Array(Str) });

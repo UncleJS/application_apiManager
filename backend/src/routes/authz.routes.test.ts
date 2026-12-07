@@ -168,6 +168,17 @@ function run(rawSql: string, params: unknown[]): unknown {
     const u = userById(params[0]);
     return u ? [{ organization_id: state.lockedOrgId ?? u.organization_id, status_id: 1, password_hash: "x" }] : [];
   }
+  if (s === "SELECT username, organization_id, role_id, status_id, password_hash, must_change_password FROM users WHERE id = ? FOR UPDATE") {
+    const u = userById(params[0]);
+    const roleId = Number(Object.keys(ROLE_IDS).find((k) => ROLE_IDS[Number(k)] === u?.role));
+    return u ? [{ username: `user-${u.id}`, organization_id: state.lockedOrgId ?? u.organization_id, role_id: roleId, status_id: 1, password_hash: "x", must_change_password: 0 }] : [];
+  }
+  if (s === "SELECT name FROM user_statuses WHERE id = ?") {
+    return [{ name: Number(params[0]) === 2 ? "archived" : "active" }];
+  }
+  if (s === "SELECT revoked_UTC AS revoked_utc FROM sessions WHERE id = ? FOR UPDATE") {
+    return state.sessions.some((x) => x.id === Number(params[0])) ? [{ revoked_utc: null }] : [];
+  }
 
   if (/^SELECT u\.id, u\.organization_id, r\.name AS role FROM users u JOIN roles r ON u\.role_id = r\.id WHERE u\.id = \?$/.test(s)) {
     const u = userById(params[0]);
@@ -247,6 +258,10 @@ function run(rawSql: string, params: unknown[]): unknown {
     const a = apiById(params[0]);
     return a ? [{ organization_id: a.organization_id }] : [];
   }
+  if (s === "SELECT organization_id, name, base_path, target_url, is_public, is_enabled, always_on FROM api_definitions WHERE id = ? FOR UPDATE") {
+    const a = apiById(params[0]);
+    return a ? [{ organization_id: a.organization_id, name: a.name, base_path: a.base_path, target_url: a.target_url, is_public: a.is_public, is_enabled: a.is_enabled, always_on: a.always_on }] : [];
+  }
   if (s === "SELECT base_path FROM api_definitions WHERE id = ?") {
     const a = apiById(params[0]);
     return a ? [{ base_path: a.base_path }] : [];
@@ -303,6 +318,13 @@ function run(rawSql: string, params: unknown[]): unknown {
     if (!w) return [];
     const org = w.subject_type === "user" ? userById(w.subject_id)?.organization_id : apiById(w.subject_id)?.organization_id;
     return [{ organization_id: org ?? null, subject_type: w.subject_type, subject_id: w.subject_id }];
+  }
+  if (s === "SELECT subject_type, subject_id, day_of_week, start_time, end_time, is_active FROM access_windows WHERE id = ? FOR UPDATE") {
+    const w = state.windows.find((x) => x.id === Number(params[0]));
+    return w ? [{ subject_type: w.subject_type, subject_id: w.subject_id, day_of_week: 1, start_time: "08:00:00", end_time: "17:00:00", is_active: 1 }] : [];
+  }
+  if (/^SELECT id FROM user_api_permissions WHERE user_id = \? AND api_id = \? (FOR UPDATE|LOCK IN SHARE MODE)$/.test(s)) {
+    return [{ id: 1 }];
   }
   if (/^SELECT id, subject_type, subject_id, day_of_week, start_time, end_time, is_active, created_UTC AS created_at_utc FROM access_windows WHERE subject_type = \? AND subject_id = \? ORDER BY id ASC LIMIT \?$/.test(s)) {
     return state.windows
@@ -555,7 +577,7 @@ describe("org_admin cannot act on global admins or peer org admins", () => {
     expect((await call("PUT", `/users/${U.acmeUser.id}`, { password: "a-new-long-password" })).status).toBe(200);
     expect(state.txEvents).toEqual(["begin", "commit", "release"]);
     const sqlIn = state.txSql.map((s) => s.replace(/\s+/g, " ").trim());
-    expect(sqlIn[0]).toBe("SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE");
+    expect(sqlIn[0]).toBe("SELECT username, organization_id, role_id, status_id, password_hash, must_change_password FROM users WHERE id = ? FOR UPDATE");
     expect(sqlIn[1]).toStartWith("UPDATE users SET ");
     expect(sqlIn.slice(2)).toEqual([
       "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND revoked_UTC IS NULL",
@@ -807,7 +829,22 @@ describe("base-path writes are serialised by GET_LOCK", () => {
     as(U.globexAdmin);
     expect((await create("/acme/orders/x", GLOBEX)).status).toBe(409);
     expect((await call("PUT", "/apis/3", { basePath: "/globex/billing2" })).status).toBe(200);
-    expect(state.lockEvents).toEqual(["lock", "unlock", "release", "lock", "unlock", "release"]);
+    // The update runs in a transaction on the lock's connection, so the fake
+    // records that connection's release with the transaction events.
+    expect(state.lockEvents).toEqual(["lock", "unlock", "release", "lock", "unlock"]);
+    expect(state.txEvents).toEqual(["begin", "commit", "release"]);
+  });
+
+  test("path-changing update: ownership check under the lock, then locked read and update in one transaction", async () => {
+    as(U.globexAdmin);
+    expect((await call("PUT", "/apis/3", { basePath: "/globex/billing2" })).status).toBe(200);
+    // The ownership check runs before the transaction (a plain read inside it
+    // would fix the snapshot before the locking statements: ER_CHECKREAD).
+    expect(state.txSql.map((s) => s.replace(/\s+/g, " ").split(" ").slice(0, 2).join(" "))).toEqual([
+      "SELECT organization_id,", // FOR UPDATE, first in the transaction
+      "UPDATE api_definitions"
+    ]);
+    expect(state.writes).toEqual(["UPDATE api_definitions SET base_path = ?, updated_UTC = ? WHERE id = ?"]);
   });
 
   test("a database error inside the lock still unlocks and releases", async () => {

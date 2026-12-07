@@ -23,7 +23,7 @@ type FakeUser = {
   status: string;
   must_change_password: number;
 };
-type FakeSession = { id: number; token_hash: string; user_id: number; revoked: boolean };
+type FakeSession = { id: number; token_hash: string; user_id: number; revoked: boolean; revoked_utc?: string };
 
 const ORG_STATUS: Record<number, string> = { 1: "active", 2: "active", 3: "archived" };
 
@@ -39,7 +39,7 @@ const HASHES = {
   zed: await Bun.password.hash(PASSWORDS.zed, { algorithm: "bcrypt", cost: 4 })
 };
 
-type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number>; tx: string[]; txSql: string[]; failSql: string | null; deadlockSql: string | null; onBegin: (() => void) | null };
+type State = { users: FakeUser[]; sessions: FakeSession[]; audits: string[]; auditMeta: Record<string, unknown>[]; auditChanges: { action: string; targetId: unknown; changes: unknown }[]; rehashes: number; nextSession: number; openGatewayTokens: Record<number, number>; tx: string[]; txSql: string[]; failSql: string | null; deadlockSql: string | null; onBegin: (() => void) | null };
 let state: State;
 
 function resetState() {
@@ -52,6 +52,7 @@ function resetState() {
     sessions: [],
     audits: [],
     auditMeta: [],
+    auditChanges: [],
     rehashes: 0,
     nextSession: 100,
     openGatewayTokens: { 2: 2 },
@@ -65,6 +66,7 @@ function resetState() {
 resetState();
 
 const userById = (id: unknown) => state.users.find((u) => u.id === Number(id));
+let lastAuditAction = "";
 
 function run(rawSql: string, params: unknown[]): unknown {
   const s = rawSql.replace(/\s+/g, " ").trim();
@@ -76,6 +78,14 @@ function run(rawSql: string, params: unknown[]): unknown {
   if (s === "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE") {
     const sess = state.sessions.find((x) => x.id === Number(params[0]) && x.user_id === Number(params[1]) && !x.revoked);
     return sess ? [{ id: sess.id }] : [];
+  }
+  if (s === "SELECT password_hash, must_change_password FROM users WHERE id = ? FOR UPDATE") {
+    const u = userById(params[0]);
+    return u ? [{ password_hash: u.password_hash, must_change_password: u.must_change_password }] : [];
+  }
+  if (s === "SELECT revoked_UTC AS revoked_utc FROM sessions WHERE id = ? FOR UPDATE") {
+    const sess = state.sessions.find((x) => x.id === Number(params[0]));
+    return sess ? [{ revoked_utc: sess.revoked ? sess.revoked_utc ?? TS : null }] : [];
   }
   if (s === "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE") {
     const u = userById(params[0]);
@@ -112,7 +122,7 @@ function run(rawSql: string, params: unknown[]): unknown {
     return { affectedRows: 1 };
   }
   if (s === "UPDATE sessions SET revoked_UTC = ? WHERE id = ?") {
-    for (const sess of state.sessions) if (sess.id === Number(params[1])) sess.revoked = true;
+    for (const sess of state.sessions) if (sess.id === Number(params[1])) { sess.revoked = true; sess.revoked_utc = String(params[0]); }
     return { affectedRows: 1 };
   }
   if (s === "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL") {
@@ -146,13 +156,16 @@ function run(rawSql: string, params: unknown[]): unknown {
   }
   if (s === "SELECT id FROM audit_actions WHERE code = ?") {
     state.audits.push(String(params[0]));
+    lastAuditAction = String(params[0]);
     return [{ id: 1 }];
   }
   if (s === "SELECT id FROM audit_entities WHERE name = ?") {
     return [{ id: 1 }];
   }
   if (s.startsWith("INSERT INTO audit_logs ")) {
-    state.auditMeta.push(JSON.parse(String(params[4] ?? "{}")) ?? {});
+    // (organization_id, user_id, action_id, entity_id, target_id, metadata_json, changes_json, created_UTC)
+    state.auditMeta.push(JSON.parse(String(params[5] ?? "{}")) ?? {});
+    state.auditChanges.push({ action: lastAuditAction, targetId: params[4], changes: params[6] === null ? null : JSON.parse(String(params[6])) });
     return { affectedRows: 1 };
   }
   throw new Error(`fake db: unexpected SQL: ${s}`);
@@ -371,6 +384,40 @@ describe("password change", () => {
     expect(state.auditMeta).toContainEqual(expect.objectContaining({ ownerUserId: 2, count: 2, reason: "password_change" }));
   });
 
+  test("the PASSWORD_CHANGE audit records the change (hash redacted) and the forced flag, before from the locked row", async () => {
+    const session = await login("global-admin", PASSWORDS.admin);
+    state.auditChanges = [];
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.admin, newPassword: "a-brand-new-password" }
+    });
+    expect(res.status).toBe(200);
+    const audit = state.auditChanges.find((a) => a.action === "PASSWORD_CHANGE");
+    expect(audit).toEqual({
+      action: "PASSWORD_CHANGE",
+      targetId: 1,
+      changes: {
+        password: { before: "[REDACTED]", after: "[REDACTED]" },
+        forcedChange: { before: true, after: false }
+      }
+    });
+    expect(JSON.stringify(state.auditChanges)).not.toContain("$2");
+  });
+
+  test("an unforced change records only the password, and the bulk token revoke targets the user", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    state.auditChanges = [];
+    const res = await call("POST", "/auth/password", {
+      token: session.token,
+      body: { currentPassword: PASSWORDS.ada, newPassword: "ada-new-password-99", revokeApiTokens: true }
+    });
+    expect(res.status).toBe(200);
+    expect(state.auditChanges).toEqual([
+      { action: "PASSWORD_CHANGE", targetId: 2, changes: { password: { before: "[REDACTED]", after: "[REDACTED]" } } },
+      { action: "GATEWAY_TOKEN_REVOKE", targetId: 2, changes: null }
+    ]);
+  });
+
   test("locks the users row, then changes the password and revokes sessions and tokens in one transaction", async () => {
     const session = await login("ada", PASSWORDS.ada);
     state.tx = [];
@@ -382,7 +429,7 @@ describe("password change", () => {
     expect(res.status).toBe(200);
     expect(state.tx).toEqual(["begin", "commit", "release"]);
     expect(state.txSql).toEqual([
-      "SELECT organization_id, status_id, password_hash FROM users WHERE id = ? FOR UPDATE",
+      "SELECT password_hash, must_change_password FROM users WHERE id = ? FOR UPDATE",
       "SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_UTC IS NULL AND expires_UTC > ? LOCK IN SHARE MODE",
       "UPDATE users SET password_hash = ?, must_change_password = 0, updated_UTC = ? WHERE id = ?",
       "UPDATE sessions SET revoked_UTC = ? WHERE user_id = ? AND id <> ? AND revoked_UTC IS NULL",
@@ -643,6 +690,12 @@ describe("wrong current passwords on one session", () => {
     expect(state.sessions.find((s) => s.token_hash === hashToken(session.token!))?.revoked).toBe(true);
     expect(state.audits.slice(auditsBefore)).toContain("SESSION_REVOKE");
     expect(state.auditMeta.at(-1)).toMatchObject({ reason: "password_change_failures" });
+    const revoked = state.sessions.find((s) => s.token_hash === hashToken(session.token!))!;
+    expect(state.auditChanges.at(-1)).toEqual({
+      action: "SESSION_REVOKE",
+      targetId: revoked.id,
+      changes: { revokedUtc: { before: null, after: `${revoked.revoked_utc!.replace(" ", "T")}.000Z` } }
+    });
     // Even the right password no longer helps on this session, and nothing changed.
     expect((await change(PASSWORDS.ada)).status).toBe(401);
     expect(await Bun.password.verify(PASSWORDS.ada, state.users[1].password_hash)).toBe(true);
@@ -697,5 +750,16 @@ describe("gateway API tokens on the admin API", () => {
     );
     expect(viaHeader.status).toBe(401);
     expect((await viaHeader.json()).code).toBe("INVALID_TOKEN");
+  });
+});
+
+describe("audit changes", () => {
+  test("login and logout change no data: their audit rows carry no changes", async () => {
+    const session = await login("ada", PASSWORDS.ada);
+    await login("ada", "wrong-password-123");
+    expect((await call("POST", "/auth/logout", { token: session.token })).status).toBe(200);
+    const rows = state.auditChanges.filter((a) => ["LOGIN_SUCCESS", "LOGIN_FAILURE", "LOGOUT"].includes(a.action));
+    expect(rows.map((a) => a.action).sort()).toEqual(["LOGIN_FAILURE", "LOGIN_SUCCESS", "LOGOUT"]);
+    expect(rows.every((a) => a.changes === null)).toBe(true);
   });
 });

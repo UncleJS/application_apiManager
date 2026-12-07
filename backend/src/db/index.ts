@@ -66,7 +66,7 @@ async function runTransaction<T>(fn: (q: Query) => Promise<T>): Promise<T> {
 /**
  * Runs `fn` in one transaction on one pooled connection: commit when it
  * resolves, roll back (and rethrow) when it throws. A deadlock (InnoDB has
- * already rolled back) re-runs the whole of `fn` once, so `fn` must have no
+ * already rolled back) is logged and re-runs the whole of `fn` once, so `fn` must have no
  * side effects outside the transaction: audits and other writes that must
  * not repeat go after this returns.
  */
@@ -75,6 +75,8 @@ export async function withTransaction<T>(fn: (q: Query) => Promise<T>): Promise<
     return await runTransaction(fn);
   } catch (error) {
     if (!isDeadlockError(error)) throw error;
+    // Logged so deadlocks are visible; the statement and its values are not.
+    console.warn("transaction deadlock (1213), InnoDB rolled back; retrying once");
     return runTransaction(fn);
   }
 }

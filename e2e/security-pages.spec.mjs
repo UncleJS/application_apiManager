@@ -186,7 +186,7 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     await calendar.getByRole("button", { name: "Next month" }).click();
     await calendar.getByRole("gridcell").getByRole("button").first().click();
     await expect(calendar).toBeHidden();
-    await expect(page.getByLabel("From")).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
+    await expect(page.getByLabel("From", { exact: true })).toHaveValue(/^\d{4}-\d{2}-\d{2}$/);
     await page.getByRole("button", { name: "Load Report" }).click();
     await expect(page.getByRole("button", { name: "Load Report" })).toBeEnabled();
     for (const tab of ["Orgs Monthly", "Users Weekly", "Users Monthly"]) {
@@ -200,6 +200,19 @@ test.describe.serial("CSP, Trusted Types and every admin page", () => {
     await expect(page).toHaveURL(/\/sessions$/);
     await page.getByLabel("Status").selectOption("active");
     await expect(page.getByRole("heading", { level: 1, name: "Sessions" })).toBeVisible();
+  });
+
+  test("audit log: filters and rows", async () => {
+    await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Audit log" }).click();
+    await expect(page).toHaveURL(/\/audit-log$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Audit log" })).toBeVisible();
+    await page.getByLabel("Entity").selectOption("org");
+    await page.getByRole("button", { name: "Choose date" }).first().click();
+    const calendar = page.getByRole("dialog");
+    await expect(calendar).toBeVisible();
+    await calendar.getByRole("gridcell").getByRole("button").first().click();
+    await expect(calendar).toBeHidden();
+    await expect(page.getByRole("table", { name: "Audit log" })).toBeVisible();
   });
 
   test("theme toggle on an admin page", async () => {
