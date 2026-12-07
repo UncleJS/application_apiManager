@@ -10,11 +10,12 @@ import { revokeGatewayTokensForUser } from "../gatewayTokens";
 import { resolveListLimit } from "../utils/listLimit";
 import { buildError } from "../utils/errors";
 import { logAudit } from "../logging";
+import { auditChanges } from "../utils/audit";
 import { isDuplicateEntryError } from "../db/errors";
 import { nowUtc } from "../utils/datetime";
 import { serializeUtcFields } from "../utils/datetime";
 import { requireRole } from "../middleware/requireRole";
-import { lockUserRow, TransactionRefused, withTransaction, type QueryValue } from "../db/index";
+import { TransactionRefused, withTransaction, type Query, type QueryValue } from "../db/index";
 import { checkRoleAssignment, checkUserManagement, loadTargetUser } from "../authz";
 import type { ProtectedContext } from "../types/http";
 import { UserList, OkResponse, IdResponse, ErrorResponse, authErrors } from "../schemas/responses";
@@ -35,6 +36,35 @@ async function getRoleName(roleId: number): Promise<string | null> {
   const rows = await db.execute(sql`SELECT name FROM roles WHERE id = ${roleId}`);
   const data = rows[0] as unknown as { name: string }[];
   return data?.[0]?.name ?? null;
+}
+
+async function getStatusName(statusId: number): Promise<string | null> {
+  const rows = await db.execute(sql`SELECT name FROM user_statuses WHERE id = ${statusId}`);
+  const data = rows[0] as unknown as { name: string }[];
+  return data?.[0]?.name ?? null;
+}
+
+type LockedUser = {
+  username: string;
+  organization_id: number | string;
+  role_id: number | string;
+  status_id: number | string;
+  password_hash: string;
+  must_change_password: number | string;
+};
+
+/**
+ * Locks the users row (FOR UPDATE), like lockUserRow, and returns the columns
+ * the audit needs as "before" values. Only the users row: role and status
+ * names are looked up after commit. Call it first in the transaction, before
+ * any plain read (see lockUserRow).
+ */
+async function lockUserForAudit(q: Query, userId: number): Promise<LockedUser | undefined> {
+  const rows = await q<LockedUser[]>(
+    "SELECT username, organization_id, role_id, status_id, password_hash, must_change_password FROM users WHERE id = ? FOR UPDATE",
+    [userId]
+  );
+  return rows[0];
 }
 
 const RoleId = t.Integer({ minimum: 1 });
@@ -75,7 +105,8 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
 
       const targetOrganizationId = authUser.role === "org_admin" ? authUser.organizationId : body.organizationId;
       // org_admins create plain users only.
-      const roleCheck = checkRoleAssignment(authUser, await getRoleName(body.roleId));
+      const roleName = await getRoleName(body.roleId);
+      const roleCheck = checkRoleAssignment(authUser, roleName);
       if (roleCheck) { set.status = roleCheck.status; return roleCheck.error; }
 
       const tooLong = passwordTooLong(body.password);
@@ -107,6 +138,16 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         entityName: "user",
         entityId: createdId,
         metadata: { username: body.username },
+        changes: auditChanges(null, {
+          username: body.username,
+          organizationId: targetOrganizationId,
+          role: roleName,
+          status: "active",
+          // Not "mustChangePassword": keys containing "password" are redacted.
+          forcedChange: false,
+          // Redacted by auditChanges: records only that a password was set.
+          password: passwordHash
+        }),
         createdAtUtc: now
       });
       set.status = 201;
@@ -150,9 +191,10 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         set.status = 403;
         return buildError("FORBIDDEN", "Organization changes not allowed");
       }
+      const newRoleName = body.roleId !== undefined ? await getRoleName(body.roleId) : null;
       if (body.roleId !== undefined) {
         // org_admins may set only the plain user role (or resubmit their own).
-        const roleCheck = checkRoleAssignment(authUser, await getRoleName(body.roleId), target.role);
+        const roleCheck = checkRoleAssignment(authUser, newRoleName, target.role);
         if (roleCheck) { set.status = roleCheck.status; return roleCheck.error; }
       }
 
@@ -167,8 +209,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       // statusId on every edit, so compare against the current values.
       let roleChanged = false;
       if (body.roleId !== undefined) {
-        const newRole = await getRoleName(body.roleId);
-        roleChanged = normalizeRole(newRole) !== normalizeRole(target.role);
+        roleChanged = normalizeRole(newRoleName) !== normalizeRole(target.role);
       }
       const orgChanged = body.organizationId !== undefined && body.organizationId !== target.organization_id;
       let archivedByStatus = false;
@@ -182,10 +223,11 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       const values: QueryValue[] = [];
       if (body.username) { updates.push("username = ?"); values.push(body.username); }
       let passwordChanged = false;
+      let newPasswordHash: string | null = null;
       if (body.password) {
-        const passwordHash = await hashPassword(body.password);
+        newPasswordHash = await hashPassword(body.password);
         updates.push("password_hash = ?");
-        values.push(passwordHash);
+        values.push(newPasswordHash);
         passwordChanged = true;
       }
       if (body.organizationId !== undefined) { updates.push("organization_id = ?"); values.push(body.organizationId); }
@@ -205,12 +247,14 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       // token create (which takes the same lock) either finishes first, so the
       // sweep below revokes its token, or runs after and sees the change.
       let gatewayTokensRevokedCount = 0;
+      let previous: LockedUser;
       try {
-        gatewayTokensRevokedCount = await withTransaction(async (q) => {
+        ({ previous, gatewayTokensRevokedCount } = await withTransaction(async (q) => {
           // The checks above (who may manage this user, whether the org
           // changes) used a read taken before the lock. If the user moved org
           // in between, those decisions are stale: refuse rather than apply them.
-          const locked = await lockUserRow(q, userId);
+          // The locked row is also the audit's "before".
+          const locked = await lockUserForAudit(q, userId);
           if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "User not found");
           if (Number(locked.organization_id) !== Number(target.organization_id)) {
             throw new TransactionRefused(409, "CONFLICT", "The user was changed meanwhile. Reload and try again.");
@@ -219,8 +263,9 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
           if (passwordChanged || roleChanged || orgChanged || archivedByStatus) {
             await revokeSessionsForUser(userId, q);
           }
-          return tokensRevoked ? revokeGatewayTokensForUser(userId, authUser.id, q) : 0;
-        });
+          const revoked = tokensRevoked ? await revokeGatewayTokensForUser(userId, authUser.id, q) : 0;
+          return { previous: locked, gatewayTokensRevokedCount: revoked };
+        }));
       } catch (error) {
         if (error instanceof TransactionRefused) {
           set.status = error.status;
@@ -232,6 +277,16 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
         }
         throw error;
       }
+
+      // Every field the request set, before (as locked) and after; unchanged
+      // ones drop out. Role and status ids resolve to their names.
+      const before: Record<string, unknown> = {};
+      const after: Record<string, unknown> = {};
+      if (body.username) { before.username = previous.username; after.username = body.username; }
+      if (newPasswordHash !== null) { before.password = previous.password_hash; after.password = newPasswordHash; }
+      if (body.organizationId !== undefined) { before.organizationId = Number(previous.organization_id); after.organizationId = body.organizationId; }
+      if (body.roleId !== undefined) { before.role = await getRoleName(Number(previous.role_id)); after.role = newRoleName; }
+      if (body.statusId !== undefined) { before.status = await getStatusName(Number(previous.status_id)); after.status = await getStatusName(body.statusId); }
 
       await logAudit({
         organizationId: targetOrganizationId,
@@ -245,6 +300,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
           gatewayTokensRevoked: tokensRevoked,
           gatewayTokensRevokedCount
         },
+        changes: auditChanges(before, after),
         createdAtUtc: nowUtc()
       });
       if (gatewayTokensRevokedCount > 0) {
@@ -296,19 +352,21 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     // like PUT /:id and token create. The token revoke can lose a deadlock to
     // the token purge; withTransaction then re-runs the whole of it once.
     let gatewayTokensRevokedCount = 0;
+    let previousStatusId: number;
     try {
-      gatewayTokensRevokedCount = await withTransaction(async (q) => {
+      ({ previousStatusId, gatewayTokensRevokedCount } = await withTransaction(async (q) => {
         // The management check above used a read taken before the lock. If the
         // user moved org in between, it is stale: refuse rather than apply it.
-        const locked = await lockUserRow(q, userId);
+        const locked = await lockUserForAudit(q, userId);
         if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "User not found");
         if (Number(locked.organization_id) !== Number(targetOrganizationId)) {
           throw new TransactionRefused(409, "CONFLICT", "The user was changed meanwhile. Reload and try again.");
         }
         await q("UPDATE users SET status_id = ?, updated_UTC = ? WHERE id = ?", [statusId, now, userId]);
         await revokeSessionsForUser(userId, q);
-        return revokeGatewayTokensForUser(userId, authUser.id, q);
-      });
+        const revoked = await revokeGatewayTokensForUser(userId, authUser.id, q);
+        return { previousStatusId: Number(locked.status_id), gatewayTokensRevokedCount: revoked };
+      }));
     } catch (error) {
       if (error instanceof TransactionRefused) {
         set.status = error.status;
@@ -323,6 +381,7 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       entityName: "user",
       entityId: userId,
       metadata: { sessionsRevoked: true, gatewayTokensRevokedCount },
+      changes: auditChanges({ status: await getStatusName(previousStatusId) }, { status: "archived" }),
       createdAtUtc: now
     });
     if (gatewayTokensRevokedCount > 0) {
@@ -354,7 +413,25 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
     const statusRows = await db.execute(sql`SELECT id FROM user_statuses WHERE name = 'active'`);
     const statusId = (statusRows[0] as unknown as { id: number }[])[0]?.id;
     const now = nowUtc();
-    await db.execute(sql`UPDATE users SET status_id = ${statusId}, updated_UTC = ${now} WHERE id = ${userId}`);
+    // Locked like archive, so the audit's "before" status is the one replaced.
+    let previousStatusId: number;
+    try {
+      previousStatusId = await withTransaction(async (q) => {
+        const locked = await lockUserForAudit(q, userId);
+        if (!locked) throw new TransactionRefused(404, "NOT_FOUND", "User not found");
+        if (Number(locked.organization_id) !== Number(targetOrganizationId)) {
+          throw new TransactionRefused(409, "CONFLICT", "The user was changed meanwhile. Reload and try again.");
+        }
+        await q("UPDATE users SET status_id = ?, updated_UTC = ? WHERE id = ?", [statusId, now, userId]);
+        return Number(locked.status_id);
+      });
+    } catch (error) {
+      if (error instanceof TransactionRefused) {
+        set.status = error.status;
+        return buildError(error.code, error.message);
+      }
+      throw error;
+    }
     await logAudit({
       organizationId: targetOrganizationId,
       userId: authUser.id,
@@ -362,7 +439,8 @@ export const usersPlugin = new Elysia({ prefix: "/users" })
       entityName: "user",
       entityId: userId,
       metadata: {},
+      changes: auditChanges({ status: await getStatusName(previousStatusId) }, { status: "active" }),
       createdAtUtc: now
     });
     return { ok: true };
-  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } });
+  }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, 409: ErrorResponse, ...authErrors } });

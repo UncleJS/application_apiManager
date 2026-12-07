@@ -24,7 +24,6 @@ import {
   createSession,
   getSessionUser,
   revokeOtherSessionsForUser,
-  revokeSession,
   revokeSessionByToken,
   revokeSessionsForUser,
   sessionIsLive,
@@ -33,7 +32,9 @@ import {
 import { authenticatePlugin } from "../middleware/authenticate";
 import { logSecurityEvent } from "../logging";
 import { revokeGatewayTokensForUser } from "../gatewayTokens";
-import { lockUserRow, TransactionRefused, withTransaction } from "../db/index";
+import { TransactionRefused, withTransaction } from "../db/index";
+import { auditChanges } from "../utils/audit";
+import { revokeSessionForAudit } from "./sessions";
 import { dbErrorMessage } from "../db/errors";
 import { OkResponse, MeResponse, ErrorResponse } from "../schemas/responses";
 
@@ -299,7 +300,7 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
         loginLimiter.recordFailure(clientIp, username, Date.now(), PASSWORD_CHANGE_SCOPES);
         set.status = 401;
         if (authUser.sessionId && recordPasswordChangeFailure(authUser.sessionId)) {
-          await revokeSession(authUser.sessionId);
+          const revokeChanges = await revokeSessionForAudit(authUser.sessionId);
           set.headers["Set-Cookie"] = clearSessionCookie();
           await logSecurityEvent({
             organizationId: authUser.organizationId,
@@ -307,7 +308,8 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
             actionCode: "SESSION_REVOKE",
             entityName: "session",
             entityId: authUser.sessionId,
-            metadata: { clientIp, reason: "password_change_failures", failures: PASSWORD_CHANGE_MAX_FAILURES }
+            metadata: { clientIp, reason: "password_change_failures", failures: PASSWORD_CHANGE_MAX_FAILURES },
+            changes: revokeChanges
           });
           return buildError("SESSION_REVOKED", "Too many wrong current passwords. Sign in again.");
         }
@@ -323,13 +325,20 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
       // creation also takes, so a create in flight cannot slip a live token
       // in after the revoke sweep.
       let gatewayTokensRevoked: number;
+      let wasForced: boolean;
       try {
-        gatewayTokensRevoked = await withTransaction(async (q) => {
+        ({ gatewayTokensRevoked, wasForced } = await withTransaction(async (q) => {
           // Re-check under the lock what was checked before it. An admin reset
           // that committed while this request was hashing has changed the hash
           // (the current password we verified is no longer the password) and
-          // revoked this session; writing now would undo that reset.
-          const locked = await lockUserRow(q, authUser.id);
+          // revoked this session; writing now would undo that reset. The users
+          // row is locked first, as in lockUserRow, and also gives the audit's
+          // "before" must_change_password.
+          const lockedRows = await q<{ password_hash: string; must_change_password: number | string }[]>(
+            "SELECT password_hash, must_change_password FROM users WHERE id = ? FOR UPDATE",
+            [authUser.id]
+          );
+          const locked = lockedRows[0];
           if (!locked || locked.password_hash !== currentHash) {
             throw new TransactionRefused(401, "INVALID_CREDENTIALS", "The password was changed meanwhile. Sign in again.");
           }
@@ -349,8 +358,9 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
           // Opt-in: someone who suspects their account was used can end their
           // gateway API tokens in the same step. Off by default, so a routine
           // change does not break their clients.
-          return body.revokeApiTokens === true ? revokeGatewayTokensForUser(authUser.id, authUser.id, q) : 0;
-        });
+          const revoked = body.revokeApiTokens === true ? await revokeGatewayTokensForUser(authUser.id, authUser.id, q) : 0;
+          return { gatewayTokensRevoked: revoked, wasForced: Number(locked.must_change_password) === 1 };
+        }));
       } catch (error) {
         if (error instanceof TransactionRefused) {
           set.status = error.status;
@@ -371,7 +381,14 @@ export const authPlugin = new Elysia({ prefix: "/auth" })
           wasRequired: Boolean(authUser.mustChangePassword),
           revokeApiTokens: body.revokeApiTokens === true,
           gatewayTokensRevoked
-        }
+        },
+        // Hashes, redacted by auditChanges: records only that it changed.
+        // "forcedChange", not "mustChangePassword": keys containing
+        // "password" are redacted.
+        changes: auditChanges(
+          { password: currentHash, forcedChange: wasForced },
+          { password: newHash, forcedChange: false }
+        )
       });
       if (gatewayTokensRevoked > 0) {
         await logSecurityEvent({

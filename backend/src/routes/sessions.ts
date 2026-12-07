@@ -3,11 +3,11 @@
 import { Elysia } from "elysia";
 import { checkUserManagement, type TargetUser } from "../authz";
 import { buildError } from "../utils/errors";
-import { revokeSession } from "../sessions";
 import { logSecurityEvent } from "../logging";
 import { requireRole } from "../middleware/requireRole";
-import { query as dbQuery, type QueryValue } from "../db/index";
-import { serializeUtcFields } from "../utils/datetime";
+import { query as dbQuery, withTransaction, type QueryValue } from "../db/index";
+import { nowUtc, serializeUtcFields, toUtcIso } from "../utils/datetime";
+import { auditChanges, type AuditChanges } from "../utils/audit";
 import { resolveListLimit } from "../utils/listLimit";
 import type { ProtectedContext } from "../types/http";
 import { SessionList, OkResponse, ErrorResponse, authErrors } from "../schemas/responses";
@@ -36,6 +36,31 @@ type SessionRow = {
   user_agent: string | null;
   client_ip: string | null;
 };
+
+/**
+ * Revokes one session (sets revoked_UTC to now, as revokeSession does) in a
+ * transaction that first locks the session row, so the audit's "before" is
+ * the value replaced. Returns the changes for the audit, or null when the
+ * session does not exist. Only the sessions row is locked, so it cannot
+ * deadlock with the users-row-first transactions that revoke a user's sessions.
+ */
+export async function revokeSessionForAudit(sessionId: number): Promise<AuditChanges | null> {
+  const now = nowUtc();
+  const previous = await withTransaction(async (q) => {
+    const rows = await q<{ revoked_utc: string | Date | null }[]>(
+      "SELECT revoked_UTC AS revoked_utc FROM sessions WHERE id = ? FOR UPDATE",
+      [sessionId]
+    );
+    if (rows.length === 0) return undefined;
+    await q("UPDATE sessions SET revoked_UTC = ? WHERE id = ?", [now, sessionId]);
+    return rows[0].revoked_utc;
+  });
+  if (previous === undefined) return null;
+  return auditChanges(
+    { revokedUtc: previous === null ? null : toUtcIso(previous) },
+    { revokedUtc: toUtcIso(now) }
+  );
+}
 
 export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
   .get("/", async (context) => {
@@ -112,14 +137,17 @@ export const sessionsPlugin = new Elysia({ prefix: "/sessions" })
     const manageError = checkUserManagement(authUser, data[0]);
     if (manageError) { set.status = manageError.status; return manageError.error; }
 
-    await revokeSession(sessionId);
+    const changes = await revokeSessionForAudit(sessionId);
+    // Deleted (purged) between the check above and the lock.
+    if (!changes) { set.status = 404; return buildError("NOT_FOUND", "Session not found"); }
     await logSecurityEvent({
       organizationId: data[0].organization_id,
       userId: authUser.id,
       actionCode: "SESSION_REVOKE",
       entityName: "session",
       entityId: sessionId,
-      metadata: { sessionId, sessionUserId: data[0].id }
+      metadata: { sessionId, sessionUserId: data[0].id },
+      changes
     });
     return { ok: true };
   }, { response: { 200: OkResponse, 400: ErrorResponse, 404: ErrorResponse, ...authErrors } });
